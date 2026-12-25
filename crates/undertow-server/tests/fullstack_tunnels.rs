@@ -396,7 +396,7 @@ async fn socks5_noauth_password_domain_auth_fail_and_udp_associate() {
 
     // Node socks sessions eventually all cleaned up on node context.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while n1.context().socks_tcp_mux.active_count() > 0 {
+    while n1.context().active_stream_counts().0 > 0 {
         if std::time::Instant::now() > deadline {
             break;
         }

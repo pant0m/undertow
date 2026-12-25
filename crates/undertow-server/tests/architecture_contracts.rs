@@ -28,7 +28,8 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Parses internal `undertow-*` production `[dependencies]` from a crate's `Cargo.toml`.
+/// Parses internal `undertow-*` non-dev dependencies from a crate's `Cargo.toml`,
+/// covering `[dependencies]`, `[target.*.dependencies]`, and `[dependencies.undertow-*]` tables.
 fn parse_internal_normal_deps(cargo_toml: &str) -> BTreeSet<String> {
     let mut in_normal_deps = false;
     let mut deps = BTreeSet::new();
@@ -39,7 +40,21 @@ fn parse_internal_normal_deps(cargo_toml: &str) -> BTreeSet<String> {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            in_normal_deps = line == "[dependencies]";
+            let header = &line[1..line.len() - 1];
+            if header == "dependencies"
+                || (header.starts_with("target.")
+                    && header.ends_with(".dependencies")
+                    && !header.ends_with(".dev-dependencies"))
+            {
+                in_normal_deps = true;
+            } else if let Some(dep_name) = header.strip_prefix("dependencies.") {
+                in_normal_deps = false;
+                if dep_name.starts_with("undertow-") {
+                    deps.insert(dep_name.to_string());
+                }
+            } else {
+                in_normal_deps = false;
+            }
             continue;
         }
         if in_normal_deps {
@@ -118,50 +133,112 @@ fn enforces_workspace_lint_and_msrv_inheritance() {
     }
 }
 
+/// Scans struct bodies (including multi-line field definitions and lock type aliases) to ensure
+/// no raw `Mutex`/`RwLock` field is exposed with `pub` or `pub(crate)`/`pub(super)` visibility.
 #[test]
 fn forbids_public_raw_lock_leakage_in_production_sources() {
     let ws = workspace_root();
     let mut files = Vec::new();
     for entry in fs::read_dir(ws.join("crates")).unwrap().flatten() {
-        let src_dir = entry.path().join("src");
-        collect_rs_files(&src_dir, &mut files);
+        collect_rs_files(&entry.path().join("src"), &mut files);
     }
     assert!(!files.is_empty());
+
+    let mut lock_aliases = BTreeSet::from([
+        "Mutex<".to_string(),
+        "RwLock<".to_string(),
+        "StdMutex<".to_string(),
+        "AsyncMutex<".to_string(),
+    ]);
+
+    for file in &files {
+        let content = fs::read_to_string(file).unwrap();
+        for raw_line in content.lines() {
+            let trimmed = raw_line.split("//").next().unwrap_or("").trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("type ")
+                .or_else(|| trimmed.strip_prefix("pub type "))
+                .or_else(|| trimmed.strip_prefix("pub(crate) type "))
+            {
+                if let Some((alias, rhs)) = rest.split_once('=') {
+                    if ["Mutex<", "RwLock<", "StdMutex<", "AsyncMutex<"]
+                        .iter()
+                        .any(|m| rhs.contains(m))
+                    {
+                        let base = alias.split('<').next().unwrap_or("").trim();
+                        if !base.is_empty() {
+                            lock_aliases.insert(base.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut violations = Vec::new();
     for file in files {
         let content = fs::read_to_string(&file).unwrap();
-        for (idx, raw_line) in content.lines().enumerate() {
-            let trimmed = raw_line.trim();
-            if trimmed.starts_with("//") {
+        let cleaned: String = content
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = cleaned[search_from..].find("struct ") {
+            let struct_idx = search_from + rel_idx;
+            let after_kw = &cleaned[struct_idx + "struct ".len()..];
+            let Some(open_brace_rel) = after_kw.find(['{', ';']) else {
+                break;
+            };
+            if after_kw.as_bytes()[open_brace_rel] == b';' {
+                search_from = struct_idx + "struct ".len() + open_brace_rel + 1;
                 continue;
             }
-            let is_vis_field = (trimmed.starts_with("pub ")
-                || trimmed.starts_with("pub(crate) ")
-                || trimmed.starts_with("pub(super) "))
-                && !trimmed.contains("fn ")
-                && !trimmed.contains("struct ")
-                && !trimmed.contains("enum ")
-                && !trimmed.contains("type ")
-                && !trimmed.contains("use ")
-                && !trimmed.contains("mod ")
-                && trimmed.contains(':');
-            if !is_vis_field {
-                continue;
+            let body_start = struct_idx + "struct ".len() + open_brace_rel + 1;
+            let mut depth = 1i32;
+            let mut pos = body_start;
+            let bytes = cleaned.as_bytes();
+            while pos < bytes.len() && depth > 0 {
+                match bytes[pos] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                pos += 1;
             }
-            let (_, ty_part) = trimmed.split_once(':').unwrap();
-            let leaks_lock = [
-                "Mutex<",
-                "RwLock<",
-                "StdMutex<",
-                "AsyncMutex<",
-            ]
-            .iter()
-            .any(|needle| ty_part.contains(needle));
-            if leaks_lock {
-                let rel = file.strip_prefix(&ws).unwrap_or(&file);
-                violations.push(format!("{}:{}: {}", rel.display(), idx + 1, trimmed));
+            let body = &cleaned[body_start..pos.saturating_sub(1)];
+            // Split top-level struct fields by commas outside `<...>` / `(...)`.
+            let mut angle = 0i32;
+            let mut paren = 0i32;
+            let mut field_start = 0usize;
+            for (i, ch) in body.char_indices() {
+                match ch {
+                    '<' => angle += 1,
+                    '>' => angle = (angle - 1).max(0),
+                    '(' => paren += 1,
+                    ')' => paren = (paren - 1).max(0),
+                    ',' if angle == 0 && paren == 0 => {
+                        check_struct_field(
+                            &body[field_start..i],
+                            &lock_aliases,
+                            &file,
+                            &ws,
+                            &mut violations,
+                        );
+                        field_start = i + 1;
+                    }
+                    _ => {}
+                }
             }
+            check_struct_field(
+                &body[field_start..],
+                &lock_aliases,
+                &file,
+                &ws,
+                &mut violations,
+            );
+            search_from = pos;
         }
     }
 
@@ -170,6 +247,32 @@ fn forbids_public_raw_lock_leakage_in_production_sources() {
         "raw Mutex/RwLock struct fields must remain private to their owning module/registry:\n{}",
         violations.join("\n")
     );
+}
+
+fn check_struct_field(
+    raw_field: &str,
+    lock_aliases: &BTreeSet<String>,
+    file: &Path,
+    ws: &Path,
+    violations: &mut Vec<String>,
+) {
+    let collapsed = raw_field.split_whitespace().collect::<Vec<_>>().join(" ");
+    let field = collapsed.trim();
+    if field.is_empty() {
+        return;
+    }
+    let is_vis = field.starts_with("pub ")
+        || field.starts_with("pub(crate) ")
+        || field.starts_with("pub(super) ");
+    if !is_vis {
+        return;
+    }
+    if let Some((_, ty_part)) = field.split_once(':') {
+        if lock_aliases.iter().any(|needle| ty_part.contains(needle)) {
+            let rel = file.strip_prefix(ws).unwrap_or(file);
+            violations.push(format!("{}: {}", rel.display(), field));
+        }
+    }
 }
 
 #[test]

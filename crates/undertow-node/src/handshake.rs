@@ -265,19 +265,20 @@ pub fn build_my_info_message(uuid: &str, memo: &str) -> Message {
 }
 
 /// Registers a new child link (already handshaken) in `NodeContext` and spawns its upstream relay reader.
-pub fn attach_child_peer(
+pub(crate) fn attach_child_peer(
     ctx: &Arc<NodeContext>,
     child_uuid: String,
     peer_addr: String,
     mut reader: FrameReader<ReadHalf<BoxStream>>,
     tx: FrameSender,
     writer_task: JoinHandle<Result<(), TransportError>>,
+    keepalive: Option<Arc<dyn Send + Sync>>,
 ) {
     // Relay only decrypts frames addressed to itself; all controller-bound frames stay opaque.
     reader.set_local_uuid(ctx.uuid());
     let conn_id = ctx
         .peers
-        .register_child(child_uuid.clone(), peer_addr, tx);
+        .register_child(child_uuid.clone(), peer_addr, tx, keepalive);
 
     let child_ctx = ctx.clone();
     let fallback_uuid = child_uuid.clone();
@@ -411,7 +412,15 @@ pub async fn handle_accepted_child_stream(
             &peer_addr,
         )
         .await?;
-        attach_child_peer(&ctx, child_uuid.clone(), peer_addr, reader, tx, writer_task);
+        attach_child_peer(
+            &ctx,
+            child_uuid.clone(),
+            peer_addr,
+            reader,
+            tx,
+            writer_task,
+            None,
+        );
         Ok(child_uuid)
     })
     .await
@@ -419,12 +428,13 @@ pub async fn handle_accepted_child_stream(
 }
 
 /// Called by a parent relay that DIALED a passive child node (`CONNECTSTART` or `SSHTUNNELREQ`).
-pub async fn handle_dialed_child_stream(
+pub(crate) async fn handle_dialed_child_stream(
     ctx: Arc<NodeContext>,
     mut reader: FrameReader<ReadHalf<BoxStream>>,
     tx: FrameSender,
     writer_task: JoinHandle<Result<(), TransportError>>,
     peer_addr: String,
+    keepalive: Option<Arc<dyn Send + Sync>>,
 ) -> Result<String, TransportError> {
     timeout(HANDSHAKE_TIMEOUT, async {
         let hi_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::HI, TEMP_ROUTE)?;
@@ -459,7 +469,15 @@ pub async fn handle_dialed_child_stream(
             &peer_addr,
         )
         .await?;
-        attach_child_peer(&ctx, child_uuid.clone(), peer_addr, reader, tx, writer_task);
+        attach_child_peer(
+            &ctx,
+            child_uuid.clone(),
+            peer_addr,
+            reader,
+            tx,
+            writer_task,
+            keepalive,
+        );
         Ok(child_uuid)
     })
     .await

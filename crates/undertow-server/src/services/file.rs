@@ -186,7 +186,7 @@ pub(crate) async fn upload_file(
         )
         .await
     {
-        inner.acks.cancel(AckKind::UploadStat, node_uuid);
+        inner.acks.cancel_ticket(AckKind::UploadStat, node_uuid, res_rx);
         report(&cb, FileProgress::Failed);
         return Err(e).context("failed to send FILESTATREQ to node");
     }
@@ -315,8 +315,9 @@ pub(crate) async fn download_file(
 
     match first {
         DownloadStatus::Started => {}
+        DownloadStatus::Completed(bytes) => return Ok(bytes),
         DownloadStatus::Failed(msg) => anyhow::bail!("unable to download file: {msg}"),
-        _ => anyhow::bail!("unexpected download state"),
+        DownloadStatus::WaitingStat => anyhow::bail!("unexpected download state"),
     }
 
     let final_status = wait_status(&mut status_rx, |s| {
@@ -502,7 +503,6 @@ pub(crate) fn cleanup_files_for_node(inner: &Arc<ControllerInner>, node_uuid: &s
 
 pub(crate) fn cleanup_all_files(inner: &Arc<ControllerInner>) {
     inner.files.clear_uploads();
-    inner.acks.cancel(AckKind::UploadStat, "");
     for k in inner.files.download_keys() {
         fail_download_for_node(inner, &k, "controller link lost");
     }

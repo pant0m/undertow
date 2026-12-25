@@ -50,14 +50,26 @@ async fn run_ssh(
     mut stdin_rx: mpsc::Receiver<Vec<u8>>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let result = establish_ssh_shell(&addr, method, &username, &password, &certificate).await;
+    let result = tokio::select! {
+        _ = cancel_rx.changed() => {
+            ctx.sessions.clear_if_current(NodeSessionKind::Ssh, id);
+            return;
+        }
+        r = establish_ssh_shell(&addr, method, &username, &password, &certificate) => r,
+    };
+
+    if !ctx.sessions.is_current(NodeSessionKind::Ssh, id) {
+        return;
+    }
 
     let (handle, stream) = match result {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(%addr, error = %e, "ssh session connect failed");
-            ctx.sessions.clear_if_current(NodeSessionKind::Ssh, id);
-            let _ = ctx.send_to_controller(&Message::SSHRes { ok: 0 }).await;
+            if ctx.sessions.is_current(NodeSessionKind::Ssh, id) {
+                ctx.sessions.clear_if_current(NodeSessionKind::Ssh, id);
+                let _ = ctx.send_to_controller(&Message::SSHRes { ok: 0 }).await;
+            }
             return;
         }
     };

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -219,56 +220,89 @@ pub(crate) enum AckKind {
     ForwardTest,
     SocksReady,
     BackwardTest,
+    BackwardStop,
     SshTunnel,
     UploadStat,
     Shell,
     Ssh,
 }
 
-const ALL_ACK_KINDS: [AckKind; 9] = [
+const ALL_ACK_KINDS: [AckKind; 10] = [
     AckKind::Listen,
     AckKind::Connect,
     AckKind::ForwardTest,
     AckKind::SocksReady,
     AckKind::BackwardTest,
+    AckKind::BackwardStop,
     AckKind::SshTunnel,
     AckKind::UploadStat,
     AckKind::Shell,
     AckKind::Ssh,
 ];
 
-type AckQueueMap = HashMap<(AckKind, String), VecDeque<oneshot::Sender<bool>>>;
+pub(crate) struct AckTicket {
+    id: u64,
+    rx: oneshot::Receiver<bool>,
+}
+
+type AckQueueMap = HashMap<(AckKind, String), VecDeque<(u64, oneshot::Sender<bool>)>>;
 
 /// Unified asynchronous request-response correlation registry keyed by `(AckKind, node_uuid)`.
-#[derive(Default)]
+/// Each registration receives a unique `AckTicket` so cancelling or timing out a single request
+/// never disturbs concurrent sibling requests on the same `(AckKind, node_uuid)`.
 pub(crate) struct AckRegistry {
+    next_id: AtomicU64,
     inner: Mutex<AckQueueMap>,
 }
 
+impl Default for AckRegistry {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
 impl AckRegistry {
-    pub fn register(&self, kind: AckKind, node_uuid: &str) -> oneshot::Receiver<bool> {
+    pub fn register(&self, kind: AckKind, node_uuid: &str) -> AckTicket {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.inner
-            .lock()
-            .unwrap()
-            .entry((kind, node_uuid.to_string()))
-            .or_default()
-            .push_back(tx);
-        rx
+        let mut guard = self.inner.lock().unwrap();
+        let queue = guard.entry((kind, node_uuid.to_string())).or_default();
+        queue.retain(|(_, existing)| !existing.is_closed());
+        queue.push_back((id, tx));
+        AckTicket { id, rx }
     }
 
     pub async fn await_ack(
         &self,
         kind: AckKind,
         node_uuid: &str,
-        rx: oneshot::Receiver<bool>,
+        ticket: AckTicket,
         timeout_dur: Duration,
     ) -> bool {
+        let AckTicket { id, rx } = ticket;
         match timeout(timeout_dur, rx).await {
             Ok(Ok(ok)) => ok,
             _ => {
-                self.cancel(kind, node_uuid);
+                self.cancel_ticket_id(kind, node_uuid, id);
                 false
+            }
+        }
+    }
+
+    pub fn cancel_ticket(&self, kind: AckKind, node_uuid: &str, ticket: AckTicket) {
+        self.cancel_ticket_id(kind, node_uuid, ticket.id);
+    }
+
+    fn cancel_ticket_id(&self, kind: AckKind, node_uuid: &str, id: u64) {
+        let key = (kind, node_uuid.to_string());
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(queue) = guard.get_mut(&key) {
+            queue.retain(|(entry_id, tx)| *entry_id != id && !tx.is_closed());
+            if queue.is_empty() {
+                guard.remove(&key);
             }
         }
     }
@@ -277,7 +311,7 @@ impl AckRegistry {
         let key = (kind, node_uuid.to_string());
         let mut guard = self.inner.lock().unwrap();
         if let Some(queue) = guard.get_mut(&key) {
-            while let Some(tx) = queue.pop_front() {
+            while let Some((_, tx)) = queue.pop_front() {
                 if tx.send(ok).is_ok() {
                     if queue.is_empty() {
                         guard.remove(&key);

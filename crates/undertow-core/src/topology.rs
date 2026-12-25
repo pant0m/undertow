@@ -61,10 +61,6 @@ impl Topology {
         self.nodes.is_empty()
     }
 
-    pub fn contains_id(&self, id_num: usize) -> bool {
-        self.nodes.contains_key(&id_num)
-    }
-
     pub fn uuid_for_id(&self, id_num: usize) -> Option<&str> {
         self.nodes.get(&id_num).map(|n| n.uuid.as_str())
     }

@@ -393,8 +393,9 @@ impl Controller {
         } else {
             String::new()
         };
-        let rx = self.inner.acks.register(AckKind::Listen, node_uuid);
-        self.inner
+        let ticket = self.inner.acks.register(AckKind::Listen, node_uuid);
+        if let Err(e) = self
+            .inner
             .send_to_node(
                 node_uuid,
                 &Message::ListenReq {
@@ -402,11 +403,17 @@ impl Controller {
                     addr: final_addr,
                 },
             )
-            .await?;
+            .await
+        {
+            self.inner
+                .acks
+                .cancel_ticket(AckKind::Listen, node_uuid, ticket);
+            return Err(e);
+        }
         let ok = self
             .inner
             .acks
-            .await_ack(AckKind::Listen, node_uuid, rx, Duration::from_secs(15))
+            .await_ack(AckKind::Listen, node_uuid, ticket, Duration::from_secs(15))
             .await;
         if !ok {
             if method == 0 {
@@ -423,14 +430,21 @@ impl Controller {
     pub async fn connect_node(&self, node_uuid: &str, addr: &str) -> anyhow::Result<()> {
         let (normal, _) = parse_listen_addr(addr)
             .map_err(|_| anyhow::anyhow!("invalid target node address {addr}"))?;
-        let rx = self.inner.acks.register(AckKind::Connect, node_uuid);
-        self.inner
+        let ticket = self.inner.acks.register(AckKind::Connect, node_uuid);
+        if let Err(e) = self
+            .inner
             .send_to_node(node_uuid, &Message::ConnectStart { addr: normal })
-            .await?;
+            .await
+        {
+            self.inner
+                .acks
+                .cancel_ticket(AckKind::Connect, node_uuid, ticket);
+            return Err(e);
+        }
         let ok = self
             .inner
             .acks
-            .await_ack(AckKind::Connect, node_uuid, rx, Duration::from_secs(35))
+            .await_ack(AckKind::Connect, node_uuid, ticket, Duration::from_secs(35))
             .await;
         if !ok {
             anyhow::bail!("Cannot connect to node {addr}");
@@ -611,8 +625,9 @@ impl Controller {
 
         let certificate = load_ssh_certificate(method, key_path, "sshtunnel").await?;
 
-        let rx = self.inner.acks.register(AckKind::SshTunnel, node_uuid);
-        self.inner
+        let ticket = self.inner.acks.register(AckKind::SshTunnel, node_uuid);
+        if let Err(e) = self
+            .inner
             .send_to_node(
                 node_uuid,
                 &Message::SSHTunnelReq {
@@ -624,11 +639,22 @@ impl Controller {
                     certificate,
                 },
             )
-            .await?;
+            .await
+        {
+            self.inner
+                .acks
+                .cancel_ticket(AckKind::SshTunnel, node_uuid, ticket);
+            return Err(e);
+        }
         let ok = self
             .inner
             .acks
-            .await_ack(AckKind::SshTunnel, node_uuid, rx, Duration::from_secs(45))
+            .await_ack(
+                AckKind::SshTunnel,
+                node_uuid,
+                ticket,
+                Duration::from_secs(45),
+            )
             .await;
         if !ok {
             anyhow::bail!("Fail to add target node via SSHTunnel");

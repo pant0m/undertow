@@ -104,8 +104,9 @@ def find_local_reuse_ip() -> str | None:
                 reuse.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             reuse.bind((ip, port))
             reuse.listen(16)
+            reuse.settimeout(1.5)
 
-            client = socket.create_connection((ip, port), timeout=2)
+            client = socket.create_connection((ip, port), timeout=1.5)
             accepted, _ = reuse.accept()
             return ip
         except OSError:
@@ -1772,8 +1773,9 @@ def main() -> int:
             timeout=300,
         )
 
-    node_bin = WS_ROOT / "target/release/undertow-node"
-    srv_bin = WS_ROOT / "target/release/undertow-server"
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(WS_ROOT / "target")))
+    node_bin = target_dir / "release/undertow-node"
+    srv_bin = target_dir / "release/undertow-server"
     assert node_bin.exists() and srv_bin.exists(), "release binaries missing; run without --skip-build"
 
     scenario_multihop_raw(node_bin, srv_bin)

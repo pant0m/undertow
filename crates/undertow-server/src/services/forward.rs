@@ -111,7 +111,7 @@ pub(crate) async fn start_forward(
         .with_context(|| format!("failed to bind local forward listener on {bind_addr}"))?;
 
     let ready_rx = inner.acks.register(AckKind::ForwardTest, node_uuid);
-    inner
+    if let Err(e) = inner
         .send_to_node(
             node_uuid,
             &Message::ForwardTest {
@@ -119,7 +119,12 @@ pub(crate) async fn start_forward(
             },
         )
         .await
-        .context("failed to send FORWARDTEST to node")?;
+    {
+        inner
+            .acks
+            .cancel_ticket(AckKind::ForwardTest, node_uuid, ready_rx);
+        return Err(e).context("failed to send FORWARDTEST to node");
+    }
 
     if !inner
         .acks
@@ -135,6 +140,7 @@ pub(crate) async fn start_forward(
             "fail to forward port {bind_addr} to remote addr {target_addr}, remote addr is not responding"
         );
     }
+    inner.ensure_node_online(node_uuid)?;
 
     let seqs: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
     let metrics = TunnelMetrics::new();

@@ -161,7 +161,7 @@ pub(crate) async fn start_socks(
         .with_context(|| format!("failed to bind local socks listener on {bind_addr}"))?;
 
     let ready_rx = inner.acks.register(AckKind::SocksReady, node_uuid);
-    inner
+    if let Err(e) = inner
         .send_to_node(
             node_uuid,
             &Message::SocksStart {
@@ -170,7 +170,12 @@ pub(crate) async fn start_socks(
             },
         )
         .await
-        .context("failed to send SOCKSSTART to node")?;
+    {
+        inner
+            .acks
+            .cancel_ticket(AckKind::SocksReady, node_uuid, ready_rx);
+        return Err(e).context("failed to send SOCKSSTART to node");
+    }
 
     if !inner
         .acks
@@ -186,6 +191,7 @@ pub(crate) async fn start_socks(
             "fail to start socks on node {node_uuid} (agent not ready or already running)"
         );
     }
+    inner.ensure_node_online(node_uuid)?;
 
     let seqs: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
     let metrics = TunnelMetrics::new();

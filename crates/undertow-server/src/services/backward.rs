@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,7 +26,6 @@ pub(crate) struct BackwardRegistry {
     op_lock: tokio::sync::Mutex<()>,
     services: Mutex<HashMap<String, Vec<BackwardServiceEntry>>>,
     seq_rport: Mutex<HashMap<u64, String>>,
-    stop_seq: AtomicU64,
 }
 
 impl BackwardRegistry {
@@ -183,6 +181,7 @@ pub(crate) async fn start_backward(
             "fail to map remote port {rport} to local port {lport}: node cannot listen on port {rport}"
         );
     }
+    inner.ensure_node_online(node_uuid)?;
 
     inner.backwards.push(
         node_uuid.to_string(),
@@ -317,10 +316,9 @@ pub(crate) async fn stop_backward(
         }
     };
 
-    let before = inner.backwards.stop_seq.load(Ordering::SeqCst);
-    let mut epoch_rx = inner.subscribe_epoch();
+    let ticket = inner.acks.register(AckKind::BackwardStop, node_uuid);
 
-    inner
+    if let Err(e) = inner
         .send_to_node(
             node_uuid,
             &Message::BackwardStop {
@@ -329,21 +327,21 @@ pub(crate) async fn stop_backward(
             },
         )
         .await
-        .context("failed to send BACKWARDSTOP to node")?;
+    {
+        inner.acks.cancel_ticket(AckKind::BackwardStop, node_uuid, ticket);
+        return Err(e).context("failed to send BACKWARDSTOP to node");
+    }
 
-    let wait_result = timeout(Duration::from_secs(10), async {
-        loop {
-            if inner.backwards.stop_seq.load(Ordering::SeqCst) > before {
-                break;
-            }
-            if epoch_rx.changed().await.is_err() {
-                break;
-            }
-        }
-    })
-    .await;
-
-    if wait_result.is_err() {
+    if !inner
+        .acks
+        .await_ack(
+            AckKind::BackwardStop,
+            node_uuid,
+            ticket,
+            Duration::from_secs(10),
+        )
+        .await
+    {
         anyhow::bail!("timed out waiting for BACKWARDSTOPDONE from node {node_uuid}");
     }
     inner.bump_epoch();
@@ -383,7 +381,7 @@ pub(crate) fn handle_backward_stop_done(
             .remove_port_for_node(node_uuid, rport, &inner.backward_mux);
     }
 
-    inner.backwards.stop_seq.fetch_add(1, Ordering::SeqCst);
+    inner.acks.complete(AckKind::BackwardStop, node_uuid, true);
     inner.bump_epoch();
 }
 

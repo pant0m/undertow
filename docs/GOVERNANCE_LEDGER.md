@@ -72,7 +72,7 @@ graph TD
 | `undertow-node` | 入站分片写通道与出站 `FILESTATRES` 等待表 | `NodeContext::files` (`NodeFileRegistry`) | 传输完成或错误 / `reset_active_tunnels` |
 | `undertow-node` | 本地 Shell 与远端 SSH 交互会话槽 | `NodeContext::sessions` (`NodeSessionRegistry`) | `SHELLEXIT`/`SSHEXIT` / `reset_active_tunnels` |
 | `undertow-server` | 多级拓扑树与历史节点元数据缓存 | `ControllerInner` (`Topology`) | 根链路断开 `clear_root_link` / `NODEOFFLINE` |
-| `undertow-server` | 9 类异步控制请求-应答等待队列 | `ControllerInner::acks` (`AckRegistry`) | 超时自动取消 / 节点下线 `cancel_node` / `clear_all` |
+| `undertow-server` | 10 类异步控制请求-应答等待队列（含 `BackwardStop`） | `ControllerInner::acks` (`AckRegistry`, `AckTicket`) | 票据级精准取消 / 节点下线 `cancel_node` / `clear_all` |
 | `undertow-server` | 本地 SOCKS5 / Forward / Backward 监听服务与 UDP 中继 | `ControllerInner` 隧道服务表 + `FinTracker` | `stop_*` / `cleanup_node_services` / `cleanup_all_services` |
 | `undertow-server` | 服务端活跃 Shell / SSH 会话与上传下载任务 | `ControllerInner` 会话与文件注册表 | 会话结束 / 节点下线与全量清理 |
 
@@ -84,3 +84,4 @@ graph TD
 - [x] **Batch 2**：`undertow-protocol::socks5` RFC 1928 线级编解码单一权威化与调用方迁移
 - [x] **Batch 3**：`NodeContext` 与 `ControllerInner` 裸锁收紧与领域注册表封装
 - [x] **Batch 4**：`repl` 模块平铺拆分、`[workspace.lints]` 与 `architecture_contracts` 自动化门禁
+- [x] **Batch 5（独立复审加固）**：PreAuth 定长无侧信道校验与回写超时、`InteractiveSessionHandle` 越代误关防护、`AckTicket` 票据级并发隔离并合入 `BackwardStop`、极速下载状态竞态修复、`ReplHelper` 路径补全偏移修复及 6 处零调用冗余代码清理

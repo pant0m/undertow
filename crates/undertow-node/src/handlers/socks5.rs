@@ -63,7 +63,7 @@ impl StepReader {
     async fn ensure(&mut self, n: usize) -> Result<(), ()> {
         while self.buf.len() < n {
             let deadline = Instant::now() + HANDSHAKE_STEP_TIMEOUT;
-            match timeout_at(deadline, self.rx.recv()).await {
+            match tokio::time::timeout_at(deadline, self.rx.recv()).await {
                 Ok(Some(chunk)) => self.buf.extend_from_slice(&chunk),
                 _ => return Err(()),
             }
@@ -75,13 +75,6 @@ impl StepReader {
         self.ensure(n).await?;
         Ok(self.buf.split_to(n).to_vec())
     }
-}
-
-async fn timeout_at<F: std::future::Future>(
-    deadline: Instant,
-    fut: F,
-) -> Result<F::Output, tokio::time::error::Elapsed> {
-    tokio::time::timeout_at(deadline, fut).await
 }
 
 async fn send_socks_tcp_bytes(ctx: &NodeContext, seq: u64, data: Vec<u8>) -> bool {
@@ -125,7 +118,7 @@ async fn run_socks_session(
     };
 
     let (username, password) = ctx.socks.credentials();
-    let has_creds = !username.is_empty() && !password.is_empty();
+    let has_creds = !username.is_empty() || !password.is_empty();
     let auth_method: u8 = if has_creds {
         if methods.contains(&AUTH_USERPASS) {
             AUTH_USERPASS

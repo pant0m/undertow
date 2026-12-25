@@ -374,7 +374,7 @@ async fn child_offline_cascade_and_reonline_preserve_ids_and_traffic() {
     let pre_conn = TcpStream::connect(pre_local).await.unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
-        n2.context().forward_mux.active_count() >= 1,
+        n2.context().active_stream_counts().1 >= 1,
         "forward stream active on N2 before upstream offline"
     );
 
@@ -390,7 +390,7 @@ async fn child_offline_cascade_and_reonline_preserve_ids_and_traffic() {
 
     // Verify N2 received and acted on UPSTREAMOFFLINE (active forward streams closed on N2).
     timeout(Duration::from_secs(3), async {
-        while n2.context().forward_mux.active_count() != 0 {
+        while n2.context().active_stream_counts().1 != 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -772,8 +772,22 @@ fn try_verify_reuse_ip(ip: &str) -> Option<String> {
     let backend = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
     let port = backend.local_addr().ok()?.port();
     let reuse = bind_reuse_sync(format!("{ip}:{port}").as_str())?;
-    let client = std::net::TcpStream::connect((ip, port)).ok()?;
-    let (accepted, _) = reuse.accept().ok()?;
+    reuse.set_nonblocking(true).ok()?;
+    let target: std::net::SocketAddr = format!("{ip}:{port}").parse().ok()?;
+    let client = std::net::TcpStream::connect_timeout(&target, Duration::from_millis(1500)).ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    let accepted = loop {
+        match reuse.accept() {
+            Ok((conn, _)) => break Some(conn),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    }?;
     drop(client);
     drop(accepted);
     drop(backend);

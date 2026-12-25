@@ -53,19 +53,13 @@ async fn iptables_reuse_listen(ctx: Arc<NodeContext>) {
         | crate::context::NodeMode::ReusePassive { listen_addr, .. } => listen_addr.clone(),
         crate::context::NodeMode::Active { .. } => String::new(),
     };
-    let port_part = root_listen
-        .rsplit_once(':')
-        .map(|(_, p)| p.to_string())
-        .unwrap_or(root_listen);
-    let Ok(port) = port_part.parse::<u16>() else {
-        let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
-        return;
+    let (_, bind_spec) = match parse_listen_addr(&root_listen) {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
+            return;
+        }
     };
-    if port == 0 {
-        let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
-        return;
-    }
-    let bind_spec = format!("0.0.0.0:{port}");
     let listener = match bind_reuse_tcp_listener(&bind_spec, false).await {
         Ok(l) => l,
         Err(_) => {
@@ -165,7 +159,7 @@ pub fn handle_connect_start(ctx: Arc<NodeContext>, addr: String) {
         let dial_cfg = ctx.config.downstream.clone();
         let result = tokio::time::timeout(Duration::from_secs(25), async {
             let (reader, tx, wt) = dial_cfg.connect(&addr, CHILDFAKE_UUID, None).await?;
-            handle_dialed_child_stream(ctx.clone(), reader, tx, wt, addr.clone()).await
+            handle_dialed_child_stream(ctx.clone(), reader, tx, wt, addr.clone(), None).await
         })
         .await;
 

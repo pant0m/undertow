@@ -62,13 +62,6 @@ impl FrameSender {
             .map_err(|_| TransportError::ChannelClosed)
     }
 
-    pub async fn send_raw_frame(&self, raw_frame: Bytes) -> Result<(), TransportError> {
-        self.tx
-            .send(OutboundItem::Frame(self.wrap_outbound(raw_frame)))
-            .await
-            .map_err(|_| TransportError::ChannelClosed)
-    }
-
     /// Waits until every frame previously queued on this sender has been written and flushed to the
     /// underlying transport stream.
     pub async fn flush(&self) -> Result<(), TransportError> {

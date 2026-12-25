@@ -12,10 +12,6 @@ pub enum CoreError {
     InvalidBindAddr,
     #[error("port must be in 1..=65535")]
     InvalidPort,
-    #[error("not enough arguments")]
-    NotEnoughArguments,
-    #[error("wrong file command format")]
-    InvalidFileCommandFormat,
 }
 
 /// Generates a 10-character lowercase hex node UUID (slices chars `11..21` of a v4 UUID hex string).
@@ -162,17 +158,6 @@ pub fn validate_nonzero_port_spec(spec: &str) -> Result<u16, CoreError> {
     Ok(port)
 }
 
-pub fn is_ipv4_literal(host: &str) -> bool {
-    for b in host.bytes() {
-        match b {
-            b'.' => return true,
-            b':' => return false,
-            _ => {}
-        }
-    }
-    false
-}
-
 pub fn compute_slice_count(file_size: u64) -> u64 {
     if file_size == 0 {
         0
@@ -181,42 +166,8 @@ pub fn compute_slice_count(file_size: u64) -> u64 {
     }
 }
 
-/// Parses two file paths from CLI tokens, supporting double-quoted paths containing spaces.
-pub fn parse_file_command_args(tokens: &[&str]) -> Result<(String, String), CoreError> {
-    if tokens.len() < 2 {
-        return Err(CoreError::NotEnoughArguments);
-    }
-    if tokens.len() == 2 && !tokens[0].contains('"') && !tokens[1].contains('"') {
-        return Ok((tokens[0].to_string(), tokens[1].to_string()));
-    }
-
-    let joined = tokens.join(" ");
-    let quote_count = joined.chars().filter(|&c| c == '"').count();
-    if quote_count == 0 || quote_count % 2 != 0 {
-        return Err(CoreError::InvalidFileCommandFormat);
-    }
-
-    let parts: Vec<String> = joined
-        .split('"')
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-
-    if parts.len() == 2 {
-        Ok((parts[0].clone(), parts[1].clone()))
-    } else {
-        Err(CoreError::InvalidFileCommandFormat)
-    }
-}
-
 pub fn utf8_to_gbk(input: &str) -> Vec<u8> {
     let (cow, _, _) = GBK.encode(input);
-    cow.into_owned()
-}
-
-pub fn gbk_to_utf8(input: &[u8]) -> String {
-    let (cow, _, _) = GBK.decode(input);
     cow.into_owned()
 }
 
@@ -353,7 +304,8 @@ mod tests {
         let text = "中文路径测试123";
         let gbk = utf8_to_gbk(text);
         assert_ne!(gbk, text.as_bytes());
-        assert_eq!(gbk_to_utf8(&gbk), text);
+        let mut dec = GbkStreamDecoder::new();
+        assert_eq!(dec.decode_chunk(&gbk, true), text);
     }
 
     #[test]
@@ -373,19 +325,9 @@ mod tests {
     }
 
     #[test]
-    fn slice_count_and_quoted_paths() {
+    fn slice_count_boundaries() {
         assert_eq!(compute_slice_count(0), 0);
         assert_eq!(compute_slice_count(30_720), 1);
         assert_eq!(compute_slice_count(30_721), 2);
-
-        assert_eq!(
-            parse_file_command_args(&["/tmp/a.bin", "/tmp/b.bin"]).unwrap(),
-            ("/tmp/a.bin".into(), "/tmp/b.bin".into())
-        );
-        assert_eq!(
-            parse_file_command_args(&["\"/Users/test/My", "Docs/a.txt\"", "\"/tmp/b", "c.txt\""])
-                .unwrap(),
-            ("/Users/test/My Docs/a.txt".into(), "/tmp/b c.txt".into())
-        );
     }
 }

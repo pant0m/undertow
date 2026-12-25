@@ -44,8 +44,10 @@ impl Completer for ReplHelper {
         }
         let prefix = &line[..pos];
         let start = prefix
-            .rfind(char::is_whitespace)
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map(|(i, ch)| i + ch.len_utf8())
             .unwrap_or(0);
         let word = &prefix[start..];
         let before = prefix[..start].trim();
@@ -77,8 +79,7 @@ impl Completer for ReplHelper {
                     ids
                 }
                 "upload" | "download" => {
-                    let (_, pairs) = self.file_completer.complete(line, pos, ctx)?;
-                    return Ok((start, pairs));
+                    return self.file_completer.complete(line, pos, ctx);
                 }
                 _ => Vec::new(),
             }

@@ -11,7 +11,7 @@ use undertow_protocol::Message;
 use crate::app::ControllerInner;
 use crate::services::common::AckKind;
 
-const SESSION_EVENT_BUFFER: usize = 512;
+const SESSION_EVENT_BUFFER: usize = 2048;
 const SHELL_START_TIMEOUT: Duration = Duration::from_secs(30);
 const SSH_START_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -67,7 +67,7 @@ impl SessionRegistry {
         }
     }
 
-    fn remove_if_matches(&self, kind: SessionKind, node_uuid: &str, id: u64) {
+    fn remove_if_matches(&self, kind: SessionKind, node_uuid: &str, id: u64) -> bool {
         let removed = {
             let mut guard = self.slots.lock().unwrap();
             let key = (kind, node_uuid.to_string());
@@ -79,6 +79,9 @@ impl SessionRegistry {
         };
         if let Some(slot) = removed {
             let _ = slot.event_tx.try_send(SessionEvent::Exited);
+            true
+        } else {
+            false
         }
     }
 
@@ -174,6 +177,14 @@ impl InteractiveSessionHandle {
         loop {
             match guard.recv().await {
                 Some(SessionEvent::Output(s)) if s.is_empty() => continue,
+                Some(SessionEvent::Exited) => {
+                    self.closed.store(true, Ordering::SeqCst);
+                    return Some(SessionEvent::Exited);
+                }
+                None => {
+                    self.closed.store(true, Ordering::SeqCst);
+                    return None;
+                }
                 other => return other,
             }
         }
@@ -184,14 +195,16 @@ impl InteractiveSessionHandle {
             return;
         }
         if let Some(inner) = self.inner.upgrade() {
-            inner
+            if inner
                 .sessions
-                .remove_if_matches(self.kind, &self.node_uuid, self.id);
-            let msg = match self.kind {
-                SessionKind::Shell => Message::ShellExit { ok: 1 },
-                SessionKind::Ssh => Message::SSHExit { ok: 1 },
-            };
-            let _ = inner.send_to_node(&self.node_uuid, &msg).await;
+                .remove_if_matches(self.kind, &self.node_uuid, self.id)
+            {
+                let msg = match self.kind {
+                    SessionKind::Shell => Message::ShellExit { ok: 1 },
+                    SessionKind::Ssh => Message::SSHExit { ok: 1 },
+                };
+                let _ = inner.send_to_node(&self.node_uuid, &msg).await;
+            }
         }
     }
 }
@@ -202,19 +215,21 @@ impl Drop for InteractiveSessionHandle {
             return;
         }
         if let Some(inner) = self.inner.upgrade() {
-            inner
+            let was_current = inner
                 .sessions
                 .remove_if_matches(self.kind, &self.node_uuid, self.id);
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                let node_uuid = self.node_uuid.clone();
-                let kind = self.kind;
-                rt.spawn(async move {
-                    let msg = match kind {
-                        SessionKind::Shell => Message::ShellExit { ok: 1 },
-                        SessionKind::Ssh => Message::SSHExit { ok: 1 },
-                    };
-                    let _ = inner.send_to_node(&node_uuid, &msg).await;
-                });
+            if was_current {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let node_uuid = self.node_uuid.clone();
+                    let kind = self.kind;
+                    rt.spawn(async move {
+                        let msg = match kind {
+                            SessionKind::Shell => Message::ShellExit { ok: 1 },
+                            SessionKind::Ssh => Message::SSHExit { ok: 1 },
+                        };
+                        let _ = inner.send_to_node(&node_uuid, &msg).await;
+                    });
+                }
             }
         }
     }
@@ -244,7 +259,7 @@ pub(crate) async fn start_shell(
         inner
             .sessions
             .remove_if_matches(SessionKind::Shell, node_uuid, id);
-        inner.acks.cancel(ack_kind, node_uuid);
+        inner.acks.cancel_ticket(ack_kind, node_uuid, rx_ack);
         return Err(e);
     }
 
@@ -315,7 +330,7 @@ pub(crate) async fn start_ssh(
         inner
             .sessions
             .remove_if_matches(SessionKind::Ssh, node_uuid, id);
-        inner.acks.cancel(ack_kind, node_uuid);
+        inner.acks.cancel_ticket(ack_kind, node_uuid, rx_ack);
         return Err(e);
     }
 

@@ -88,24 +88,44 @@ impl SocksAddr {
     }
 
     /// Parses `"host:port"` or `"[ipv6]:port"` into a `SocksAddr`.
+    /// Rejects unbracketed IPv6 literals, mismatched brackets, and invalid domain characters.
     pub fn parse_target(target_addr: &str) -> Result<Self, Socks5Error> {
-        let (host_raw, port_str) = target_addr
-            .rsplit_once(':')
+        let trimmed = target_addr.trim();
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            let (host, port_part) = rest
+                .split_once(']')
+                .ok_or_else(|| Socks5Error::InvalidTargetAddr(target_addr.to_string()))?;
+            let port_str = port_part
+                .strip_prefix(':')
+                .ok_or_else(|| Socks5Error::InvalidTargetAddr(target_addr.to_string()))?;
+            let v6: Ipv6Addr = host
+                .parse()
+                .map_err(|_| Socks5Error::InvalidTargetAddr(target_addr.to_string()))?;
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| Socks5Error::InvalidTargetAddr(target_addr.to_string()))?;
+            return Ok(Self {
+                host: SocksHost::Ipv6(v6),
+                port,
+            });
+        }
+
+        let (host, port_str) = trimmed
+            .split_once(':')
             .ok_or_else(|| Socks5Error::InvalidTargetAddr(target_addr.to_string()))?;
-        let host = host_raw.trim_start_matches('[').trim_end_matches(']');
-        if host.is_empty() {
+        if host.is_empty()
+            || port_str.contains(':')
+            || host.contains(['[', ']'])
+            || host.chars().any(char::is_whitespace)
+        {
             return Err(Socks5Error::InvalidTargetAddr(target_addr.to_string()));
         }
         let port: u16 = port_str
             .parse()
             .map_err(|_| Socks5Error::InvalidTargetAddr(target_addr.to_string()))?;
-        match host.parse::<IpAddr>() {
-            Ok(IpAddr::V4(v4)) => Ok(Self {
+        match host.parse::<Ipv4Addr>() {
+            Ok(v4) => Ok(Self {
                 host: SocksHost::Ipv4(v4),
-                port,
-            }),
-            Ok(IpAddr::V6(v6)) => Ok(Self {
-                host: SocksHost::Ipv6(v6),
                 port,
             }),
             Err(_) => Self::domain(host, port),
@@ -338,5 +358,10 @@ mod tests {
             encode_udp_header_socket_addr(&sa),
             vec![0, 0, 0, 1, 127, 0, 0, 1, 0x23, 0x28]
         );
+
+        assert!(SocksAddr::parse_target("::1").is_err());
+        assert!(SocksAddr::parse_target("2001:db8::8080").is_err());
+        assert!(SocksAddr::parse_target("[::1:8080").is_err());
+        assert!(SocksAddr::parse_target("a:b:80").is_err());
     }
 }

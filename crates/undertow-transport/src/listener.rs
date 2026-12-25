@@ -12,6 +12,7 @@ use undertow_crypto::{derive_preauth_token, PREAUTH_TOKEN_LEN};
 use crate::preauth::ct_eq_token;
 
 pub const REUSE_PREAUTH_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
+const PREAUTH_FRAGMENT_COALESCE_TIMEOUT: Duration = Duration::from_millis(80);
 pub const FALLBACK_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn resolve_socket_addr(spec: &str) -> io::Result<SocketAddr> {
@@ -122,7 +123,12 @@ where
     let deadline = Instant::now() + REUSE_PREAUTH_PEEK_TIMEOUT;
 
     while read_total < PREAUTH_TOKEN_LEN {
-        match timeout_at(deadline, stream.read(&mut buf[read_total..])).await {
+        let step_deadline = if read_total == 0 {
+            deadline
+        } else {
+            (Instant::now() + PREAUTH_FRAGMENT_COALESCE_TIMEOUT).min(deadline)
+        };
+        match timeout_at(step_deadline, stream.read(&mut buf[read_total..])).await {
             Ok(Ok(0)) => {
                 return if read_total == 0 {
                     PreauthPeekOutcome::Closed
@@ -135,12 +141,6 @@ where
             }
             Ok(Ok(n)) => {
                 read_total += n;
-                if buf[..read_total] != expected[..read_total] {
-                    return PreauthPeekOutcome::Fallback {
-                        stream,
-                        prefix: buf[..read_total].to_vec(),
-                    };
-                }
             }
             Ok(Err(_)) => return PreauthPeekOutcome::Closed,
             Err(_) => {
@@ -153,10 +153,15 @@ where
     }
 
     if ct_eq_token(&buf, &expected) {
-        if stream.write_all(&expected).await.is_err() || stream.flush().await.is_err() {
-            return PreauthPeekOutcome::Closed;
+        let echo_res = timeout_at(deadline, async {
+            stream.write_all(&expected).await?;
+            stream.flush().await
+        })
+        .await;
+        match echo_res {
+            Ok(Ok(())) => PreauthPeekOutcome::Matched(stream),
+            _ => PreauthPeekOutcome::Closed,
         }
-        PreauthPeekOutcome::Matched(stream)
     } else {
         PreauthPeekOutcome::Fallback {
             stream,

@@ -101,11 +101,16 @@ async fn start_ssh_tunnel(
 
     let (reader, tx, writer_task) = ctx.config.downstream.spawn_channel(stream, CONTROLLER_UUID);
     let peer_label = format!("127.0.0.1:{target_port}");
-    let child_uuid = handle_dialed_child_stream(ctx.clone(), reader, tx, writer_task, peer_label)
-        .await
-        .map_err(|e| format!("target node handshake over sshtunnel failed: {e}"))?;
-
-    ctx.peers.retain_ssh_tunnel(child_uuid.clone(), handle);
+    let child_uuid = handle_dialed_child_stream(
+        ctx.clone(),
+        reader,
+        tx,
+        writer_task,
+        peer_label,
+        Some(handle),
+    )
+    .await
+    .map_err(|e| format!("target node handshake over sshtunnel failed: {e}"))?;
 
     Ok(child_uuid)
 }

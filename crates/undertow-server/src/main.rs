@@ -15,7 +15,7 @@ use undertow_transport::endpoint::{UpstreamProxy, WireMode};
 use undertow_server::repl::{
     format_event, PromptRequest, ReplEditor, ReplHelper, ReplResult, ReplSession,
 };
-use undertow_server::{Controller, ControllerConfig, ControllerEvent, ControllerMode};
+use undertow_server::{Controller, ControllerConfig, ControllerMode};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -117,10 +117,6 @@ fn write_prompt_block(req: &PromptRequest) {
     let _ = out.flush();
 }
 
-fn format_async_event(ev: &ControllerEvent) -> Option<String> {
-    format_event(ev)
-}
-
 fn spawn_batch_event_printer(
     controller: &Controller,
     out_lock: Arc<AsyncMutex<()>>,
@@ -134,7 +130,7 @@ fn spawn_batch_event_printer(
                 res = ev_rx.recv() => {
                     match res {
                         Ok(ev) => {
-                            if let Some(text) = format_async_event(&ev) {
+                            if let Some(text) = format_event(&ev) {
                                 let _guard = out_lock.lock().await;
                                 print_lines(&[text]);
                             }
@@ -456,7 +452,7 @@ async fn run_interactive_tty(controller: Controller) -> Result<()> {
                 res = ev_rx.recv() => {
                     match res {
                         Ok(ev) => {
-                            if let Some(text) = format_async_event(&ev) {
+                            if let Some(text) = format_event(&ev) {
                                 println!("{text}");
                                 let _ = std::io::stdout().flush();
                             }
