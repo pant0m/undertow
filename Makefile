@@ -1,6 +1,6 @@
 CARGO ?= $(shell [ -x "$(HOME)/.cargo/bin/cargo" ] && echo "$(HOME)/.cargo/bin/cargo" || echo cargo)
 
-.PHONY: all build release clippy test test-unit test-fullstack test-e2e \
+.PHONY: all build release clippy check-arch test test-unit test-fullstack test-e2e \
 	cross-windows-x64 cross-musl-aarch64 cross-musl-x86_64 clean
 
 all: build
@@ -14,6 +14,9 @@ release:
 clippy:
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
+check-arch:
+	$(CARGO) test -p undertow-server --test architecture_contracts
+
 test: build
 	$(CARGO) test --workspace -- --test-threads=4
 
@@ -21,7 +24,7 @@ test-unit:
 	$(CARGO) test -p undertow-crypto -p undertow-protocol -p undertow-core -p undertow-transport
 
 test-fullstack: build
-	$(CARGO) test -p undertow-server --test server_binary --test fullstack_tunnels --test fullstack_topology --test session_and_http --test all_protocols_live -- --test-threads=4
+	$(CARGO) test -p undertow-server --test architecture_contracts --test server_binary --test fullstack_tunnels --test fullstack_topology --test session_and_http --test all_protocols_live -- --test-threads=4
 
 test-e2e: release
 	python3 scripts/e2e_full_matrix.py --skip-build

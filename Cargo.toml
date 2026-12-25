@@ -15,6 +15,14 @@ edition = "2021"
 license = "MIT"
 rust-version = "1.89"
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
 [workspace.dependencies]
 undertow-crypto = { path = "crates/undertow-crypto" }
 undertow-protocol = { path = "crates/undertow-protocol" }

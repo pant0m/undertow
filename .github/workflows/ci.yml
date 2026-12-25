@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Architecture, Lint & Full Test Matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Enforce workspace Clippy & forbidden unsafe
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Enforce architecture boundary contracts
+        run: cargo test -p undertow-server --test architecture_contracts
+      - name: Build binaries
+        run: cargo build -p undertow-server -p undertow-node
+      - name: Run full workspace unit & multi-hop protocol tests
+        run: cargo test --workspace -- --test-threads=4

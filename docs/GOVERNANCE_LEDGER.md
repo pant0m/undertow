@@ -83,4 +83,4 @@ graph TD
 - [x] **Batch 1**：PreAuth TCP 分片安全校验、地址与代理配置单一权威化、冗余 Cargo 依赖清理
 - [x] **Batch 2**：`undertow-protocol::socks5` RFC 1928 线级编解码单一权威化与调用方迁移
 - [x] **Batch 3**：`NodeContext` 与 `ControllerInner` 裸锁收紧与领域注册表封装
-- [ ] **Batch 4**：`repl` 模块平铺拆分、`[workspace.lints]` 与 `architecture_contracts` 自动化门禁
+- [x] **Batch 4**：`repl` 模块平铺拆分、`[workspace.lints]` 与 `architecture_contracts` 自动化门禁
