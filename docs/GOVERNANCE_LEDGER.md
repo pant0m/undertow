@@ -60,6 +60,14 @@ graph TD
   - 按单一职责平铺拆分为 `repl/{mod,tokenizer,format,completer,commands}.rs`，保持 `undertow_server::repl::*` 对外公开 API 100% 兼容。
   - 在根 `Cargo.toml` 统一配置 `[workspace.lints]`（`unsafe_code = "forbid"` 等）并由全部 6 个 Crate 继承；新增 `architecture_contracts` 自动化契约测试与 CI 工作流，持续守护依赖 DAG、零裸锁泄漏、单文件复杂度上限与仓库纯净度。
 
+### ADR-06：无上限多根节点森林拓扑与常驻守护双通道控制面
+- **问题**：
+  1. `ControllerInner` 原先仅持有单一 `upstream_tx: RwLock<Option<FrameSender>>` 与单 `root_uuid`，被动监听在接入首台根节点后即阻塞读取，无法支撑数十至数百台独立边缘设备并发回连同一服务端，且单根断线会触发全局 `cleanup_all_services`。
+  2. `undertow-server` 生命周期原先绑定于前台 `stdin`/TTY，终端断开即触发 `controller.shutdown()`，缺少后台常驻守护与随时挂载/脱离能力。
+- **裁决**：
+  - 引入私有锁封装的 `RootLinkRegistry`（`crates/undertow-server/src/roots.rs`）与 `Topology::route_and_root` 根祖先索引，不改变 `undertow-node` 任何线级协议即可支持无上限多根星型并发直连 + 各根下挂多级子树的混合组网；使用单调 `conn_id` 实现 NAT 漂移僵尸连接无竞态抢占，并将根断线回收严格限制在 `clear_root_subtree(root_uuid)`。
+  - 引入基于 `BoxStream` 的单一权威控制面 `undertow-server::control`（`protocol` / `server` / `client`），统一承载本地 `0600` Unix Domain Socket 与 PreAuth 鉴权的 `--control-addr` TCP 控制端点，实现 `--daemon` 常驻运行与 `undertow-server attach` 全模式（TTY / `--exec` / 管道）无损挂载与脱离。
+
 ---
 
 ## 3. 状态所有权地图（State Ownership Map）
@@ -71,7 +79,9 @@ graph TD
 | `undertow-node` | SOCKS5 认证凭据与活跃 UDP 关联会话 | `NodeContext::socks` (`SocksExitRegistry`) | `SOCKSTCPFIN` / `reset_active_tunnels` |
 | `undertow-node` | 入站分片写通道与出站 `FILESTATRES` 等待表 | `NodeContext::files` (`NodeFileRegistry`) | 传输完成或错误 / `reset_active_tunnels` |
 | `undertow-node` | 本地 Shell 与远端 SSH 交互会话槽 | `NodeContext::sessions` (`NodeSessionRegistry`) | `SHELLEXIT`/`SSHEXIT` / `reset_active_tunnels` |
-| `undertow-server` | 多级拓扑树与历史节点元数据缓存 | `ControllerInner` (`Topology`) | 根链路断开 `clear_root_link` / `NODEOFFLINE` |
+| `undertow-server` | 多根节点森林拓扑与历史节点元数据缓存 | `ControllerInner` (`Topology`) | 单根断线 `clear_root_subtree` / `NODEOFFLINE` |
+| `undertow-server` | 并发直连根设备通道表、握手背压许可与代际 `conn_id` | `ControllerInner::roots` (`RootLinkRegistry`) | `preempt` / `remove_if_conn` / `disconnect_all` |
+| `undertow-server` | 常驻控制面监听（Unix `0600` Socket / PreAuth TCP）与挂载会话 | `ControlServer` (`undertow-server::control`) | 客户端脱离自动回收会话 / `ControlServer::shutdown` 清理 Socket |
 | `undertow-server` | 10 类异步控制请求-应答等待队列（含 `BackwardStop`） | `ControllerInner::acks` (`AckRegistry`, `AckTicket`) | 票据级精准取消 / 节点下线 `cancel_node` / `clear_all` |
 | `undertow-server` | 本地 SOCKS5 / Forward / Backward 监听服务与 UDP 中继 | `ControllerInner` 隧道服务表 + `FinTracker` | `stop_*` / `cleanup_node_services` / `cleanup_all_services` |
 | `undertow-server` | 服务端活跃 Shell / SSH 会话与上传下载任务 | `ControllerInner` 会话与文件注册表 | 会话结束 / 节点下线与全量清理 |
@@ -85,3 +95,4 @@ graph TD
 - [x] **Batch 3**：`NodeContext` 与 `ControllerInner` 裸锁收紧与领域注册表封装
 - [x] **Batch 4**：`repl` 模块平铺拆分、`[workspace.lints]` 与 `architecture_contracts` 自动化门禁
 - [x] **Batch 5（独立复审加固）**：PreAuth 定长无侧信道校验与回写超时、`InteractiveSessionHandle` 越代误关防护、`AckTicket` 票据级并发隔离并合入 `BackwardStop`、极速下载状态竞态修复、`ReplHelper` 路径补全偏移修复及 6 处零调用冗余代码清理
+- [x] **Batch 6（多根集群与常驻守护架构升级）**：`RootLinkRegistry` 无上限多根并发接入与 NAT 僵尸连接代际抢占、`Topology::route_and_root` 星树混合路由、`--daemon` 常驻守护进程与双通道安全 `attach` 控制面（Unix `0600` Socket + `--control-addr` PreAuth TCP），以及 200+ 并发节点集群故障隔离与守护持久化实测验证

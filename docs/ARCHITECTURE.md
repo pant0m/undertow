@@ -24,10 +24,10 @@ graph TD
 | :--- | :--- |
 | **`undertow-crypto`** | AES-256-GCM 随机 Nonce 认证加密、Gzip 流压缩、MD5 16 字节预认证令牌派生 |
 | **`undertow-protocol`** | 大端序强类型二进制帧编解码器（覆盖 `0..=53` 共 54 种控制与数据帧）、最大帧长/路由长度安全边界、中继零解密 `Forward` 透传帧模型 |
-| **`undertow-core`** | 树状多级拓扑与路由表自动重算（含环路保护与跨断线元数据恢复）、基于 `Seq (u64)` 的无队头阻塞并发流复用表 `StreamMux`、256 KiB 缓冲分片文件读写器、流式增量 GBK↔UTF-8 解码器 `GbkStreamDecoder` |
-| **`undertow-transport`** | `tokio::io::split` 读写分离与单写协程串行原子发帧通道、`rustls` + `rcgen` 动态自签 TLS、`raw` / `ws` / `http` 三种线级封装、上游 SOCKS5（无认证/账密）与 HTTP `CONNECT` 代理拨号、`SO_REUSEADDR`/`SO_REUSEPORT` 端口复用与非协议流量透明回退代理 |
+| **`undertow-core`** | 无上限多根节点森林拓扑与 `O(1)` 根祖先路由表自动重算（含环路保护与跨断线元数据恢复）、基于 `Seq (u64)` 的无队头阻塞并发流复用表 `StreamMux`、256 KiB 缓冲分片文件读写器、流式增量 GBK↔UTF-8 解码器 `GbkStreamDecoder` |
+| **`undertow-transport`** | `tokio::io::split` 读写分离与单写协程串行原子发帧通道、TCP `NODELAY` + Keepalive 半开死链探测、`rustls` + `rcgen` 动态自签 TLS、`raw` / `ws` / `http` 三种线级封装、上游 SOCKS5（无认证/账密）与 HTTP `CONNECT` 代理拨号、`SO_REUSEADDR`/`SO_REUSEPORT` 端口复用与非协议流量透明回退代理 |
 | **`undertow-node`** | 节点端主动连接/被动监听/端口复用接入、自动断线重连与级联上下线通知、多级零解密帧转发、远端 RFC 1928 SOCKS5（TCP + UDP ASSOCIATE）、正向转发、反向映射、受控交互式 Shell、纯 Rust `russh` SSH 会话与 `SSHTunnel` 跨跳桥接、带落盘同步屏障的分片文件传输 |
-| **`undertow-server`** | 服务端被动监听/主动直连/代理接入、根节点重连恢复、树状拓扑可视化与全局隧道流量监控、本地 SOCKS5/正向/反向服务监听器、分片文件收发进度渲染、`rustyline` 跨平台交互控制台及 `--exec` / 管道批处理引擎 |
+| **`undertow-server`** | 服务端多根并发接入与 `RootLinkRegistry` 代际连接抢占、多目标主动连接（`ActiveList`）、常驻守护进程（`--daemon`）与双通道安全控制面（`attach` over Unix Socket `0600` / PreAuth TCP）、本地 SOCKS5/正向/反向服务监听器、`rustyline` 跨平台交互控制台及 `--exec` / 管道批处理引擎 |
 
 ---
 
@@ -62,4 +62,22 @@ graph TD
 
 1. **全链路有界异步背压**：服务端与节点端文件通道均采用有界缓冲队列（512 分片 × 30 KiB ≈ 15 MiB）配合异步 `.send().await` 背压传导，通过 TCP 滑动窗口自动匹配磁盘落盘速率，内存占用恒定，不随文件体积（百 MB 乃至数 GB）增长。
 2. **256 KiB 缓冲磁盘 I/O 与末片落盘屏障**：使用 `BufReader` / `BufWriter` 聚合系统调用，并在最后一个分片处设置 `SliceWriter` 刷盘同步屏障，确保上传完成返回时远端文件已 100% 落盘可立即读取或校验。
-3. **多级故障隔离与级联恢复**：中间层链路中断时，仅受影响子树级联下线并向下游广播 `UPSTREAMOFFLINE` 回收孤儿流，兄弟分支业务完全不受影响；链路恢复后自动携带原节点 UUID 级联上报 `NODEREONLINE`，完整还原原有节点编号、多跳路由与备注信息。
+3. **多级故障隔离与级联恢复**：中间层链路或任意单台根设备中断时，仅受影响子树级联下线并向下游广播 `UPSTREAMOFFLINE` 回收孤儿流，其余根设备及兄弟分支业务完全不受影响；链路恢复后自动携带原节点 UUID 级联上报 `NODEREONLINE`，完整还原原有节点编号、多跳路由与备注信息。
+
+---
+
+## 4. 无上限多根节点星树混合拓扑与常驻控制面设计
+
+### 4.1 Star + Tree 混合森林路由（零线级协议破坏）
+
+- **并发根接入注册表 `RootLinkRegistry`**：服务端被动监听器持续并发 `accept()` 新根设备（信号量仅约束**瞬时未完成握手并发数**以防半开连接洪泛，握手完成后立即释放许可，**在线根设备与子设备总数无任何硬编码上限**）。
+- **`O(1)` 根出口解析**：`Topology::recalculate_routes()` 在构建 `:` 分隔多跳路径的同时维护 `root_ancestors: HashMap<NodeUuid, RootUuid>`；服务端向任意深层节点发帧时通过 `route_and_sender(node_uuid)` 一步定位目标所属根连接通道 `FrameSender`。
+- **NAT 漂移代际抢占（Generation `conn_id` Preemption）**：每条根连接分配单调递增 `conn_id`。当公网设备因 NAT 端口漂移携带同一 UUID 重连而旧半开僵尸 TCP 尚未触发超时时，`RootLinkRegistry::preempt` 原子终止旧 I/O 协程，且旧协程退出时 `remove_if_conn(uuid, old_conn_id)` 因代际不匹配自动跳过，绝不误删新会话。
+
+### 4.2 常驻守护进程（`--daemon`）与双传输控制面（`attach`）
+
+- **数据面与控制台生命周期解耦**：`--daemon` 模式下 `Controller` 随进程常驻并监听 `SIGINT`/`SIGTERM`，忽略标准输入 `EOF` 且不因初始无设备在线而超时退出。
+- **双通道统一 `BoxStream` 控制协议**：
+  - **Unix Domain Socket（Unix 默认）**：自动校验/清理陈旧死套接字（拒绝覆盖仍在监听的活跃守护进程套接字），目录权限 `0700`、套接字文件权限严格设为 `0600`，正常退出时自动 `unlink`。
+  - **TCP 控制端口（`--control-addr <ip:port>`）**：非回环绑定强制要求非空 `-s/--secret`，接入时复用常量时间 `passive_preauth` / `active_preauth` 双向校验，兼顾 Windows 与容器编排场景。
+- **多控制台隔离会话**：每个 `undertow-server attach` 客户端分配独立 `ReplSession`（支持交互式 TTY `rustyline` 补全、异步事件推送、子提示桥接、`--exec` 及管道输入）；客户端执行 `detach` / `exit` 或意外断网仅销毁自身控制台状态，所有隧道监听与在线节点连接零中断。

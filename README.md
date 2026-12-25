@@ -13,18 +13,21 @@
 ## 核心特性
 
 - **极低资源占用与纯静态分发**：纯 Rust 依赖栈（`tokio` + `rustls`/`ring` + `flate2` + `russh` + `rustyline`），零 OpenSSL / CMake 依赖；Release 单文件体积仅 **2.2 MB（服务端）** / **2.9 MB（节点端）**，多级大流量传输下中继节点物理内存（RSS）仅 **5～6.5 MiB**。
-- **深层多级树形网络与逐跳异构协议**：
-  - 支持任意深度的链式与多分支树形组网，中间节点采用**零解密透传（Zero-Decrypt Passthrough）**转发。
+- **无上限多根节点星树混合组网与逐跳异构协议**：
+  - 单个 `undertow-server` 同时支持**无上限数量的独立根设备并发直连**（星型汇聚）以及任意根设备向下无限级联内网子节点（多级树状扩展），构成 **Star + Tree 混合森林拓扑**；中间节点采用**零解密透传（Zero-Decrypt Passthrough）**转发。
   - 支持 **`raw`**（原始二进制流）、**`ws`**（HTTP Upgrade 握手穿透）、**`http`**（HTTP POST 报文封装）三种线模式，每一跳可独立组合切换，并支持 **`--tls-enable`** 动态自签 TLS 传输加密。
+- **服务端常驻守护（`--daemon`）与随时挂载控制台（`attach`）**：
+  - 支持 `undertow-server --daemon` 后台/系统服务（如 `systemd`）7×24 常驻运行，不依赖前台终端存活；断开控制台后所有在线节点与已开启的 SOCKS5 / 正向 / 反向隧道持续稳定转发。
+  - 支持 `undertow-server attach` 随时挂载交互式 `rustyline` 控制台或 `--exec` 自动化批处理：默认通过本地 **Unix Domain Socket（`0600` 严格权限）** 接入，同时支持可选 **`--control-addr <ip:port>`** 配合 `-s/--secret` 预认证令牌跨容器/跨平台安全挂载。
 - **全功能数据面隧道**：
   - **SOCKS5 全协议代理**：完整实现 RFC 1928，支持无认证与账号密码认证、IPv4 / IPv6 / 远端域名解析（防 DNS 泄漏），以及 **`TCP CONNECT`** 与 **`UDP ASSOCIATE`**。
   - **正向端口转发（`forward`）** 与 **反向端口映射（`backward`）**：基于 `Seq (u64)` 独立流多路复用表，高并发多连接零串流、无队头阻塞。
   - **稳定高速大文件传输（`upload` / `download`）**：分片流式传输 + 全链路异步 TCP 背压 + 256 KiB 磁盘读写缓冲 + 末分片落盘同步屏障，百 MB～GB 级大文件内存恒定、SHA-256 严格一致。
   - **交互式 Shell、SSH 与 SSH 隧道（`sshtunnel`）**：支持远端交互式 Shell（含 `-cs gbk` 流式增量转码，杜绝跨包半个汉字乱码）、密码或 OpenSSH/PEM 私钥 SSH 会话（分配 PTY），以及通过 SSH `direct-tcpip` 隧道直接拉起内网被动节点入网。
 - **灵活接入与高可用自愈**：
-  - 支持服务端与节点端互为主动/被动连接，支持经由上游 **SOCKS5 代理（含账密）** 或 **HTTP `CONNECT` 代理** 穿透出网。
+  - 支持服务端被动监听海量根设备并发回连（`-l`），亦支持服务端重复指定多个 `-c <ip:port>` 同时主动拨号连接多台被动边界节点；支持经由上游 **SOCKS5 代理（含账密）** 或 **HTTP `CONNECT` 代理** 穿透出网。
   - 支持 **`--rehost` + `--report` 端口复用**（`SO_REUSEPORT` 预认证嗅探，非隧道流量如普通 HTTP 请求自动透明回退至本地业务端口）。
-  - 支持根节点与中间层节点**断线自动重连**，链路恢复后整棵多级子树自动级联恢复在线并保留原节点 ID 与备注，同时不影响兄弟分支正在进行的传输任务。
+  - 支持根节点 NAT 漂移半开僵尸连接自动代际抢占（`conn_id` 隔离）与任意层级节点**断线自动重连**；单台根设备或子树闪断仅回收自身局部路由与关联服务，其余在线根设备正在进行的传输任务零中断，重连后自动恢复原节点 ID 与备注。
 
 ---
 
@@ -76,9 +79,54 @@ make cross-musl-aarch64
 # 目标主机（被动监听）
 ./target/release/undertow-node -l 0.0.0.0:9999 -s your-secret-key
 
-# 控制机（主动连接，亦可叠加 --socks5-proxy 或 --http-proxy）
-./target/release/undertow-server -c <节点IP>:9999 -s your-secret-key
+# 控制机（主动连接单台或多台被动根节点，亦可叠加 --socks5-proxy 或 --http-proxy）
+./target/release/undertow-server -c <节点1_IP>:9999 -c <节点2_IP>:9999 -s your-secret-key
 ```
+
+### 2.5 服务端常驻守护（`--daemon`）与多终端挂载（`attach`）
+
+在生产环境中管理数十至数百台长期在线设备时，推荐将 `undertow-server` 以 `--daemon` 常驻运行：
+
+```bash
+# 1. 启动常驻守护服务端（默认创建 0600 权限本地 Unix Socket；亦可附加 --control-addr 127.0.0.1:9989）
+./target/release/undertow-server --daemon -l 0.0.0.0:9999 -s your-secret-key --heartbeat
+
+# 2. 随时挂载交互式控制台（输入 detach 或 exit 仅脱离控制台，守护进程与所有隧道继续运行）
+./target/release/undertow-server attach
+
+# 3. 通过 TCP 控制端口挂载（适用于 Windows / 容器环境，使用相同 -s 密钥鉴权）
+./target/release/undertow-server attach --control-addr 127.0.0.1:9989 -s your-secret-key
+
+# 4. 对运行中的常驻服务端执行自动化批处理命令
+./target/release/undertow-server attach -e "detail" -e "tunnels"
+
+# 5. 优雅关闭常驻守护服务端
+./target/release/undertow-server attach -e "shutdown-server y"
+```
+
+<details>
+<summary>systemd 常驻服务单元示例（<code>/etc/systemd/system/undertow-server.service</code>）</summary>
+
+```ini
+[Unit]
+Description=Undertow Resident Tunnel Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=undertow
+ExecStart=/usr/local/bin/undertow-server --daemon -l 0.0.0.0:9999 -s your-secret-key --heartbeat --control-socket /run/undertow/server.sock
+RuntimeDirectory=undertow
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+```
+</details>
 
 ### 3. WebSocket / HTTP 封装 + TLS 加密模式
 
@@ -132,7 +180,9 @@ make cross-musl-aarch64
 | `tunnels` / `status` | 查看全局所有活跃隧道与实时收发流量统计表 |
 | `use <id\|uuid>` | 切入指定节点的管理面板（例如 `use 0`） |
 | `help` | 查看主面板帮助 |
-| `exit` / `exit y` | 退出服务端（裸 `exit` 带 `y/n` 二次确认，`exit y` 直接退出） |
+| `detach` | **（仅 `attach` 模式）** 立即脱离当前控制台，常驻服务端与所有活跃隧道保持运行 |
+| `shutdown-server [y]` | 确认（`y/n`）或加 `y` 直接优雅关闭常驻 `undertow-server` 守护进程 |
+| `exit` / `exit y` | 独立前台模式下退出服务端；`attach` 挂载模式下仅脱离当前控制台（不终止守护进程） |
 
 ### 节点面板 `(node <id>) >>`
 
@@ -164,8 +214,9 @@ make cross-musl-aarch64
 
 ```bash
 make clippy          # 全工作区严格静态检查 (cargo clippy --workspace --all-targets -- -D warnings)
-make test-unit       # 加密、54 种协议帧黄金向量、多级拓扑防环、流式 GBK、传输层与代理单元测试
-make test-fullstack  # 多跳全栈隧道、在线 54 种协议帧旁路抓包、SSH/SSHTunnel、双节点并发大文件集成测试
+make check-arch      # 架构契约门禁 (Crate DAG、workspace lints、零裸锁泄漏、单文件 <=800 行、54 类协议帧双射)
+make test-unit       # 加密、54 种协议帧黄金向量、多根森林拓扑防环、流式 GBK、传输层与控制面协议单元测试
+make test-fullstack  # 多跳全栈隧道、200 并发根节点星树集群故障隔离、常驻 --daemon/attach 持久化、54 帧在线抓包测试
 make test-e2e        # 独立真实进程双端矩阵测试 (覆盖 6 种线模式/TLS、代理、端口复用、GBK、5 级异构双分支断网重连与大文件传输)
 make test            # 运行全工作区完整回归测试
 ```
