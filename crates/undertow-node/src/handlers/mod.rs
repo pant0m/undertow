@@ -23,12 +23,7 @@ pub async fn dispatch_local(ctx: Arc<NodeContext>, header: Header, message: Mess
             peer::handle_listen_req(ctx, method, addr).await;
         }
         Message::ChildUuidRes { uuid } => {
-            let mut queue = ctx.pending_child_uuids.lock().unwrap();
-            while let Some(tx) = queue.pop_front() {
-                if tx.send(uuid.clone()).is_ok() {
-                    break;
-                }
-            }
+            ctx.peers.complete_pending_uuid(uuid);
         }
         Message::ConnectStart { addr } => {
             peer::handle_connect_start(ctx, addr);
@@ -78,7 +73,7 @@ pub async fn dispatch_local(ctx: Arc<NodeContext>, header: Header, message: Mess
         ),
         Message::BackwardFin { seq } => {
             ctx.backward_mux.remove(seq);
-            ctx.backward_seq_rport.lock().unwrap().remove(&seq);
+            ctx.backward.unbind_seq(seq);
         }
         Message::BackwardStop { all, rport } => {
             backward::handle_backward_stop(ctx, all, rport).await
@@ -91,7 +86,7 @@ pub async fn dispatch_local(ctx: Arc<NodeContext>, header: Header, message: Mess
         }
         Message::SocksTcpFin { seq } => {
             ctx.socks_tcp_mux.remove(seq);
-            ctx.socks_udp_sessions.lock().unwrap().remove(&seq);
+            ctx.socks.remove_udp_session(seq);
         }
         Message::SocksUdpData { seq, data } => socks5::handle_socks_udp_data(ctx, seq, data),
         Message::UdpAssRes { seq, ok, addr } => socks5::handle_udp_ass_res(ctx, seq, ok, addr),
@@ -120,8 +115,7 @@ pub async fn dispatch_local(ctx: Arc<NodeContext>, header: Header, message: Mess
                 .await;
         }
         Message::Heartbeat { .. } => {
-            ctx.heartbeat_count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ctx.record_heartbeat();
         }
         Message::Shutdown { .. } => {
             ctx.trigger_shutdown();

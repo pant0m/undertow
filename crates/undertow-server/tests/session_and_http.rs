@@ -1,6 +1,5 @@
 mod common;
 
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -68,7 +67,7 @@ async fn shell_multihop_runs_commands_stderr_and_exits() {
     handle.close().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
-        n2.context().shell_session.lock().unwrap().is_none(),
+        !n2.context().has_active_shell(),
         "node shell slot must be cleared after exit"
     );
 
@@ -806,7 +805,7 @@ async fn repl_shell_ssh_sshtunnel_sessions_and_colors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn binary_http_wire_mode_shell_and_stdin_prompts() {
-    let cli_bin = ensure_cli_built();
+    let cli_bin = ensure_server_bin_built();
     let node_bin = ensure_node_bin_built();
     let lport = free_port();
     let node_listen_port = free_port();
@@ -880,30 +879,9 @@ async fn binary_http_wire_mode_shell_and_stdin_prompts() {
     assert!(text.contains("[*] BYE!"), "BYE missing:\n{text}");
 }
 
-fn ensure_cli_built() -> PathBuf {
-    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        let status = std::process::Command::new(cargo)
-            .args(["build", "-p", "undertow-server", "--bin", "undertow-server"])
-            .current_dir(&ws_root)
-            .status()
-            .expect("build undertow-server bin");
-        assert!(status.success());
-        ws_root.join("target/debug/undertow-server")
-    })
-    .clone()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn binary_interactive_tty_shell_ssh_prompts_and_exit_confirm() {
-    let cli_bin = ensure_cli_built();
+    let cli_bin = ensure_server_bin_built();
     let node_bin = ensure_node_bin_built();
     let node_port = free_port();
 

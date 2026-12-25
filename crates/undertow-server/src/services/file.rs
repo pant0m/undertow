@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use undertow_core::{FileProgress, ProgressCallback};
 use undertow_protocol::Message;
 
 use crate::app::ControllerInner;
+use crate::services::common::AckKind;
 
 const UPLOAD_START_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_STAT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -18,17 +20,15 @@ const DOWNLOAD_SLICE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DOWNLOAD_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DownloadStatus {
+enum DownloadStatus {
     WaitingStat,
     Started,
     Completed(u64),
     Failed(String),
 }
 
-pub struct DownloadSession {
-    pub id: u64,
-    pub node_uuid: String,
-    pub local_path: String,
+pub(crate) struct DownloadSession {
+    local_path: String,
     status_tx: watch::Sender<DownloadStatus>,
     data_tx: mpsc::Sender<Vec<u8>>,
     rx_slot: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
@@ -41,6 +41,69 @@ impl DownloadSession {
     }
 }
 
+/// Encapsulates controller-side concurrent upload guards and active download sessions.
+#[derive(Default)]
+pub(crate) struct ServerFileRegistry {
+    upload_inflight: Mutex<HashMap<String, u64>>,
+    downloads: Mutex<HashMap<String, Arc<DownloadSession>>>,
+}
+
+impl ServerFileRegistry {
+    fn claim_upload(&self, node_uuid: &str, token: u64) -> anyhow::Result<()> {
+        let mut inflight = self.upload_inflight.lock().unwrap();
+        anyhow::ensure!(
+            !inflight.contains_key(node_uuid),
+            "an upload is already in progress on node {node_uuid}"
+        );
+        inflight.insert(node_uuid.to_string(), token);
+        Ok(())
+    }
+
+    fn release_upload_if_token(&self, node_uuid: &str, token: u64) {
+        let mut map = self.upload_inflight.lock().unwrap();
+        if map.get(node_uuid) == Some(&token) {
+            map.remove(node_uuid);
+        }
+    }
+
+    fn remove_upload(&self, node_uuid: &str) {
+        self.upload_inflight.lock().unwrap().remove(node_uuid);
+    }
+
+    fn clear_uploads(&self) {
+        self.upload_inflight.lock().unwrap().clear();
+    }
+
+    fn insert_download(&self, node_uuid: &str, session: Arc<DownloadSession>) -> anyhow::Result<()> {
+        let mut map = self.downloads.lock().unwrap();
+        anyhow::ensure!(
+            !map.contains_key(node_uuid),
+            "a download is already in progress on node {node_uuid}"
+        );
+        map.insert(node_uuid.to_string(), session);
+        Ok(())
+    }
+
+    fn get_download(&self, node_uuid: &str) -> Option<Arc<DownloadSession>> {
+        self.downloads.lock().unwrap().get(node_uuid).cloned()
+    }
+
+    fn remove_download(&self, node_uuid: &str) -> Option<Arc<DownloadSession>> {
+        self.downloads.lock().unwrap().remove(node_uuid)
+    }
+
+    fn remove_download_if_same(&self, node_uuid: &str, session: &Arc<DownloadSession>) {
+        let mut map = self.downloads.lock().unwrap();
+        if map.get(node_uuid).is_some_and(|cur| Arc::ptr_eq(cur, session)) {
+            map.remove(node_uuid);
+        }
+    }
+
+    fn download_keys(&self) -> Vec<String> {
+        self.downloads.lock().unwrap().keys().cloned().collect()
+    }
+}
+
 struct UploadSlotGuard {
     inner: Arc<ControllerInner>,
     node_uuid: String,
@@ -49,10 +112,9 @@ struct UploadSlotGuard {
 
 impl Drop for UploadSlotGuard {
     fn drop(&mut self) {
-        let mut map = self.inner.upload_inflight.lock().unwrap();
-        if map.get(&self.node_uuid) == Some(&self.token) {
-            map.remove(&self.node_uuid);
-        }
+        self.inner
+            .files
+            .release_upload_if_token(&self.node_uuid, self.token);
     }
 }
 
@@ -64,13 +126,9 @@ struct DownloadMapGuard {
 
 impl Drop for DownloadMapGuard {
     fn drop(&mut self) {
-        let mut map = self.inner.downloads.lock().unwrap();
-        if map
-            .get(&self.node_uuid)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &self.session))
-        {
-            map.remove(&self.node_uuid);
-        }
+        self.inner
+            .files
+            .remove_download_if_same(&self.node_uuid, &self.session);
     }
 }
 
@@ -91,30 +149,17 @@ where
     }
 }
 
-pub async fn upload_file(
+pub(crate) async fn upload_file(
     inner: &Arc<ControllerInner>,
     node_uuid: &str,
     local_path: &str,
     remote_path: &str,
     cb: Option<ProgressCallback>,
 ) -> anyhow::Result<u64> {
-    {
-        let topo = inner.topology.read().unwrap();
-        anyhow::ensure!(
-            topo.node_by_uuid(node_uuid).is_some() && topo.get_route(node_uuid).is_some(),
-            "node {node_uuid} is not online"
-        );
-    }
+    inner.ensure_node_online(node_uuid)?;
 
     let token = inner.next_global_seq();
-    {
-        let mut inflight = inner.upload_inflight.lock().unwrap();
-        anyhow::ensure!(
-            !inflight.contains_key(node_uuid),
-            "an upload is already in progress on node {node_uuid}"
-        );
-        inflight.insert(node_uuid.to_string(), token);
-    }
+    inner.files.claim_upload(node_uuid, token)?;
     let _guard = UploadSlotGuard {
         inner: inner.clone(),
         node_uuid: node_uuid.to_string(),
@@ -129,7 +174,7 @@ pub async fn upload_file(
         }
     };
 
-    let res_rx = inner.upload_stat_acks.register(node_uuid);
+    let res_rx = inner.acks.register(AckKind::UploadStat, node_uuid);
     if let Err(e) = inner
         .send_to_node(
             node_uuid,
@@ -141,19 +186,16 @@ pub async fn upload_file(
         )
         .await
     {
-        inner.upload_stat_acks.cancel(node_uuid);
+        inner.acks.cancel(AckKind::UploadStat, node_uuid);
         report(&cb, FileProgress::Failed);
         return Err(e).context("failed to send FILESTATREQ to node");
     }
 
-    let proceed = match timeout(UPLOAD_START_TIMEOUT, res_rx).await {
-        Ok(Ok(ok)) => ok,
-        _ => {
-            inner.upload_stat_acks.cancel(node_uuid);
-            false
-        }
-    };
-    if !proceed {
+    if !inner
+        .acks
+        .await_ack(AckKind::UploadStat, node_uuid, res_rx, UPLOAD_START_TIMEOUT)
+        .await
+    {
         report(&cb, FileProgress::Failed);
         anyhow::bail!(
             "unable to create remote file {remote_path} on node {node_uuid} (FILESTATRES not ok)"
@@ -225,27 +267,18 @@ pub async fn upload_file(
     Ok(done)
 }
 
-pub async fn download_file(
+pub(crate) async fn download_file(
     inner: &Arc<ControllerInner>,
     node_uuid: &str,
     remote_path: &str,
     local_path: &str,
     cb: Option<ProgressCallback>,
 ) -> anyhow::Result<u64> {
-    {
-        let topo = inner.topology.read().unwrap();
-        anyhow::ensure!(
-            topo.node_by_uuid(node_uuid).is_some() && topo.get_route(node_uuid).is_some(),
-            "node {node_uuid} is not online"
-        );
-    }
+    inner.ensure_node_online(node_uuid)?;
 
-    let id = inner.next_global_seq();
     let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(512);
     let (status_tx, mut status_rx) = watch::channel(DownloadStatus::WaitingStat);
     let session = Arc::new(DownloadSession {
-        id,
-        node_uuid: node_uuid.to_string(),
         local_path: local_path.to_string(),
         status_tx,
         data_tx,
@@ -253,18 +286,11 @@ pub async fn download_file(
         progress_cb: cb,
     });
 
-    {
-        let mut map = inner.downloads.lock().unwrap();
-        anyhow::ensure!(
-            !map.contains_key(node_uuid),
-            "a download is already in progress on node {node_uuid}"
-        );
-        map.insert(node_uuid.to_string(), session.clone());
-    }
+    inner.files.insert_download(node_uuid, session.clone())?;
     let _guard = DownloadMapGuard {
         inner: inner.clone(),
         node_uuid: node_uuid.to_string(),
-        session: session.clone(),
+        session,
     };
 
     inner
@@ -293,9 +319,6 @@ pub async fn download_file(
         _ => anyhow::bail!("unexpected download state"),
     }
 
-    // Per-slice liveness is enforced by `DOWNLOAD_SLICE_IDLE_TIMEOUT` inside the writer task,
-    // so arbitrarily large multi-GB downloads that continue making progress never hit an
-    // artificial total wall-clock cap.
     let final_status = wait_status(&mut status_rx, |s| {
         matches!(s, DownloadStatus::Completed(_) | DownloadStatus::Failed(_))
     })
@@ -308,15 +331,14 @@ pub async fn download_file(
     }
 }
 
-pub async fn handle_download_stat_req(
+pub(crate) async fn handle_download_stat_req(
     inner: Arc<ControllerInner>,
     node_uuid: String,
     _filename: String,
     file_size: u64,
     slice_num: u64,
 ) {
-    let session = inner.downloads.lock().unwrap().get(&node_uuid).cloned();
-    let Some(session) = session else {
+    let Some(session) = inner.files.get_download(&node_uuid) else {
         let _ = inner
             .send_to_node(&node_uuid, &Message::FileStatRes { ok: 0 })
             .await;
@@ -428,11 +450,8 @@ pub async fn handle_download_stat_req(
     });
 }
 
-pub async fn handle_file_data(inner: &Arc<ControllerInner>, node_uuid: &str, data: Vec<u8>) {
-    let session = inner.downloads.lock().unwrap().get(node_uuid).cloned();
-    if let Some(s) = session {
-        // Apply async TCP backpressure when local disk flush temporarily lags behind high-rate
-        // network arrival, rather than dropping slices on channel-full spikes.
+pub(crate) async fn handle_file_data(inner: &Arc<ControllerInner>, node_uuid: &str, data: Vec<u8>) {
+    if let Some(s) = inner.files.get_download(node_uuid) {
         let send_ok = matches!(
             timeout(DOWNLOAD_BACKPRESSURE_TIMEOUT, s.data_tx.send(data)).await,
             Ok(Ok(()))
@@ -441,31 +460,31 @@ pub async fn handle_file_data(inner: &Arc<ControllerInner>, node_uuid: &str, dat
             s.set_status(DownloadStatus::Failed(
                 "local disk writer stalled or closed during download".into(),
             ));
-            let mut map = inner.downloads.lock().unwrap();
-            if map.get(node_uuid).is_some_and(|cur| Arc::ptr_eq(cur, &s)) {
-                map.remove(node_uuid);
-            }
+            inner.files.remove_download_if_same(node_uuid, &s);
         }
     }
 }
 
-pub fn handle_file_stat_res(inner: &Arc<ControllerInner>, node_uuid: &str, ok: u16) {
-    inner.upload_stat_acks.complete(node_uuid, ok == 1);
+pub(crate) fn handle_file_stat_res(inner: &Arc<ControllerInner>, node_uuid: &str, ok: u16) {
+    inner.acks.complete(AckKind::UploadStat, node_uuid, ok == 1);
 }
 
-pub fn fail_download_for_node(inner: &Arc<ControllerInner>, node_uuid: &str, reason: &str) {
-    let session = inner.downloads.lock().unwrap().remove(node_uuid);
-    if let Some(s) = session {
+pub(crate) fn fail_download_for_node(
+    inner: &Arc<ControllerInner>,
+    node_uuid: &str,
+    reason: &str,
+) {
+    if let Some(s) = inner.files.remove_download(node_uuid) {
         report(&s.progress_cb, FileProgress::Failed);
         s.set_status(DownloadStatus::Failed(reason.to_string()));
     }
 }
 
-pub fn handle_file_err(inner: &Arc<ControllerInner>, node_uuid: &str) {
+pub(crate) fn handle_file_err(inner: &Arc<ControllerInner>, node_uuid: &str) {
     fail_download_for_node(inner, node_uuid, "received FILEERR from node");
 }
 
-pub fn handle_file_down_res(inner: &Arc<ControllerInner>, node_uuid: &str, ok: u16) {
+pub(crate) fn handle_file_down_res(inner: &Arc<ControllerInner>, node_uuid: &str, ok: u16) {
     if ok != 1 {
         fail_download_for_node(
             inner,
@@ -475,17 +494,16 @@ pub fn handle_file_down_res(inner: &Arc<ControllerInner>, node_uuid: &str, ok: u
     }
 }
 
-pub fn cleanup_files_for_node(inner: &Arc<ControllerInner>, node_uuid: &str) {
-    inner.upload_inflight.lock().unwrap().remove(node_uuid);
-    inner.upload_stat_acks.cancel(node_uuid);
+pub(crate) fn cleanup_files_for_node(inner: &Arc<ControllerInner>, node_uuid: &str) {
+    inner.files.remove_upload(node_uuid);
+    inner.acks.cancel(AckKind::UploadStat, node_uuid);
     fail_download_for_node(inner, node_uuid, "node went offline");
 }
 
-pub fn cleanup_all_files(inner: &Arc<ControllerInner>) {
-    inner.upload_inflight.lock().unwrap().clear();
-    inner.upload_stat_acks.clear();
-    let keys: Vec<String> = inner.downloads.lock().unwrap().keys().cloned().collect();
-    for k in keys {
+pub(crate) fn cleanup_all_files(inner: &Arc<ControllerInner>) {
+    inner.files.clear_uploads();
+    inner.acks.cancel(AckKind::UploadStat, "");
+    for k in inner.files.download_keys() {
         fail_download_for_node(inner, &k, "controller link lost");
     }
 }

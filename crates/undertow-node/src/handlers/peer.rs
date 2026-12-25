@@ -157,10 +157,7 @@ fn spawn_child_accept_loop(
         }
     });
 
-    ctx.downstream_listeners
-        .lock()
-        .unwrap()
-        .push(handle.abort_handle());
+    ctx.peers.track_listener(handle.abort_handle());
 }
 
 pub fn handle_connect_start(ctx: Arc<NodeContext>, addr: String) {

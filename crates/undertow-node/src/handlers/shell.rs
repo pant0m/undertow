@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 use undertow_core::utils::{utf8_to_gbk, GbkStreamDecoder};
 use undertow_protocol::Message;
 
-use crate::context::{InteractiveSessionEntry, NodeContext};
+use crate::context::{NodeContext, NodeSessionKind};
 
 fn shell_program_and_args() -> (&'static str, Vec<&'static str>) {
     if cfg!(windows) {
@@ -24,10 +24,7 @@ fn shell_program_and_args() -> (&'static str, Vec<&'static str>) {
 }
 
 pub fn handle_shell_req(ctx: Arc<NodeContext>) {
-    let prev = ctx.shell_session.lock().unwrap().take();
-    if let Some(old) = prev {
-        let _ = old.cancel_tx.send_replace(true);
-    }
+    ctx.sessions.stop(NodeSessionKind::Shell);
 
     let (program, sh_args) = shell_program_and_args();
     let mut cmd = Command::new(program);
@@ -48,20 +45,7 @@ pub fn handle_shell_req(ctx: Arc<NodeContext>) {
         }
     };
 
-    let id = ctx
-        .next_session_id
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-
-    ctx.shell_session
-        .lock()
-        .unwrap()
-        .replace(InteractiveSessionEntry {
-            id,
-            stdin_tx,
-            cancel_tx,
-        });
+    let (id, stdin_rx, cancel_rx) = ctx.sessions.start(NodeSessionKind::Shell);
 
     let gbk = ctx.config.is_gbk();
     tokio::spawn(async move {
@@ -156,10 +140,7 @@ async fn run_shell(
         let _ = ctx.send_to_controller(&Message::ShellExit { ok: 1 }).await;
     }
 
-    let mut slot = ctx.shell_session.lock().unwrap();
-    if slot.as_ref().is_some_and(|e| e.id == id) {
-        *slot = None;
-    }
+    ctx.sessions.clear_if_current(NodeSessionKind::Shell, id);
 }
 
 fn spawn_pipe_reader<R>(mut reader: R, tx: mpsc::Sender<Vec<u8>>) -> JoinHandle<()>
@@ -182,21 +163,9 @@ where
 }
 
 pub fn handle_shell_command(ctx: &Arc<NodeContext>, command: Vec<u8>) {
-    let tx = ctx
-        .shell_session
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|e| e.stdin_tx.clone());
-    if let Some(tx) = tx {
-        if let Err(e) = tx.try_send(command) {
-            tracing::debug!(error = %e, "shell stdin queue full or closed");
-        }
-    }
+    ctx.sessions.send_input(NodeSessionKind::Shell, command);
 }
 
 pub fn handle_shell_exit(ctx: &Arc<NodeContext>) {
-    if let Some(entry) = ctx.shell_session.lock().unwrap().take() {
-        let _ = entry.cancel_tx.send_replace(true);
-    }
+    ctx.sessions.stop(NodeSessionKind::Shell);
 }

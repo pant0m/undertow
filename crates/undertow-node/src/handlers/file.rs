@@ -7,7 +7,7 @@ use undertow_core::file_transfer::{
 };
 use undertow_protocol::{Message, CONTROLLER_UUID};
 
-use crate::context::{IncomingFileSlot, NodeContext};
+use crate::context::NodeContext;
 
 const FILE_START_TIMEOUT: Duration = Duration::from_secs(30);
 const FILE_SLICE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -23,7 +23,7 @@ pub async fn handle_file_stat_req(
     let mut file = match create_destination(&filename).await {
         Ok(f) => f,
         Err(_) => {
-            ctx.incoming_file_txs.lock().unwrap().remove(&peer);
+            ctx.files.remove_incoming(&peer);
             let _ = ctx
                 .send_to_controller(&Message::FileStatRes { ok: 0 })
                 .await;
@@ -35,29 +35,14 @@ pub async fn handle_file_stat_req(
         let _ = tokio::io::AsyncWriteExt::flush(&mut file).await;
         let _ = file.sync_data().await;
         drop(file);
-        ctx.incoming_file_txs.lock().unwrap().remove(&peer);
+        ctx.files.remove_incoming(&peer);
         let _ = ctx
             .send_to_controller(&Message::FileStatRes { ok: 1 })
             .await;
         return;
     }
 
-    let session_id = ctx
-        .next_file_session_id
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(512);
-    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-    let slices_queued = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    ctx.incoming_file_txs.lock().unwrap().insert(
-        peer.clone(),
-        IncomingFileSlot {
-            id: session_id,
-            slices_total: slice_num,
-            slices_queued,
-            tx,
-            done_rx,
-        },
-    );
+    let (session_id, mut rx, done_tx) = ctx.files.start_incoming(peer.clone(), slice_num);
 
     let writer_ctx = ctx.clone();
     tokio::spawn(async move {
@@ -94,12 +79,7 @@ pub async fn handle_file_stat_req(
         }
 
         // Only remove our own map slot (a newer transfer for the same peer may have superseded it).
-        {
-            let mut map = writer_ctx.incoming_file_txs.lock().unwrap();
-            if map.get(&peer).map(|s| s.id) == Some(session_id) {
-                map.remove(&peer);
-            }
-        }
+        writer_ctx.files.remove_incoming_if_id(&peer, session_id);
         let _ = done_tx.send_replace(true);
     });
 
@@ -109,47 +89,24 @@ pub async fn handle_file_stat_req(
 }
 
 pub fn handle_file_stat_res(ctx: Arc<NodeContext>, peer: String, ok: u16) {
-    let tx = ctx.outgoing_file_pending.lock().unwrap().remove(&peer);
-    if let Some(tx) = tx {
-        let _ = tx.send(ok == 1);
-    }
+    ctx.files.complete_outgoing(&peer, ok == 1);
 }
 
 pub async fn handle_file_data(ctx: Arc<NodeContext>, peer: String, data: Vec<u8>) {
-    let slot_info = ctx
-        .incoming_file_txs
-        .lock()
-        .unwrap()
-        .get(&peer)
-        .map(|slot| {
-            let queued = slot
-                .slices_queued
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                + 1;
-            (
-                slot.id,
-                queued >= slot.slices_total,
-                slot.tx.clone(),
-                slot.done_rx.clone(),
-            )
-        });
-    if let Some((slot_id, is_final_slice, tx, mut done_rx)) = slot_info {
-        if timeout(FILE_FLUSH_BARRIER_TIMEOUT, tx.send(data))
+    if let Some(mut claim) = ctx.files.claim_incoming_slice(&peer) {
+        if timeout(FILE_FLUSH_BARRIER_TIMEOUT, claim.tx.send(data))
             .await
             .is_err()
         {
-            let mut map = ctx.incoming_file_txs.lock().unwrap();
-            if map.get(&peer).map(|s| s.id) == Some(slot_id) {
-                map.remove(&peer);
-            }
+            ctx.files.remove_incoming_if_id(&peer, claim.slot_id);
             return;
         }
         // On the final slice, wait for SliceWriter to finish flushing and syncing to disk before
         // processing subsequent frames (e.g. an immediate download or shell hash check of the file).
-        if is_final_slice {
+        if claim.is_final_slice {
             let _ = timeout(FILE_FLUSH_BARRIER_TIMEOUT, async move {
-                while !*done_rx.borrow_and_update() {
-                    if done_rx.changed().await.is_err() {
+                while !*claim.done_rx.borrow_and_update() {
+                    if claim.done_rx.changed().await.is_err() {
                         break;
                     }
                 }
@@ -160,7 +117,7 @@ pub async fn handle_file_data(ctx: Arc<NodeContext>, peer: String, data: Vec<u8>
 }
 
 pub fn handle_file_err(ctx: Arc<NodeContext>, peer: String) {
-    ctx.incoming_file_txs.lock().unwrap().remove(&peer);
+    ctx.files.remove_incoming(&peer);
 }
 
 pub fn handle_file_down_req(ctx: Arc<NodeContext>, file_path: String, filename: String) {
@@ -181,11 +138,7 @@ async fn send_file_to_controller(ctx: Arc<NodeContext>, file_path: String, filen
     };
 
     let peer_key = CONTROLLER_UUID.to_string();
-    let (ok_tx, ok_rx) = tokio::sync::oneshot::channel();
-    ctx.outgoing_file_pending
-        .lock()
-        .unwrap()
-        .insert(peer_key.clone(), ok_tx);
+    let ok_rx = ctx.files.register_outgoing(peer_key.clone());
 
     if ctx
         .send_to_controller(&Message::FileStatReq {
@@ -196,7 +149,7 @@ async fn send_file_to_controller(ctx: Arc<NodeContext>, file_path: String, filen
         .await
         .is_err()
     {
-        ctx.outgoing_file_pending.lock().unwrap().remove(&peer_key);
+        ctx.files.cancel_outgoing(&peer_key);
         return;
     }
 
@@ -205,7 +158,7 @@ async fn send_file_to_controller(ctx: Arc<NodeContext>, file_path: String, filen
         _ => false,
     };
     if !proceed {
-        ctx.outgoing_file_pending.lock().unwrap().remove(&peer_key);
+        ctx.files.cancel_outgoing(&peer_key);
         return;
     }
 

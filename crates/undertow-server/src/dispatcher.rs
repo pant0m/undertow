@@ -7,10 +7,15 @@ use undertow_protocol::{Header, Message, CONTROLLER_UUID, TEMP_UUID};
 
 use crate::app::ControllerInner;
 use crate::config::ControllerEvent;
+use crate::services::common::AckKind;
 use crate::services::session::SessionKind;
 use crate::services::{backward, file, session, socks};
 
-pub async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, message: Message) {
+pub(crate) async fn handle_inbound(
+    inner: Arc<ControllerInner>,
+    header: Header,
+    message: Message,
+) {
     let sender = header.sender.clone();
     match message {
         Message::MyInfo {
@@ -24,28 +29,18 @@ pub async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, message
             } else {
                 sender
             };
-            let ok = inner
-                .topology
-                .write()
-                .unwrap()
-                .update_detail(&target, username, hostname, memo);
-            if ok {
+            if inner.update_node_detail(&target, username, hostname, memo) {
                 inner.bump_epoch();
                 inner.notify_event(ControllerEvent::NodeDetailUpdated { uuid: target });
             }
         }
         Message::ChildUuidReq { parent_uuid, ip } => {
             let child_uuid = generate_node_uuid();
-            let added = {
-                let mut topo = inner.topology.write().unwrap();
-                topo.add_node(&child_uuid, &ip, &parent_uuid, false)
-                    .map(|id| (id, parent_uuid.clone()))
-            };
-            if let Some((id_num, parent)) = added {
+            if let Some(id_num) = inner.add_child_node(&child_uuid, &ip, &parent_uuid) {
                 inner.bump_epoch();
                 if let Err(e) = inner
                     .send_to_node(
-                        &parent,
+                        &parent_uuid,
                         &Message::ChildUuidRes {
                             uuid: child_uuid.clone(),
                         },
@@ -57,21 +52,21 @@ pub async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, message
                 inner.notify_event(ControllerEvent::NodeAdded {
                     id_num,
                     uuid: child_uuid,
-                    parent_uuid: parent,
+                    parent_uuid,
                 });
             }
         }
         Message::ListenRes { ok } => {
-            inner.listen_acks.complete(&sender, ok == 1);
+            inner.acks.complete(AckKind::Listen, &sender, ok == 1);
         }
         Message::ConnectDone { ok } => {
-            inner.connect_acks.complete(&sender, ok == 1);
+            inner.acks.complete(AckKind::Connect, &sender, ok == 1);
         }
         Message::SSHTunnelRes { ok } => {
-            inner.sshtunnel_acks.complete(&sender, ok == 1);
+            inner.acks.complete(AckKind::SshTunnel, &sender, ok == 1);
         }
         Message::ShellRes { ok } => {
-            inner.shell_acks.complete(&sender, ok == 1);
+            inner.acks.complete(AckKind::Shell, &sender, ok == 1);
         }
         Message::ShellResult { result } => {
             session::handle_session_output(&inner, SessionKind::Shell, &sender, result);
@@ -80,7 +75,7 @@ pub async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, message
             session::handle_session_exit(&inner, SessionKind::Shell, &sender);
         }
         Message::SSHRes { ok } => {
-            inner.ssh_acks.complete(&sender, ok == 1);
+            inner.acks.complete(AckKind::Ssh, &sender, ok == 1);
         }
         Message::SSHResult { result } => {
             session::handle_session_output(&inner, SessionKind::Ssh, &sender, result);
@@ -89,13 +84,13 @@ pub async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, message
             session::handle_session_exit(&inner, SessionKind::Ssh, &sender);
         }
         Message::ForwardReady { ok } => {
-            inner.forward_test_acks.complete(&sender, ok == 1);
+            inner.acks.complete(AckKind::ForwardTest, &sender, ok == 1);
         }
         Message::SocksReady { ok } => {
-            inner.socks_ready_acks.complete(&sender, ok == 1);
+            inner.acks.complete(AckKind::SocksReady, &sender, ok == 1);
         }
         Message::BackwardReady { ok } => {
-            inner.backward_test_acks.complete(&sender, ok == 1);
+            inner.acks.complete(AckKind::BackwardTest, &sender, ok == 1);
         }
         Message::ForwardData { seq, data } => {
             inner.forward_mux.try_deliver(seq, Bytes::from(data));
@@ -125,7 +120,7 @@ pub async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, message
         Message::BackwardFin { seq } => {
             inner.fin_tracker.peer_fin(seq);
             inner.backward_mux.remove(seq);
-            inner.backward_seq_rport.lock().unwrap().remove(&seq);
+            inner.backwards.unbind_seq(seq);
         }
         Message::BackwardStopDone { all, uuid, rport } => {
             backward::handle_backward_stop_done(&inner, all, &uuid, &sender, &rport);
@@ -151,7 +146,7 @@ pub async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, message
             file::handle_file_down_res(&inner, &sender, ok);
         }
         Message::NodeOffline { uuid } => {
-            let removed = { inner.topology.write().unwrap().remove_node_cascade(&uuid) };
+            let removed = inner.remove_node_cascade(&uuid);
             for (id_num, u) in removed {
                 crate::services::cleanup_node_services(&inner, &u).await;
                 inner.notify_event(ControllerEvent::NodeOffline { id_num, uuid: u });
@@ -164,13 +159,7 @@ pub async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, message
             ip,
         } => {
             let is_root = parent_uuid == CONTROLLER_UUID;
-            let id_opt = {
-                inner
-                    .topology
-                    .write()
-                    .unwrap()
-                    .reonline_node(&uuid, &ip, &parent_uuid, is_root)
-            };
+            let id_opt = inner.reonline_node(&uuid, &ip, &parent_uuid, is_root);
             inner.bump_epoch();
             if let Some(id_num) = id_opt {
                 inner.notify_event(ControllerEvent::NodeReonline { id_num, uuid });

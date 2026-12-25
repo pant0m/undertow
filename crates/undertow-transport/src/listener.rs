@@ -92,7 +92,15 @@ where
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "fallback dial timed out"))??;
     let _ = backend.set_nodelay(true);
     if !prefix.is_empty() {
-        backend.write_all(prefix).await?;
+        let mut initial = Vec::with_capacity(prefix.len() + 4096);
+        initial.extend_from_slice(prefix);
+        let mut extra = [0u8; 4096];
+        if let Ok(Ok(n)) = timeout(Duration::ZERO, inbound.read(&mut extra)).await {
+            if n > 0 {
+                initial.extend_from_slice(&extra[..n]);
+            }
+        }
+        backend.write_all(&initial).await?;
     }
     tokio::io::copy_bidirectional(&mut inbound, &mut backend).await?;
     Ok(())

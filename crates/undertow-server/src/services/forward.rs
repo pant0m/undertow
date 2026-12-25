@@ -1,46 +1,108 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
 use undertow_core::TunnelMetrics;
-
 use undertow_protocol::Message;
 
 use crate::app::ControllerInner;
 use crate::config::ForwardServiceInfo;
 
 use super::common::{
-    bridge_local_tcp, normalize_local_bind, normalize_target_addr, spawn_managed_listener,
+    bridge_local_tcp, normalize_local_bind, normalize_target_addr, spawn_managed_listener, AckKind,
     BridgeParams, ServiceStopper, StreamKind,
 };
 
-pub struct ForwardServiceEntry {
-    pub node_uuid: String,
-    pub local_addr: SocketAddr,
-    pub remote_addr: String,
-    pub stopper: Option<ServiceStopper>,
-    pub seqs: Arc<Mutex<HashSet<u64>>>,
-    pub metrics: Arc<TunnelMetrics>,
+struct ForwardServiceEntry {
+    node_uuid: String,
+    local_addr: SocketAddr,
+    remote_addr: String,
+    stopper: Option<ServiceStopper>,
+    seqs: Arc<Mutex<HashSet<u64>>>,
+    metrics: Arc<TunnelMetrics>,
 }
 
-pub async fn start_forward(
+/// Cohesive owner of controller-side local port-forwarding listeners and stream sets.
+#[derive(Default)]
+pub(crate) struct ForwardRegistry {
+    op_lock: tokio::sync::Mutex<()>,
+    services: Mutex<HashMap<String, Vec<ForwardServiceEntry>>>,
+}
+
+impl ForwardRegistry {
+    pub fn active_nodes(&self) -> Vec<String> {
+        self.services.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn insert(&self, node_uuid: String, entry: ForwardServiceEntry) {
+        self.services
+            .lock()
+            .unwrap()
+            .entry(node_uuid)
+            .or_default()
+            .push(entry);
+    }
+
+    fn drain_matching(&self, node_uuid: &str, choice: usize) -> Vec<ForwardServiceEntry> {
+        let mut map = self.services.lock().unwrap();
+        let Some(vec) = map.get_mut(node_uuid) else {
+            return Vec::new();
+        };
+        if choice == 0 {
+            let drained = std::mem::take(vec);
+            map.remove(node_uuid);
+            drained
+        } else if choice <= vec.len() {
+            vec![vec.remove(choice - 1)]
+        } else {
+            match vec
+                .iter()
+                .position(|e| e.local_addr.port() as usize == choice)
+            {
+                Some(i) => vec![vec.remove(i)],
+                None => Vec::new(),
+            }
+        }
+    }
+
+    pub fn info(&self, node_uuid: &str) -> Vec<ForwardServiceInfo> {
+        let map = self.services.lock().unwrap();
+        let Some(vec) = map.get(node_uuid) else {
+            return Vec::new();
+        };
+        vec.iter()
+            .enumerate()
+            .map(|(idx, e)| ForwardServiceInfo {
+                choice: idx + 1,
+                node_uuid: e.node_uuid.clone(),
+                local_addr: e.local_addr,
+                remote_addr: e.remote_addr.clone(),
+                active_conns: e.seqs.lock().unwrap().len(),
+                metrics: e.metrics.snapshot(),
+            })
+            .collect()
+    }
+
+    pub fn all_info(&self) -> Vec<ForwardServiceInfo> {
+        let mut out = Vec::new();
+        for u in self.active_nodes() {
+            out.extend(self.info(&u));
+        }
+        out
+    }
+}
+
+pub(crate) async fn start_forward(
     inner: &Arc<ControllerInner>,
     node_uuid: &str,
     local_bind_spec: &str,
     remote_addr: &str,
 ) -> anyhow::Result<SocketAddr> {
-    let _op = inner.forward_op_lock.lock().await;
-    {
-        let topo = inner.topology.read().unwrap();
-        anyhow::ensure!(
-            topo.node_by_uuid(node_uuid).is_some() && topo.get_route(node_uuid).is_some(),
-            "node {node_uuid} is not online"
-        );
-    }
+    let _op = inner.forwards.op_lock.lock().await;
+    inner.ensure_node_online(node_uuid)?;
 
     let target_addr = normalize_target_addr(remote_addr)?;
     let bind_addr = normalize_local_bind(local_bind_spec)?;
@@ -48,7 +110,7 @@ pub async fn start_forward(
         .await
         .with_context(|| format!("failed to bind local forward listener on {bind_addr}"))?;
 
-    let ready_rx = inner.forward_test_acks.register(node_uuid);
+    let ready_rx = inner.acks.register(AckKind::ForwardTest, node_uuid);
     inner
         .send_to_node(
             node_uuid,
@@ -59,14 +121,16 @@ pub async fn start_forward(
         .await
         .context("failed to send FORWARDTEST to node")?;
 
-    let ready = match timeout(Duration::from_secs(15), ready_rx).await {
-        Ok(Ok(ok)) => ok,
-        _ => {
-            inner.forward_test_acks.cancel(node_uuid);
-            false
-        }
-    };
-    if !ready {
+    if !inner
+        .acks
+        .await_ack(
+            AckKind::ForwardTest,
+            node_uuid,
+            ready_rx,
+            Duration::from_secs(15),
+        )
+        .await
+    {
         anyhow::bail!(
             "fail to forward port {bind_addr} to remote addr {target_addr}, remote addr is not responding"
         );
@@ -144,61 +208,41 @@ pub async fn start_forward(
         }),
     );
 
-    inner
-        .forward_services
-        .lock()
-        .unwrap()
-        .entry(node_uuid.to_string())
-        .or_default()
-        .push(ForwardServiceEntry {
+    inner.forwards.insert(
+        node_uuid.to_string(),
+        ForwardServiceEntry {
             node_uuid: node_uuid.to_string(),
             local_addr,
             remote_addr: target_addr,
             stopper: Some(stopper),
             seqs,
             metrics,
-        });
+        },
+    );
     inner.bump_epoch();
     Ok(local_addr)
 }
 
-pub async fn stop_forward(
+pub(crate) async fn stop_forward(
     inner: &Arc<ControllerInner>,
     node_uuid: &str,
     choice: usize,
 ) -> anyhow::Result<usize> {
-    let _op = inner.forward_op_lock.lock().await;
+    let _op = inner.forwards.op_lock.lock().await;
     stop_forward_inner(inner, node_uuid, choice).await
 }
 
-pub async fn stop_forward_inner(
+pub(crate) async fn stop_forward_inner(
     inner: &Arc<ControllerInner>,
     node_uuid: &str,
     choice: usize,
 ) -> anyhow::Result<usize> {
-    let removed: Vec<ForwardServiceEntry> = {
-        let mut map = inner.forward_services.lock().unwrap();
-        let Some(vec) = map.get_mut(node_uuid) else {
-            return Ok(0);
-        };
-        if choice == 0 {
-            let drained: Vec<_> = std::mem::take(vec);
-            map.remove(node_uuid);
-            drained
-        } else if choice <= vec.len() {
-            vec![vec.remove(choice - 1)]
-        } else {
-            let idx = vec
-                .iter()
-                .position(|e| e.local_addr.port() as usize == choice);
-            match idx {
-                Some(i) => vec![vec.remove(i)],
-                None => Vec::new(),
-            }
-        }
-    };
-
+    let removed = inner.forwards.drain_matching(node_uuid, choice);
     let count = removed.len();
+    if count == 0 && choice != 0 {
+        return Ok(0);
+    }
+
     let mut all_seqs = Vec::new();
     for mut entry in removed {
         if let Some(stopper) = entry.stopper.take() {
@@ -221,37 +265,4 @@ pub async fn stop_forward_inner(
     }
     inner.bump_epoch();
     Ok(count)
-}
-
-pub fn forward_info(inner: &ControllerInner, node_uuid: &str) -> Vec<ForwardServiceInfo> {
-    let map = inner.forward_services.lock().unwrap();
-    let Some(vec) = map.get(node_uuid) else {
-        return Vec::new();
-    };
-    vec.iter()
-        .enumerate()
-        .map(|(idx, e)| ForwardServiceInfo {
-            choice: idx + 1,
-            node_uuid: e.node_uuid.clone(),
-            local_addr: e.local_addr,
-            remote_addr: e.remote_addr.clone(),
-            active_conns: e.seqs.lock().unwrap().len(),
-            metrics: e.metrics.snapshot(),
-        })
-        .collect()
-}
-
-pub fn all_forward_services(inner: &ControllerInner) -> Vec<ForwardServiceInfo> {
-    let uuids: Vec<String> = inner
-        .forward_services
-        .lock()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    let mut out = Vec::new();
-    for u in uuids {
-        out.extend(forward_info(inner, &u));
-    }
-    out
 }

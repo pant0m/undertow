@@ -9,53 +9,12 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-fn ensure_node_bin_built() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let ws_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap();
-        let status = std::process::Command::new(cargo)
-            .args(["build", "-p", "undertow-node", "--bin", "undertow-node"])
-            .current_dir(ws_root)
-            .status()
-            .expect("run cargo build for undertow-node");
-        assert!(
-            status.success(),
-            "failed to build fresh undertow-node binary"
-        );
-    });
-}
-
-fn target_debug_bin(name: &str) -> String {
-    if name == "undertow-node" {
-        ensure_node_bin_built();
-    }
-    if let Ok(p) = std::env::var(format!("CARGO_BIN_EXE_{name}")) {
-        if std::path::Path::new(&p).exists() {
-            return p;
-        }
-    }
-    let exe = std::env::current_exe().unwrap();
-    let deps_dir = exe.parent().unwrap();
-    let profile_dir = deps_dir.parent().unwrap();
-    let candidate = profile_dir.join(name);
-    assert!(
-        candidate.exists(),
-        "expected binary at {candidate:?}; build workspace bins first"
-    );
-    candidate.to_string_lossy().into_owned()
-}
-
 fn node_bin() -> String {
-    target_debug_bin("undertow-node")
+    ensure_node_bin_built().to_string_lossy().into_owned()
 }
 
 fn server_bin() -> String {
-    target_debug_bin("undertow-server")
+    ensure_server_bin_built().to_string_lossy().into_owned()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

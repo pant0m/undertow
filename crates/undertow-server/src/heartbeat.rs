@@ -6,13 +6,13 @@ use undertow_protocol::Message;
 
 use crate::app::ControllerInner;
 
-pub fn spawn_heartbeat_if_enabled(inner: Arc<ControllerInner>) {
+pub(crate) fn spawn_heartbeat_if_enabled(inner: Arc<ControllerInner>) {
     if !inner.config.heartbeat {
         return;
     }
 
     tokio::spawn(async move {
-        let mut shutdown_rx = inner.shutdown_rx.clone();
+        let mut shutdown_rx = inner.subscribe_shutdown();
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
@@ -20,8 +20,7 @@ pub fn spawn_heartbeat_if_enabled(inner: Arc<ControllerInner>) {
                     if inner.is_shutdown() {
                         break;
                     }
-                    let root_uuid = inner.root_uuid.read().unwrap().clone();
-                    if let Some(uuid) = root_uuid {
+                    if let Some(uuid) = inner.current_root_uuid() {
                         let _ = inner.send_to_node(&uuid, &Message::Heartbeat { ping: 1 }).await;
                     }
                 }

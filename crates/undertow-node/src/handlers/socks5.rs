@@ -14,7 +14,7 @@ use undertow_protocol::socks5::{
 };
 use undertow_protocol::Message;
 
-use crate::context::{NodeContext, SocksUdpSession};
+use crate::context::NodeContext;
 
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,9 +29,8 @@ pub async fn handle_socks_start(ctx: Arc<NodeContext>, username: String, passwor
         let _ = ctx.send_to_controller(&Message::SocksReady { ok: 0 }).await;
         return;
     }
-    *ctx.socks_credentials.write().unwrap() = (username, password);
+    ctx.socks.reset_with_credentials(username, password);
     ctx.socks_tcp_mux.clear_all();
-    ctx.socks_udp_sessions.lock().unwrap().clear();
     let _ = ctx.send_to_controller(&Message::SocksReady { ok: 1 }).await;
 }
 
@@ -45,29 +44,14 @@ pub async fn handle_socks_tcp_data(ctx: Arc<NodeContext>, seq: u64, data: Bytes)
 }
 
 pub fn handle_socks_udp_data(ctx: Arc<NodeContext>, seq: u64, data: Vec<u8>) {
-    let sender = {
-        ctx.socks_udp_sessions
-            .lock()
-            .unwrap()
-            .get(&seq)
-            .map(|s| s.data_tx.clone())
-    };
-    if let Some(tx) = sender {
+    if let Some(tx) = ctx.socks.udp_sender(seq) {
         let _ = tx.try_send(Bytes::from(data));
     }
 }
 
 pub fn handle_udp_ass_res(ctx: Arc<NodeContext>, seq: u64, ok: u16, addr: String) {
-    let ready = {
-        ctx.socks_udp_sessions
-            .lock()
-            .unwrap()
-            .get_mut(&seq)
-            .and_then(|s| s.ready_tx.take())
-    };
-    if let Some(tx) = ready {
-        let _ = tx.send(if ok == 1 { Some(addr) } else { None });
-    }
+    ctx.socks
+        .complete_udp_ready(seq, if ok == 1 { Some(addr) } else { None });
 }
 
 struct StepReader {
@@ -140,7 +124,7 @@ async fn run_socks_session(
         }
     };
 
-    let (username, password) = ctx.socks_credentials.read().unwrap().clone();
+    let (username, password) = ctx.socks.credentials();
     let has_creds = !username.is_empty() && !password.is_empty();
     let auth_method: u8 = if has_creds {
         if methods.contains(&AUTH_USERPASS) {
@@ -274,7 +258,7 @@ async fn run_socks_session(
 
 async fn finish_session(ctx: &NodeContext, seq: u64) {
     ctx.socks_tcp_mux.remove(seq);
-    ctx.socks_udp_sessions.lock().unwrap().remove(&seq);
+    ctx.socks.remove_udp_session(seq);
     let _ = ctx.send_to_controller(&Message::SocksTcpFin { seq }).await;
 }
 
@@ -353,7 +337,7 @@ async fn run_tcp_connect(
 }
 
 async fn wait_for_shutdown(ctx: &NodeContext) {
-    let mut rx = ctx.shutdown_rx.clone();
+    let mut rx = ctx.subscribe_shutdown();
     if *rx.borrow() {
         return;
     }
@@ -382,13 +366,8 @@ async fn run_udp_associate(
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (udp_data_tx, mut udp_data_rx) = mpsc::channel::<Bytes>(256);
-    ctx.socks_udp_sessions.lock().unwrap().insert(
-        seq,
-        SocksUdpSession {
-            ready_tx: Some(ready_tx),
-            data_tx: udp_data_tx,
-        },
-    );
+    ctx.socks
+        .register_udp_session(seq, ready_tx, udp_data_tx);
 
     let source_addr = client_addr.to_host_port_string();
     if ctx

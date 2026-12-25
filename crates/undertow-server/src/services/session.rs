@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, Mutex};
@@ -8,15 +9,25 @@ use undertow_core::parse_listen_addr;
 use undertow_protocol::Message;
 
 use crate::app::ControllerInner;
+use crate::services::common::AckKind;
 
 const SESSION_EVENT_BUFFER: usize = 512;
 const SHELL_START_TIMEOUT: Duration = Duration::from_secs(30);
 const SSH_START_TIMEOUT: Duration = Duration::from_secs(45);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionKind {
     Shell,
     Ssh,
+}
+
+impl SessionKind {
+    fn ack_kind(self) -> AckKind {
+        match self {
+            Self::Shell => AckKind::Shell,
+            Self::Ssh => AckKind::Ssh,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,9 +36,76 @@ pub enum SessionEvent {
     Exited,
 }
 
-pub struct SessionSlot {
-    pub id: u64,
-    pub event_tx: mpsc::Sender<SessionEvent>,
+struct SessionSlot {
+    id: u64,
+    event_tx: mpsc::Sender<SessionEvent>,
+}
+
+/// Unified registry of active controller-side Shell and SSH sessions keyed by `(SessionKind, node_uuid)`.
+#[derive(Default)]
+pub(crate) struct SessionRegistry {
+    slots: StdMutex<HashMap<(SessionKind, String), SessionSlot>>,
+}
+
+impl SessionRegistry {
+    fn matches(&self, kind: SessionKind, node_uuid: &str, id: u64) -> bool {
+        self.slots
+            .lock()
+            .unwrap()
+            .get(&(kind, node_uuid.to_string()))
+            .is_some_and(|e| e.id == id)
+    }
+
+    fn insert(&self, kind: SessionKind, node_uuid: &str, id: u64, event_tx: mpsc::Sender<SessionEvent>) {
+        if let Some(prev) = self
+            .slots
+            .lock()
+            .unwrap()
+            .insert((kind, node_uuid.to_string()), SessionSlot { id, event_tx })
+        {
+            let _ = prev.event_tx.try_send(SessionEvent::Exited);
+        }
+    }
+
+    fn remove_if_matches(&self, kind: SessionKind, node_uuid: &str, id: u64) {
+        let removed = {
+            let mut guard = self.slots.lock().unwrap();
+            let key = (kind, node_uuid.to_string());
+            if guard.get(&key).is_some_and(|e| e.id == id) {
+                guard.remove(&key)
+            } else {
+                None
+            }
+        };
+        if let Some(slot) = removed {
+            let _ = slot.event_tx.try_send(SessionEvent::Exited);
+        }
+    }
+
+    fn remove(&self, kind: SessionKind, node_uuid: &str) -> Option<mpsc::Sender<SessionEvent>> {
+        self.slots
+            .lock()
+            .unwrap()
+            .remove(&(kind, node_uuid.to_string()))
+            .map(|s| s.event_tx)
+    }
+
+    fn sender(&self, kind: SessionKind, node_uuid: &str) -> Option<mpsc::Sender<SessionEvent>> {
+        self.slots
+            .lock()
+            .unwrap()
+            .get(&(kind, node_uuid.to_string()))
+            .map(|s| s.event_tx.clone())
+    }
+
+    pub fn active_nodes(&self) -> Vec<String> {
+        self.slots
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|(_, u)| u.clone())
+            .collect()
+    }
 }
 
 pub struct InteractiveSessionHandle {
@@ -68,7 +146,7 @@ impl InteractiveSessionHandle {
             .inner
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("controller has been shut down"))?;
-        let alive = session_slot_matches(&inner, self.kind, &self.node_uuid, self.id);
+        let alive = inner.sessions.matches(self.kind, &self.node_uuid, self.id);
         anyhow::ensure!(alive, "interactive session is no longer active");
 
         let msg = match self.kind {
@@ -105,9 +183,10 @@ impl InteractiveSessionHandle {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        let inner = self.inner.upgrade();
-        if let Some(inner) = inner {
-            remove_slot_if_matches(&inner, self.kind, &self.node_uuid, self.id);
+        if let Some(inner) = self.inner.upgrade() {
+            inner
+                .sessions
+                .remove_if_matches(self.kind, &self.node_uuid, self.id);
             let msg = match self.kind {
                 SessionKind::Shell => Message::ShellExit { ok: 1 },
                 SessionKind::Ssh => Message::SSHExit { ok: 1 },
@@ -123,7 +202,9 @@ impl Drop for InteractiveSessionHandle {
             return;
         }
         if let Some(inner) = self.inner.upgrade() {
-            remove_slot_if_matches(&inner, self.kind, &self.node_uuid, self.id);
+            inner
+                .sessions
+                .remove_if_matches(self.kind, &self.node_uuid, self.id);
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let node_uuid = self.node_uuid.clone();
                 let kind = self.kind;
@@ -139,59 +220,7 @@ impl Drop for InteractiveSessionHandle {
     }
 }
 
-fn session_slot_matches(
-    inner: &ControllerInner,
-    kind: SessionKind,
-    node_uuid: &str,
-    id: u64,
-) -> bool {
-    let map = match kind {
-        SessionKind::Shell => &inner.shell_sessions,
-        SessionKind::Ssh => &inner.ssh_sessions,
-    };
-    map.lock()
-        .unwrap()
-        .get(node_uuid)
-        .is_some_and(|e| e.id == id)
-}
-
-fn remove_slot_if_matches(
-    inner: &Arc<ControllerInner>,
-    kind: SessionKind,
-    node_uuid: &str,
-    id: u64,
-) {
-    let removed = {
-        let map = match kind {
-            SessionKind::Shell => &inner.shell_sessions,
-            SessionKind::Ssh => &inner.ssh_sessions,
-        };
-        let mut guard = map.lock().unwrap();
-        if guard.get(node_uuid).is_some_and(|e| e.id == id) {
-            guard.remove(node_uuid)
-        } else {
-            None
-        }
-    };
-    if let Some(slot) = removed {
-        let _ = slot.event_tx.try_send(SessionEvent::Exited);
-    }
-}
-
-async fn close_existing(inner: &Arc<ControllerInner>, kind: SessionKind, node_uuid: &str) {
-    let old = {
-        let map = match kind {
-            SessionKind::Shell => &inner.shell_sessions,
-            SessionKind::Ssh => &inner.ssh_sessions,
-        };
-        map.lock().unwrap().remove(node_uuid)
-    };
-    if let Some(slot) = old {
-        let _ = slot.event_tx.try_send(SessionEvent::Exited);
-    }
-}
-
-pub async fn start_shell(
+pub(crate) async fn start_shell(
     inner: &Arc<ControllerInner>,
     node_uuid: &str,
 ) -> anyhow::Result<InteractiveSessionHandle> {
@@ -199,35 +228,34 @@ pub async fn start_shell(
         inner.route_for(node_uuid).is_some(),
         "node {node_uuid} is not in topology"
     );
-    close_existing(inner, SessionKind::Shell, node_uuid).await;
 
-    let rx_ack = inner.shell_acks.register(node_uuid);
+    let ack_kind = SessionKind::Shell.ack_kind();
+    let rx_ack = inner.acks.register(ack_kind, node_uuid);
     let (event_tx, event_rx) = mpsc::channel(SESSION_EVENT_BUFFER);
     let id = inner.next_global_seq();
     inner
-        .shell_sessions
-        .lock()
-        .unwrap()
-        .insert(node_uuid.to_string(), SessionSlot { id, event_tx });
+        .sessions
+        .insert(SessionKind::Shell, node_uuid, id, event_tx);
 
     if let Err(e) = inner
         .send_to_node(node_uuid, &Message::ShellReq { start: 1 })
         .await
     {
-        remove_slot_if_matches(inner, SessionKind::Shell, node_uuid, id);
-        inner.shell_acks.cancel(node_uuid);
+        inner
+            .sessions
+            .remove_if_matches(SessionKind::Shell, node_uuid, id);
+        inner.acks.cancel(ack_kind, node_uuid);
         return Err(e);
     }
 
-    let ok = match timeout(SHELL_START_TIMEOUT, rx_ack).await {
-        Ok(Ok(v)) => v,
-        _ => {
-            inner.shell_acks.cancel(node_uuid);
-            false
-        }
-    };
-    if !ok {
-        remove_slot_if_matches(inner, SessionKind::Shell, node_uuid, id);
+    if !inner
+        .acks
+        .await_ack(ack_kind, node_uuid, rx_ack, SHELL_START_TIMEOUT)
+        .await
+    {
+        inner
+            .sessions
+            .remove_if_matches(SessionKind::Shell, node_uuid, id);
         anyhow::bail!("Shell cannot be started!");
     }
 
@@ -242,7 +270,7 @@ pub async fn start_shell(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn start_ssh(
+pub(crate) async fn start_ssh(
     inner: &Arc<ControllerInner>,
     node_uuid: &str,
     method: u16,
@@ -262,16 +290,13 @@ pub async fn start_ssh(
         "ssh auth method must be 0 (password) or 1 (certificate)"
     );
 
-    close_existing(inner, SessionKind::Ssh, node_uuid).await;
-
-    let rx_ack = inner.ssh_acks.register(node_uuid);
+    let ack_kind = SessionKind::Ssh.ack_kind();
+    let rx_ack = inner.acks.register(ack_kind, node_uuid);
     let (event_tx, event_rx) = mpsc::channel(SESSION_EVENT_BUFFER);
     let id = inner.next_global_seq();
     inner
-        .ssh_sessions
-        .lock()
-        .unwrap()
-        .insert(node_uuid.to_string(), SessionSlot { id, event_tx });
+        .sessions
+        .insert(SessionKind::Ssh, node_uuid, id, event_tx);
 
     let send_res = inner
         .send_to_node(
@@ -287,20 +312,21 @@ pub async fn start_ssh(
         .await;
 
     if let Err(e) = send_res {
-        remove_slot_if_matches(inner, SessionKind::Ssh, node_uuid, id);
-        inner.ssh_acks.cancel(node_uuid);
+        inner
+            .sessions
+            .remove_if_matches(SessionKind::Ssh, node_uuid, id);
+        inner.acks.cancel(ack_kind, node_uuid);
         return Err(e);
     }
 
-    let ok = match timeout(SSH_START_TIMEOUT, rx_ack).await {
-        Ok(Ok(v)) => v,
-        _ => {
-            inner.ssh_acks.cancel(node_uuid);
-            false
-        }
-    };
-    if !ok {
-        remove_slot_if_matches(inner, SessionKind::Ssh, node_uuid, id);
+    if !inner
+        .acks
+        .await_ack(ack_kind, node_uuid, rx_ack, SSH_START_TIMEOUT)
+        .await
+    {
+        inner
+            .sessions
+            .remove_if_matches(SessionKind::Ssh, node_uuid, id);
         anyhow::bail!("Fail to connect to target host via ssh!");
     }
 
@@ -314,7 +340,7 @@ pub async fn start_ssh(
     })
 }
 
-pub fn handle_session_output(
+pub(crate) fn handle_session_output(
     inner: &Arc<ControllerInner>,
     kind: SessionKind,
     node_uuid: &str,
@@ -323,32 +349,19 @@ pub fn handle_session_output(
     if data.is_empty() {
         return;
     }
-    let tx = {
-        let map = match kind {
-            SessionKind::Shell => &inner.shell_sessions,
-            SessionKind::Ssh => &inner.ssh_sessions,
-        };
-        map.lock()
-            .unwrap()
-            .get(node_uuid)
-            .map(|s| s.event_tx.clone())
-    };
-    if let Some(tx) = tx {
+    if let Some(tx) = inner.sessions.sender(kind, node_uuid) {
         let ev = SessionEvent::Output(String::from_utf8_lossy(&data).into_owned());
         deliver_event(tx, ev);
     }
 }
 
-pub fn handle_session_exit(inner: &Arc<ControllerInner>, kind: SessionKind, node_uuid: &str) {
-    let removed = {
-        let map = match kind {
-            SessionKind::Shell => &inner.shell_sessions,
-            SessionKind::Ssh => &inner.ssh_sessions,
-        };
-        map.lock().unwrap().remove(node_uuid)
-    };
-    if let Some(slot) = removed {
-        deliver_event(slot.event_tx.clone(), SessionEvent::Exited);
+pub(crate) fn handle_session_exit(
+    inner: &Arc<ControllerInner>,
+    kind: SessionKind,
+    node_uuid: &str,
+) {
+    if let Some(tx) = inner.sessions.remove(kind, node_uuid) {
+        deliver_event(tx, SessionEvent::Exited);
     }
 }
 
@@ -364,19 +377,11 @@ fn deliver_event(tx: mpsc::Sender<SessionEvent>, ev: SessionEvent) {
     }
 }
 
-pub fn cleanup_sessions_for_node(inner: &Arc<ControllerInner>, node_uuid: &str) {
+pub(crate) fn cleanup_sessions_for_node(inner: &Arc<ControllerInner>, node_uuid: &str) {
     for kind in [SessionKind::Shell, SessionKind::Ssh] {
-        let removed = {
-            let map = match kind {
-                SessionKind::Shell => &inner.shell_sessions,
-                SessionKind::Ssh => &inner.ssh_sessions,
-            };
-            map.lock().unwrap().remove(node_uuid)
-        };
-        if let Some(slot) = removed {
-            deliver_event(slot.event_tx.clone(), SessionEvent::Exited);
+        if let Some(tx) = inner.sessions.remove(kind, node_uuid) {
+            deliver_event(tx, SessionEvent::Exited);
         }
+        inner.acks.cancel(kind.ack_kind(), node_uuid);
     }
-    inner.shell_acks.cancel(node_uuid);
-    inner.ssh_acks.cancel(node_uuid);
 }

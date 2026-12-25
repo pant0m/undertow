@@ -105,10 +105,7 @@ async fn start_ssh_tunnel(
         .await
         .map_err(|e| format!("target node handshake over sshtunnel failed: {e}"))?;
 
-    ctx.ssh_tunnel_handles
-        .lock()
-        .unwrap()
-        .insert(child_uuid.clone(), handle);
+    ctx.peers.retain_ssh_tunnel(child_uuid.clone(), handle);
 
     Ok(child_uuid)
 }

@@ -1,7 +1,7 @@
 pub mod context;
-pub mod handlers;
-pub mod handshake;
-pub mod router;
+pub(crate) mod handlers;
+pub(crate) mod handshake;
+pub(crate) mod router;
 
-pub use context::{NodeConfig, NodeMode, NodeRuntimeHandle};
+pub use context::{NodeConfig, NodeContext, NodeMode, NodeRuntimeHandle};
 pub use router::spawn_node;

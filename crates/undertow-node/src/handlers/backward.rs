@@ -15,12 +15,7 @@ const SEQ_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn handle_backward_test(ctx: Arc<NodeContext>, lport: String, rport: String) {
     let key = port_key(&rport);
-    let old_entry = ctx.backward_listeners.lock().unwrap().remove(&key);
-    if let Some(mut old) = old_entry {
-        if let Some(tx) = old.stop_tx.take() {
-            let _ = tx.send(());
-        }
-        old.abort_handle.abort();
+    if ctx.backward.stop_existing_listener(&key) {
         tokio::task::yield_now().await;
     }
 
@@ -64,10 +59,9 @@ pub async fn handle_backward_test(ctx: Arc<NodeContext>, lport: String, rport: S
         }
     });
 
-    ctx.backward_listeners.lock().unwrap().insert(
+    ctx.backward.insert_listener(
         key,
         BackwardListenerEntry {
-            rport: rport.clone(),
             stop_tx: Some(stop_tx),
             abort_handle: accept_handle.abort_handle(),
         },
@@ -85,13 +79,7 @@ async fn handle_inbound_backward_conn(
     rport: String,
 ) {
     let key = port_key(&rport);
-    let (seq_tx, seq_rx) = oneshot::channel();
-    ctx.pending_backward_seqs
-        .lock()
-        .unwrap()
-        .entry(key.clone())
-        .or_default()
-        .push_back(seq_tx);
+    let seq_rx = ctx.backward.enqueue_pending_seq(&key);
 
     if ctx
         .send_to_controller(&Message::BackwardStart {
@@ -102,36 +90,30 @@ async fn handle_inbound_backward_conn(
         .await
         .is_err()
     {
-        remove_pending_seq_sender(&ctx, &key);
+        ctx.backward.prune_closed_pending_seqs(&key);
         return;
     }
 
-    let mut shutdown_rx = ctx.shutdown_rx.clone();
+    let mut shutdown_rx = ctx.subscribe_shutdown();
     let seq = tokio::select! {
         res = timeout(SEQ_WAIT_TIMEOUT, seq_rx) => match res {
             Ok(Ok(s)) => s,
             _ => {
-                remove_pending_seq_sender(&ctx, &key);
+                ctx.backward.prune_closed_pending_seqs(&key);
                 return;
             }
         },
         _ = shutdown_rx.changed() => {
-            remove_pending_seq_sender(&ctx, &key);
+            ctx.backward.prune_closed_pending_seqs(&key);
             return;
         }
     };
 
-    ctx.backward_seq_rport.lock().unwrap().insert(seq, key);
+    ctx.backward.bind_seq(seq, key);
     let rx = ctx.backward_mux.register_stream(seq, ctx.uuid(), 256);
     let close_rx = ctx.backward_mux.close_watch(seq);
     run_backward_bridge(ctx.clone(), seq, conn, rx, close_rx).await;
-    ctx.backward_seq_rport.lock().unwrap().remove(&seq);
-}
-
-fn remove_pending_seq_sender(ctx: &NodeContext, key: &str) {
-    if let Some(queue) = ctx.pending_backward_seqs.lock().unwrap().get_mut(key) {
-        queue.retain(|tx| !tx.is_closed());
-    }
+    ctx.backward.unbind_seq(seq);
 }
 
 async fn run_backward_bridge(
@@ -189,11 +171,7 @@ async fn run_backward_bridge(
 
 pub async fn handle_backward_seq(ctx: Arc<NodeContext>, seq: u64, rport: String) {
     let key = port_key(&rport);
-    let sender = {
-        let mut guard = ctx.pending_backward_seqs.lock().unwrap();
-        guard.get_mut(&key).and_then(|q| q.pop_front())
-    };
-    if let Some(tx) = sender {
+    if let Some(tx) = ctx.backward.pop_pending_seq(&key) {
         if tx.send(seq).is_ok() {
             return;
         }
@@ -203,43 +181,10 @@ pub async fn handle_backward_seq(ctx: Arc<NodeContext>, seq: u64, rport: String)
 
 pub async fn handle_backward_stop(ctx: Arc<NodeContext>, all: u16, rport: String) {
     if all == 1 {
-        let entries: Vec<_> = ctx
-            .backward_listeners
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, e)| e)
-            .collect();
-        for mut entry in entries {
-            if let Some(tx) = entry.stop_tx.take() {
-                let _ = tx.send(());
-            }
-            entry.abort_handle.abort();
-        }
-        ctx.backward_mux.clear_all();
-        ctx.backward_seq_rport.lock().unwrap().clear();
-        ctx.pending_backward_seqs.lock().unwrap().clear();
+        ctx.backward.reset_all(&ctx.backward_mux);
     } else {
         let key = port_key(&rport);
-        if let Some(mut entry) = ctx.backward_listeners.lock().unwrap().remove(&key) {
-            if let Some(tx) = entry.stop_tx.take() {
-                let _ = tx.send(());
-            }
-            entry.abort_handle.abort();
-        }
-        let seqs_to_close: Vec<u64> = ctx
-            .backward_seq_rport
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, k)| **k == key)
-            .map(|(s, _)| *s)
-            .collect();
-        for s in seqs_to_close {
-            ctx.backward_mux.remove(s);
-            ctx.backward_seq_rport.lock().unwrap().remove(&s);
-        }
-        ctx.pending_backward_seqs.lock().unwrap().remove(&key);
+        ctx.backward.stop_port(&key, &ctx.backward_mux);
     }
 
     tokio::task::yield_now().await;

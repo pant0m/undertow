@@ -212,46 +212,99 @@ pub async fn bridge_local_tcp(
     metrics.on_close();
 }
 
-#[derive(Default)]
-pub struct AckMap {
-    inner: Mutex<HashMap<String, VecDeque<oneshot::Sender<bool>>>>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum AckKind {
+    Listen,
+    Connect,
+    ForwardTest,
+    SocksReady,
+    BackwardTest,
+    SshTunnel,
+    UploadStat,
+    Shell,
+    Ssh,
 }
 
-impl AckMap {
-    pub fn register(&self, key: &str) -> oneshot::Receiver<bool> {
+const ALL_ACK_KINDS: [AckKind; 9] = [
+    AckKind::Listen,
+    AckKind::Connect,
+    AckKind::ForwardTest,
+    AckKind::SocksReady,
+    AckKind::BackwardTest,
+    AckKind::SshTunnel,
+    AckKind::UploadStat,
+    AckKind::Shell,
+    AckKind::Ssh,
+];
+
+type AckQueueMap = HashMap<(AckKind, String), VecDeque<oneshot::Sender<bool>>>;
+
+/// Unified asynchronous request-response correlation registry keyed by `(AckKind, node_uuid)`.
+#[derive(Default)]
+pub(crate) struct AckRegistry {
+    inner: Mutex<AckQueueMap>,
+}
+
+impl AckRegistry {
+    pub fn register(&self, kind: AckKind, node_uuid: &str) -> oneshot::Receiver<bool> {
         let (tx, rx) = oneshot::channel();
         self.inner
             .lock()
             .unwrap()
-            .entry(key.to_string())
+            .entry((kind, node_uuid.to_string()))
             .or_default()
             .push_back(tx);
         rx
     }
 
-    pub fn complete(&self, key: &str, ok: bool) -> bool {
+    pub async fn await_ack(
+        &self,
+        kind: AckKind,
+        node_uuid: &str,
+        rx: oneshot::Receiver<bool>,
+        timeout_dur: Duration,
+    ) -> bool {
+        match timeout(timeout_dur, rx).await {
+            Ok(Ok(ok)) => ok,
+            _ => {
+                self.cancel(kind, node_uuid);
+                false
+            }
+        }
+    }
+
+    pub fn complete(&self, kind: AckKind, node_uuid: &str, ok: bool) -> bool {
+        let key = (kind, node_uuid.to_string());
         let mut guard = self.inner.lock().unwrap();
-        if let Some(queue) = guard.get_mut(key) {
+        if let Some(queue) = guard.get_mut(&key) {
             while let Some(tx) = queue.pop_front() {
                 if tx.send(ok).is_ok() {
                     if queue.is_empty() {
-                        guard.remove(key);
+                        guard.remove(&key);
                     }
                     return true;
                 }
             }
         }
-        guard.remove(key);
+        guard.remove(&key);
         false
     }
 
-    pub fn cancel(&self, key: &str) {
-        if let Some(queue) = self.inner.lock().unwrap().remove(key) {
-            drop(queue);
+    pub fn cancel(&self, kind: AckKind, node_uuid: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .remove(&(kind, node_uuid.to_string()));
+    }
+
+    pub fn cancel_node(&self, node_uuid: &str) {
+        let mut guard = self.inner.lock().unwrap();
+        for kind in ALL_ACK_KINDS {
+            guard.remove(&(kind, node_uuid.to_string()));
         }
     }
 
-    pub fn clear(&self) {
+    pub fn clear_all(&self) {
         self.inner.lock().unwrap().clear();
     }
 }

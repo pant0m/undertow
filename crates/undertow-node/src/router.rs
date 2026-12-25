@@ -58,7 +58,7 @@ async fn open_initial_upstream(
     passive: Option<&Arc<TcpListener>>,
     reuse_rx: &mut Option<tokio::sync::mpsc::Receiver<(Session, String)>>,
 ) -> Result<(Session, String), TransportError> {
-    let mut shutdown_rx = ctx.shutdown_rx.clone();
+    let mut shutdown_rx = ctx.subscribe_shutdown();
     loop {
         if ctx.is_shutting_down() {
             return Err(TransportError::ChannelClosed);
@@ -187,7 +187,7 @@ async fn run_node(
     ctx: Arc<NodeContext>,
     passive_listener: Option<Arc<TcpListener>>,
 ) -> Result<(), TransportError> {
-    let mut shutdown_rx = ctx.shutdown_rx.clone();
+    let mut shutdown_rx = ctx.subscribe_shutdown();
 
     let mut reuse_rx = match (
         &root_fallback_addr(&ctx.config, &ctx.config.mode),
@@ -270,9 +270,7 @@ async fn run_node(
         pending_link = Some(next_link);
     }
 
-    for (_, peer) in ctx.children.write().unwrap().drain() {
-        peer.tx.abort_writer();
-    }
+    ctx.peers.abort_all_children();
     Ok(())
 }
 
@@ -315,21 +313,10 @@ async fn run_session_loop(
 
 async fn relay_downstream(ctx: &Arc<NodeContext>, header: &mut Header, opaque_payload: &[u8]) {
     let target_tx = match header.pop_next_hop() {
-        Some(next) if !next.is_empty() => ctx
-            .children
-            .read()
-            .unwrap()
-            .get(&next)
-            .map(|p| p.tx.clone()),
+        Some(next) if !next.is_empty() => ctx.peers.sender_for(&next),
         _ => None,
     }
-    .or_else(|| {
-        ctx.children
-            .read()
-            .unwrap()
-            .get(&header.accepter)
-            .map(|p| p.tx.clone())
-    });
+    .or_else(|| ctx.peers.sender_for(&header.accepter));
 
     if let Some(tx) = target_tx {
         if let Err(e) = tx.send_passthrough(header, opaque_payload).await {

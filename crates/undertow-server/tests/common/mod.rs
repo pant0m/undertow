@@ -970,6 +970,41 @@ pub fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn profile_bin_path(bin_name: &str) -> PathBuf {
+    let exe = std::env::current_exe().expect("current test executable path");
+    let profile_dir = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("target/<profile> directory");
+    let ext = std::env::consts::EXE_SUFFIX;
+    profile_dir.join(format!("{bin_name}{ext}"))
+}
+
+pub fn ensure_server_bin_built() -> PathBuf {
+    if let Ok(p) = std::env::var("CARGO_BIN_EXE_undertow-server") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return pb;
+        }
+    }
+    static SERVER_PATH: OnceLock<PathBuf> = OnceLock::new();
+    SERVER_PATH
+        .get_or_init(|| {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+            let ws = workspace_root();
+            let status = std::process::Command::new(&cargo)
+                .args(["build", "-p", "undertow-server", "--bin", "undertow-server"])
+                .current_dir(&ws)
+                .status()
+                .expect("build undertow-server bin");
+            assert!(status.success(), "building undertow-server failed");
+            let path = profile_bin_path("undertow-server");
+            assert!(path.exists(), "expected binary at {path:?}");
+            path
+        })
+        .clone()
+}
+
 pub fn ensure_node_bin_built() -> PathBuf {
     static NODE_PATH: OnceLock<PathBuf> = OnceLock::new();
     NODE_PATH
@@ -982,7 +1017,9 @@ pub fn ensure_node_bin_built() -> PathBuf {
                 .status()
                 .expect("build undertow-node bin");
             assert!(status.success(), "building undertow-node failed");
-            ws.join("target/debug/undertow-node")
+            let path = profile_bin_path("undertow-node");
+            assert!(path.exists(), "expected binary at {path:?}");
+            path
         })
         .clone()
 }

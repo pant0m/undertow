@@ -8,10 +8,10 @@ use tokio::sync::{mpsc, watch};
 /// Atomic traffic and connection statistics for an active tunnel service.
 #[derive(Debug, Default)]
 pub struct TunnelMetrics {
-    pub tx_bytes: AtomicU64,
-    pub rx_bytes: AtomicU64,
-    pub active_conns: AtomicUsize,
-    pub total_conns: AtomicU64,
+    tx_bytes: AtomicU64,
+    rx_bytes: AtomicU64,
+    active_conns: AtomicUsize,
+    total_conns: AtomicU64,
 }
 
 impl TunnelMetrics {

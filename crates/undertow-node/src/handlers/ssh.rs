@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use undertow_protocol::Message;
 
-use crate::context::{InteractiveSessionEntry, NodeContext};
+use crate::context::{NodeContext, NodeSessionKind};
 use crate::handlers::ssh_tunnel::connect_ssh_client;
 
 const SSH_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -20,24 +20,7 @@ pub fn handle_ssh_req(
     password: String,
     certificate: Vec<u8>,
 ) {
-    if let Some(old) = ctx.ssh_session.lock().unwrap().take() {
-        let _ = old.cancel_tx.send_replace(true);
-    }
-
-    let id = ctx
-        .next_session_id
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-
-    ctx.ssh_session
-        .lock()
-        .unwrap()
-        .replace(InteractiveSessionEntry {
-            id,
-            stdin_tx,
-            cancel_tx,
-        });
+    let (id, stdin_rx, cancel_rx) = ctx.sessions.start(NodeSessionKind::Ssh);
 
     tokio::spawn(async move {
         run_ssh(
@@ -73,7 +56,7 @@ async fn run_ssh(
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(%addr, error = %e, "ssh session connect failed");
-            clear_ssh_slot_if_current(&ctx, id);
+            ctx.sessions.clear_if_current(NodeSessionKind::Ssh, id);
             let _ = ctx.send_to_controller(&Message::SSHRes { ok: 0 }).await;
             return;
         }
@@ -84,7 +67,7 @@ async fn run_ssh(
         .await
         .is_err()
     {
-        clear_ssh_slot_if_current(&ctx, id);
+        ctx.sessions.clear_if_current(NodeSessionKind::Ssh, id);
         return;
     }
 
@@ -133,14 +116,7 @@ async fn run_ssh(
     if notify_exit {
         let _ = ctx.send_to_controller(&Message::SSHExit { ok: 1 }).await;
     }
-    clear_ssh_slot_if_current(&ctx, id);
-}
-
-fn clear_ssh_slot_if_current(ctx: &Arc<NodeContext>, id: u64) {
-    let mut slot = ctx.ssh_session.lock().unwrap();
-    if slot.as_ref().is_some_and(|e| e.id == id) {
-        *slot = None;
-    }
+    ctx.sessions.clear_if_current(NodeSessionKind::Ssh, id);
 }
 
 async fn establish_ssh_shell(
@@ -210,21 +186,9 @@ async fn wait_request_reply(channel: &mut russh::Channel<russh::client::Msg>) ->
 }
 
 pub fn handle_ssh_command(ctx: &Arc<NodeContext>, command: Vec<u8>) {
-    let tx = ctx
-        .ssh_session
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|e| e.stdin_tx.clone());
-    if let Some(tx) = tx {
-        if let Err(e) = tx.try_send(command) {
-            tracing::debug!(error = %e, "ssh stdin queue full or closed");
-        }
-    }
+    ctx.sessions.send_input(NodeSessionKind::Ssh, command);
 }
 
 pub fn handle_ssh_exit(ctx: &Arc<NodeContext>) {
-    if let Some(entry) = ctx.ssh_session.lock().unwrap().take() {
-        let _ = entry.cancel_tx.send_replace(true);
-    }
+    ctx.sessions.stop(NodeSessionKind::Ssh);
 }

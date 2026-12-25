@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -7,7 +7,6 @@ use anyhow::Context;
 use bytes::Bytes;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
 use tracing::debug;
 use undertow_core::TunnelMetrics;
 use undertow_protocol::Message;
@@ -16,54 +15,152 @@ use crate::app::ControllerInner;
 use crate::config::SocksServiceInfo;
 
 use super::common::{
-    bridge_local_tcp, local_ip_of, normalize_local_bind, spawn_managed_listener, BridgeParams,
-    ServiceStopper, StreamKind,
+    bridge_local_tcp, local_ip_of, normalize_local_bind, spawn_managed_listener, AckKind,
+    BridgeParams, ServiceStopper, StreamKind,
 };
 
-pub struct SocksServiceEntry {
-    pub local_addr: SocketAddr,
-    pub username: String,
-    pub password: String,
-    pub stopper: Option<ServiceStopper>,
-    pub seqs: Arc<Mutex<HashSet<u64>>>,
-    pub metrics: Arc<TunnelMetrics>,
+struct SocksServiceEntry {
+    local_addr: SocketAddr,
+    username: String,
+    password: String,
+    stopper: Option<ServiceStopper>,
+    seqs: Arc<Mutex<HashSet<u64>>>,
+    metrics: Arc<TunnelMetrics>,
 }
 
-pub struct UdpRelayEntry {
-    pub tx: mpsc::Sender<Bytes>,
-    pub abort: tokio::task::AbortHandle,
+struct UdpRelayEntry {
+    tx: mpsc::Sender<Bytes>,
+    abort: tokio::task::AbortHandle,
 }
 
-pub async fn start_socks(
+/// Cohesive owner of controller-side local SOCKS5 listeners, TCP seq ownership, and UDP relays.
+#[derive(Default)]
+pub(crate) struct SocksRegistry {
+    op_lock: tokio::sync::Mutex<()>,
+    services: Mutex<HashMap<String, SocksServiceEntry>>,
+    seq_owner: Mutex<HashMap<u64, String>>,
+    seq_local_ip: Mutex<HashMap<u64, IpAddr>>,
+    udp_relays: Mutex<HashMap<u64, UdpRelayEntry>>,
+}
+
+impl SocksRegistry {
+    pub fn active_nodes(&self) -> Vec<String> {
+        self.services.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn ensure_not_running(&self, node_uuid: &str) -> anyhow::Result<()> {
+        let services = self.services.lock().unwrap();
+        anyhow::ensure!(
+            !services.contains_key(node_uuid),
+            "Socks has already running on current node! Use 'stopsocks' to stop the old one"
+        );
+        Ok(())
+    }
+
+    fn insert_service(&self, node_uuid: String, entry: SocksServiceEntry) {
+        self.services.lock().unwrap().insert(node_uuid, entry);
+    }
+
+    fn remove_service(&self, node_uuid: &str) -> Option<SocksServiceEntry> {
+        self.services.lock().unwrap().remove(node_uuid)
+    }
+
+    fn bind_seq(&self, seq: u64, node_uuid: String, local_ip: IpAddr) {
+        self.seq_owner.lock().unwrap().insert(seq, node_uuid);
+        self.seq_local_ip.lock().unwrap().insert(seq, local_ip);
+    }
+
+    fn unbind_seq_and_abort_udp(&self, seq: u64) {
+        self.seq_owner.lock().unwrap().remove(&seq);
+        self.seq_local_ip.lock().unwrap().remove(&seq);
+        if let Some(udp) = self.udp_relays.lock().unwrap().remove(&seq) {
+            udp.abort.abort();
+        }
+    }
+
+    fn owner_and_ip(&self, seq: u64) -> Option<(String, IpAddr)> {
+        let owner = self.seq_owner.lock().unwrap().get(&seq).cloned()?;
+        let ip = self
+            .seq_local_ip
+            .lock()
+            .unwrap()
+            .get(&seq)
+            .copied()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        Some((owner, ip))
+    }
+
+    fn install_udp_relay(&self, seq: u64, entry: UdpRelayEntry) {
+        if let Some(old) = self.udp_relays.lock().unwrap().insert(seq, entry) {
+            old.abort.abort();
+        }
+    }
+
+    fn udp_sender(&self, seq: u64) -> Option<mpsc::Sender<Bytes>> {
+        self.udp_relays
+            .lock()
+            .unwrap()
+            .get(&seq)
+            .map(|e| e.tx.clone())
+    }
+
+    pub fn clear_all_relays_and_seqs(&self) {
+        let relays: Vec<UdpRelayEntry> = self
+            .udp_relays
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, e)| e)
+            .collect();
+        for relay in relays {
+            relay.abort.abort();
+        }
+        self.seq_owner.lock().unwrap().clear();
+        self.seq_local_ip.lock().unwrap().clear();
+    }
+
+    pub fn info(&self, node_uuid: &str) -> Option<SocksServiceInfo> {
+        let services = self.services.lock().unwrap();
+        let entry = services.get(node_uuid)?;
+        let active_conns = entry.seqs.lock().unwrap().len();
+        Some(SocksServiceInfo {
+            node_uuid: node_uuid.to_string(),
+            listen_addr: entry.local_addr,
+            username: entry.username.clone(),
+            password: entry.password.clone(),
+            active_conns,
+            metrics: entry.metrics.snapshot(),
+        })
+    }
+
+    pub fn all_info(&self) -> Vec<SocksServiceInfo> {
+        let mut out: Vec<SocksServiceInfo> = self
+            .active_nodes()
+            .iter()
+            .filter_map(|u| self.info(u))
+            .collect();
+        out.sort_by_key(|s| s.listen_addr.port());
+        out
+    }
+}
+
+pub(crate) async fn start_socks(
     inner: &Arc<ControllerInner>,
     node_uuid: &str,
     bind_spec: &str,
     username: &str,
     password: &str,
 ) -> anyhow::Result<SocketAddr> {
-    let _op = inner.socks_op_lock.lock().await;
-    {
-        let topo = inner.topology.read().unwrap();
-        anyhow::ensure!(
-            topo.node_by_uuid(node_uuid).is_some() && topo.get_route(node_uuid).is_some(),
-            "node {node_uuid} is not online"
-        );
-    }
-    {
-        let services = inner.socks_services.lock().unwrap();
-        anyhow::ensure!(
-            !services.contains_key(node_uuid),
-            "Socks has already running on current node! Use 'stopsocks' to stop the old one"
-        );
-    }
+    let _op = inner.socks.op_lock.lock().await;
+    inner.ensure_node_online(node_uuid)?;
+    inner.socks.ensure_not_running(node_uuid)?;
 
     let bind_addr = normalize_local_bind(bind_spec)?;
     let listener = TcpListener::bind(&bind_addr)
         .await
         .with_context(|| format!("failed to bind local socks listener on {bind_addr}"))?;
 
-    // Register ack waiter BEFORE sending SocksStart to avoid fast reply race.
-    let ready_rx = inner.socks_ready_acks.register(node_uuid);
+    let ready_rx = inner.acks.register(AckKind::SocksReady, node_uuid);
     inner
         .send_to_node(
             node_uuid,
@@ -75,14 +172,16 @@ pub async fn start_socks(
         .await
         .context("failed to send SOCKSSTART to node")?;
 
-    let ready = match timeout(Duration::from_secs(15), ready_rx).await {
-        Ok(Ok(ok)) => ok,
-        _ => {
-            inner.socks_ready_acks.cancel(node_uuid);
-            false
-        }
-    };
-    if !ready {
+    if !inner
+        .acks
+        .await_ack(
+            AckKind::SocksReady,
+            node_uuid,
+            ready_rx,
+            Duration::from_secs(15),
+        )
+        .await
+    {
         anyhow::bail!(
             "fail to start socks on node {node_uuid} (agent not ready or already running)"
         );
@@ -109,16 +208,7 @@ pub async fn start_socks(
                 let close_rx = inner.socks_tcp_mux.close_watch(seq);
                 inner.fin_tracker.register(seq);
                 seqs.lock().unwrap().insert(seq);
-                inner
-                    .socks_seq_owner
-                    .lock()
-                    .unwrap()
-                    .insert(seq, node_uuid.clone());
-                inner
-                    .socks_seq_local_ip
-                    .lock()
-                    .unwrap()
-                    .insert(seq, local_ip);
+                inner.socks.bind_seq(seq, node_uuid.clone(), local_ip);
                 metrics.on_open();
 
                 let route = inner.route_for(&node_uuid).unwrap_or_default();
@@ -127,8 +217,7 @@ pub async fn start_socks(
                     inner.fin_tracker.bridge_exit_claim_fin(seq);
                     metrics.on_close();
                     seqs.lock().unwrap().remove(&seq);
-                    inner.socks_seq_owner.lock().unwrap().remove(&seq);
-                    inner.socks_seq_local_ip.lock().unwrap().remove(&seq);
+                    inner.socks.unbind_seq_and_abort_udp(seq);
                     return;
                 };
 
@@ -150,16 +239,12 @@ pub async fn start_socks(
                 .await;
 
                 seqs.lock().unwrap().remove(&seq);
-                inner.socks_seq_owner.lock().unwrap().remove(&seq);
-                inner.socks_seq_local_ip.lock().unwrap().remove(&seq);
-                if let Some(udp) = inner.socks_udp_relays.lock().unwrap().remove(&seq) {
-                    udp.abort.abort();
-                }
+                inner.socks.unbind_seq_and_abort_udp(seq);
             });
         }),
     );
 
-    inner.socks_services.lock().unwrap().insert(
+    inner.socks.insert_service(
         node_uuid.to_string(),
         SocksServiceEntry {
             local_addr,
@@ -174,17 +259,19 @@ pub async fn start_socks(
     Ok(local_addr)
 }
 
-pub async fn stop_socks(inner: &Arc<ControllerInner>, node_uuid: &str) -> anyhow::Result<bool> {
-    let _op = inner.socks_op_lock.lock().await;
-    stop_socks_inner(inner, node_uuid).await
-}
-
-pub async fn stop_socks_inner(
+pub(crate) async fn stop_socks(
     inner: &Arc<ControllerInner>,
     node_uuid: &str,
 ) -> anyhow::Result<bool> {
-    let entry = inner.socks_services.lock().unwrap().remove(node_uuid);
-    let Some(mut entry) = entry else {
+    let _op = inner.socks.op_lock.lock().await;
+    stop_socks_inner(inner, node_uuid).await
+}
+
+pub(crate) async fn stop_socks_inner(
+    inner: &Arc<ControllerInner>,
+    node_uuid: &str,
+) -> anyhow::Result<bool> {
+    let Some(mut entry) = inner.socks.remove_service(node_uuid) else {
         return Ok(false);
     };
 
@@ -200,48 +287,14 @@ pub async fn stop_socks_inner(
                 .await;
         }
         inner.socks_tcp_mux.remove(seq);
-        inner.socks_seq_owner.lock().unwrap().remove(&seq);
-        inner.socks_seq_local_ip.lock().unwrap().remove(&seq);
-        if let Some(udp) = inner.socks_udp_relays.lock().unwrap().remove(&seq) {
-            udp.abort.abort();
-        }
+        inner.socks.unbind_seq_and_abort_udp(seq);
     }
     inner.socks_tcp_mux.remove_by_node(node_uuid);
     inner.bump_epoch();
     Ok(true)
 }
 
-pub fn socks_info(inner: &ControllerInner, node_uuid: &str) -> Option<SocksServiceInfo> {
-    let services = inner.socks_services.lock().unwrap();
-    let entry = services.get(node_uuid)?;
-    let active_conns = entry.seqs.lock().unwrap().len();
-    Some(SocksServiceInfo {
-        node_uuid: node_uuid.to_string(),
-        listen_addr: entry.local_addr,
-        username: entry.username.clone(),
-        password: entry.password.clone(),
-        active_conns,
-        metrics: entry.metrics.snapshot(),
-    })
-}
-
-pub fn all_socks_services(inner: &ControllerInner) -> Vec<SocksServiceInfo> {
-    let node_uuids: Vec<String> = inner
-        .socks_services
-        .lock()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    let mut out: Vec<_> = node_uuids
-        .iter()
-        .filter_map(|u| socks_info(inner, u))
-        .collect();
-    out.sort_by_key(|s| s.listen_addr.port());
-    out
-}
-
-pub fn handle_udp_ass_start(inner: Arc<ControllerInner>, seq: u64, _source_addr: String) {
+pub(crate) fn handle_udp_ass_start(inner: Arc<ControllerInner>, seq: u64, _source_addr: String) {
     tokio::spawn(async move {
         if let Err(e) = run_udp_ass_start(&inner, seq).await {
             debug!(seq, error = %e, "UDP associate relay setup failed");
@@ -250,18 +303,10 @@ pub fn handle_udp_ass_start(inner: Arc<ControllerInner>, seq: u64, _source_addr:
 }
 
 async fn run_udp_ass_start(inner: &Arc<ControllerInner>, seq: u64) -> anyhow::Result<()> {
-    let node_uuid = inner.socks_seq_owner.lock().unwrap().get(&seq).cloned();
-    let Some(node_uuid) = node_uuid else {
+    let Some((node_uuid, local_ip)) = inner.socks.owner_and_ip(seq) else {
         debug!(seq, "UDPASSSTART arrived for unknown TCP seq");
         return Ok(());
     };
-    let local_ip = inner
-        .socks_seq_local_ip
-        .lock()
-        .unwrap()
-        .get(&seq)
-        .copied()
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
 
     let udp = match UdpSocket::bind(SocketAddr::new(local_ip, 0)).await {
         Ok(s) => s,
@@ -279,7 +324,6 @@ async fn run_udp_ass_start(inner: &Arc<ControllerInner>, seq: u64) -> anyhow::Re
             return Ok(());
         }
     };
-    let _ = udp.local_addr()?;
     let bound_str = udp.local_addr()?.to_string();
     let (tx, mut rx) = mpsc::channel::<Bytes>(512);
 
@@ -324,15 +368,13 @@ async fn run_udp_ass_start(inner: &Arc<ControllerInner>, seq: u64) -> anyhow::Re
         }
     });
 
-    if let Some(old) = inner.socks_udp_relays.lock().unwrap().insert(
+    inner.socks.install_udp_relay(
         seq,
         UdpRelayEntry {
             tx,
             abort: task.abort_handle(),
         },
-    ) {
-        old.abort.abort();
-    }
+    );
 
     inner
         .send_to_node(
@@ -348,24 +390,14 @@ async fn run_udp_ass_start(inner: &Arc<ControllerInner>, seq: u64) -> anyhow::Re
     Ok(())
 }
 
-pub fn handle_socks_udp_data(inner: &Arc<ControllerInner>, seq: u64, data: Vec<u8>) {
-    let tx = inner
-        .socks_udp_relays
-        .lock()
-        .unwrap()
-        .get(&seq)
-        .map(|e| e.tx.clone());
-    if let Some(tx) = tx {
+pub(crate) fn handle_socks_udp_data(inner: &Arc<ControllerInner>, seq: u64, data: Vec<u8>) {
+    if let Some(tx) = inner.socks.udp_sender(seq) {
         let _ = tx.try_send(Bytes::from(data));
     }
 }
 
-pub fn handle_socks_tcp_fin(inner: &Arc<ControllerInner>, seq: u64) {
+pub(crate) fn handle_socks_tcp_fin(inner: &Arc<ControllerInner>, seq: u64) {
     inner.fin_tracker.peer_fin(seq);
     inner.socks_tcp_mux.remove(seq);
-    inner.socks_seq_owner.lock().unwrap().remove(&seq);
-    inner.socks_seq_local_ip.lock().unwrap().remove(&seq);
-    if let Some(udp) = inner.socks_udp_relays.lock().unwrap().remove(&seq) {
-        udp.abort.abort();
-    }
+    inner.socks.unbind_seq_and_abort_udp(seq);
 }

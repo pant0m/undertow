@@ -30,11 +30,11 @@ struct RootLink {
     node_ip: String,
 }
 
-pub async fn run_root_supervisor(
+pub(crate) async fn run_root_supervisor(
     inner: Arc<ControllerInner>,
     passive_listener: Option<TcpListener>,
 ) {
-    let mut shutdown_rx = inner.shutdown_rx.clone();
+    let mut shutdown_rx = inner.subscribe_shutdown();
     let listener_ref = passive_listener.as_ref();
     let mut had_previous_link = false;
 
@@ -108,7 +108,7 @@ pub async fn run_root_supervisor(
         info!(uuid = %node_uuid, id_num, reconnect = had_previous_link, "root link established");
         had_previous_link = true;
 
-        let mut link_drop_rx = inner.link_drop_tx.subscribe();
+        let mut link_drop_rx = inner.subscribe_link_drop();
         loop {
             tokio::select! {
                 biased;
@@ -154,7 +154,7 @@ pub async fn run_root_supervisor(
 
     inner.clear_root_link("");
     services::cleanup_all_services(&inner).await;
-    let _ = inner.shutdown_tx.send_replace(true);
+    inner.mark_shutdown_complete();
 }
 
 async fn establish_active_link(

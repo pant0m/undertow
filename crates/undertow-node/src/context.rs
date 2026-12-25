@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use bytes::Bytes;
@@ -62,36 +63,511 @@ impl NodeConfig {
 }
 
 #[derive(Clone)]
-pub struct ChildPeer {
+pub(crate) struct ChildPeer {
     pub uuid: String,
     pub peer_addr: String,
     pub tx: FrameSender,
     pub conn_id: u64,
 }
 
-pub struct SocksUdpSession {
-    pub ready_tx: Option<oneshot::Sender<Option<String>>>,
-    pub data_tx: mpsc::Sender<Bytes>,
+/// Encapsulates downstream child peers, pending child UUID allocations, accept tasks,
+/// and opaque SSHTunnel client keepalive handles (without coupling to handler types).
+pub(crate) struct PeerRegistry {
+    children: RwLock<HashMap<String, ChildPeer>>,
+    pending_child_uuids: Mutex<VecDeque<oneshot::Sender<String>>>,
+    downstream_listeners: Mutex<Vec<AbortHandle>>,
+    ssh_tunnel_keepalives: Mutex<HashMap<String, Arc<dyn Send + Sync>>>,
+    conn_seq: AtomicU64,
 }
 
-pub struct BackwardListenerEntry {
-    pub rport: String,
+impl Default for PeerRegistry {
+    fn default() -> Self {
+        Self {
+            children: RwLock::new(HashMap::new()),
+            pending_child_uuids: Mutex::new(VecDeque::new()),
+            downstream_listeners: Mutex::new(Vec::new()),
+            ssh_tunnel_keepalives: Mutex::new(HashMap::new()),
+            conn_seq: AtomicU64::new(1),
+        }
+    }
+}
+
+impl PeerRegistry {
+    pub fn register_child(&self, uuid: String, peer_addr: String, tx: FrameSender) -> u64 {
+        let conn_id = self.conn_seq.fetch_add(1, Ordering::Relaxed);
+        if let Some(prev) = self.children.write().unwrap().insert(
+            uuid.clone(),
+            ChildPeer {
+                uuid,
+                peer_addr,
+                tx,
+                conn_id,
+            },
+        ) {
+            prev.tx.abort_writer();
+        }
+        conn_id
+    }
+
+    pub fn unregister_child_if_conn(&self, uuid: &str, conn_id: u64) -> bool {
+        let removed = {
+            let mut guard = self.children.write().unwrap();
+            if guard.get(uuid).map(|p| p.conn_id) == Some(conn_id) {
+                guard.remove(uuid)
+            } else {
+                None
+            }
+        };
+        if removed.is_some() {
+            self.ssh_tunnel_keepalives.lock().unwrap().remove(uuid);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn sender_for(&self, uuid: &str) -> Option<FrameSender> {
+        self.children.read().unwrap().get(uuid).map(|p| p.tx.clone())
+    }
+
+    pub fn snapshot(&self) -> Vec<ChildPeer> {
+        self.children.read().unwrap().values().cloned().collect()
+    }
+
+    pub fn disconnect_child(&self, uuid: &str) -> bool {
+        if let Some(peer) = self.children.read().unwrap().get(uuid).cloned() {
+            peer.tx.abort_writer();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn abort_all_children(&self) {
+        for (_, peer) in self.children.write().unwrap().drain() {
+            peer.tx.abort_writer();
+        }
+    }
+
+    pub fn enqueue_pending_uuid(&self) -> oneshot::Receiver<String> {
+        let (tx, rx) = oneshot::channel();
+        self.pending_child_uuids.lock().unwrap().push_back(tx);
+        rx
+    }
+
+    pub fn prune_closed_pending_uuids(&self) {
+        self.pending_child_uuids
+            .lock()
+            .unwrap()
+            .retain(|tx| !tx.is_closed());
+    }
+
+    pub fn complete_pending_uuid(&self, uuid: String) {
+        let mut queue = self.pending_child_uuids.lock().unwrap();
+        while let Some(tx) = queue.pop_front() {
+            if tx.send(uuid.clone()).is_ok() {
+                break;
+            }
+        }
+    }
+
+    pub fn track_listener(&self, handle: AbortHandle) {
+        self.downstream_listeners.lock().unwrap().push(handle);
+    }
+
+    pub fn abort_all_listeners(&self) {
+        for handle in self.downstream_listeners.lock().unwrap().drain(..) {
+            handle.abort();
+        }
+    }
+
+    pub fn retain_ssh_tunnel(&self, child_uuid: String, keepalive: Arc<dyn Send + Sync>) {
+        self.ssh_tunnel_keepalives
+            .lock()
+            .unwrap()
+            .insert(child_uuid, keepalive);
+    }
+
+    pub fn clear_ssh_tunnels(&self) {
+        self.ssh_tunnel_keepalives.lock().unwrap().clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeSessionKind {
+    Shell,
+    Ssh,
+}
+
+struct InteractiveSessionEntry {
+    id: u64,
+    stdin_tx: mpsc::Sender<Vec<u8>>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+/// Unified single-slot lifecycle manager for node-side interactive Shell and SSH sessions.
+pub(crate) struct NodeSessionRegistry {
+    shell: Mutex<Option<InteractiveSessionEntry>>,
+    ssh: Mutex<Option<InteractiveSessionEntry>>,
+    next_id: AtomicU64,
+}
+
+impl Default for NodeSessionRegistry {
+    fn default() -> Self {
+        Self {
+            shell: Mutex::new(None),
+            ssh: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+        }
+    }
+}
+
+impl NodeSessionRegistry {
+    fn slot(&self, kind: NodeSessionKind) -> &Mutex<Option<InteractiveSessionEntry>> {
+        match kind {
+            NodeSessionKind::Shell => &self.shell,
+            NodeSessionKind::Ssh => &self.ssh,
+        }
+    }
+
+    pub fn stop(&self, kind: NodeSessionKind) {
+        if let Some(old) = self.slot(kind).lock().unwrap().take() {
+            let _ = old.cancel_tx.send_replace(true);
+        }
+    }
+
+    pub fn start(
+        &self,
+        kind: NodeSessionKind,
+    ) -> (u64, mpsc::Receiver<Vec<u8>>, watch::Receiver<bool>) {
+        self.stop(kind);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.slot(kind)
+            .lock()
+            .unwrap()
+            .replace(InteractiveSessionEntry {
+                id,
+                stdin_tx,
+                cancel_tx,
+            });
+        (id, stdin_rx, cancel_rx)
+    }
+
+    pub fn send_input(&self, kind: NodeSessionKind, data: Vec<u8>) {
+        let tx = self
+            .slot(kind)
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|e| e.stdin_tx.clone());
+        if let Some(tx) = tx {
+            if let Err(e) = tx.try_send(data) {
+                tracing::debug!(?kind, error = %e, "interactive session stdin queue full or closed");
+            }
+        }
+    }
+
+    pub fn clear_if_current(&self, kind: NodeSessionKind, id: u64) {
+        let mut guard = self.slot(kind).lock().unwrap();
+        if guard.as_ref().is_some_and(|e| e.id == id) {
+            *guard = None;
+        }
+    }
+
+    pub fn is_active(&self, kind: NodeSessionKind) -> bool {
+        self.slot(kind).lock().unwrap().is_some()
+    }
+
+    pub fn clear_all(&self) {
+        self.stop(NodeSessionKind::Shell);
+        self.stop(NodeSessionKind::Ssh);
+    }
+}
+
+pub(crate) struct BackwardListenerEntry {
     pub stop_tx: Option<oneshot::Sender<()>>,
     pub abort_handle: AbortHandle,
 }
 
-pub struct IncomingFileSlot {
-    pub id: u64,
-    pub slices_total: u64,
-    pub slices_queued: Arc<std::sync::atomic::AtomicU64>,
+impl BackwardListenerEntry {
+    fn stop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        self.abort_handle.abort();
+    }
+}
+
+/// Cohesive owner of node-side reverse port mapping listeners and pending sequence handshakes.
+#[derive(Default)]
+pub(crate) struct BackwardRegistry {
+    listeners: Mutex<HashMap<String, BackwardListenerEntry>>,
+    seq_rport: Mutex<HashMap<u64, String>>,
+    pending_seqs: Mutex<HashMap<String, VecDeque<oneshot::Sender<u64>>>>,
+}
+
+impl BackwardRegistry {
+    pub fn stop_existing_listener(&self, key: &str) -> bool {
+        let old = self.listeners.lock().unwrap().remove(key);
+        if let Some(mut entry) = old {
+            entry.stop();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn insert_listener(&self, key: String, entry: BackwardListenerEntry) {
+        if let Some(mut prev) = self.listeners.lock().unwrap().insert(key, entry) {
+            prev.stop();
+        }
+    }
+
+    pub fn enqueue_pending_seq(&self, key: &str) -> oneshot::Receiver<u64> {
+        let (tx, rx) = oneshot::channel();
+        self.pending_seqs
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default()
+            .push_back(tx);
+        rx
+    }
+
+    pub fn prune_closed_pending_seqs(&self, key: &str) {
+        if let Some(queue) = self.pending_seqs.lock().unwrap().get_mut(key) {
+            queue.retain(|tx| !tx.is_closed());
+        }
+    }
+
+    pub fn pop_pending_seq(&self, key: &str) -> Option<oneshot::Sender<u64>> {
+        self.pending_seqs
+            .lock()
+            .unwrap()
+            .get_mut(key)
+            .and_then(|q| q.pop_front())
+    }
+
+    pub fn bind_seq(&self, seq: u64, key: String) {
+        self.seq_rport.lock().unwrap().insert(seq, key);
+    }
+
+    pub fn unbind_seq(&self, seq: u64) {
+        self.seq_rport.lock().unwrap().remove(&seq);
+    }
+
+    pub fn stop_port(&self, key: &str, mux: &StreamMux) {
+        self.stop_existing_listener(key);
+        let seqs_to_close: Vec<u64> = {
+            let mut seq_map = self.seq_rport.lock().unwrap();
+            let seqs: Vec<u64> = seq_map
+                .iter()
+                .filter(|(_, k)| k.as_str() == key)
+                .map(|(s, _)| *s)
+                .collect();
+            for s in &seqs {
+                seq_map.remove(s);
+            }
+            seqs
+        };
+        for s in seqs_to_close {
+            mux.remove(s);
+        }
+        self.pending_seqs.lock().unwrap().remove(key);
+    }
+
+    pub fn reset_all(&self, mux: &StreamMux) {
+        let entries: Vec<BackwardListenerEntry> = self
+            .listeners
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, e)| e)
+            .collect();
+        for mut entry in entries {
+            entry.stop();
+        }
+        mux.clear_all();
+        self.seq_rport.lock().unwrap().clear();
+        self.pending_seqs.lock().unwrap().clear();
+    }
+}
+
+struct SocksUdpSession {
+    ready_tx: Option<oneshot::Sender<Option<String>>>,
+    data_tx: mpsc::Sender<Bytes>,
+}
+
+/// Cohesive owner of node-side SOCKS5 exit credentials and active UDP ASSOCIATE relays.
+#[derive(Default)]
+pub(crate) struct SocksExitRegistry {
+    credentials: RwLock<(String, String)>,
+    udp_sessions: Mutex<HashMap<u64, SocksUdpSession>>,
+}
+
+impl SocksExitRegistry {
+    pub fn reset_with_credentials(&self, username: String, password: String) {
+        *self.credentials.write().unwrap() = (username, password);
+        self.udp_sessions.lock().unwrap().clear();
+    }
+
+    pub fn credentials(&self) -> (String, String) {
+        self.credentials.read().unwrap().clone()
+    }
+
+    pub fn register_udp_session(
+        &self,
+        seq: u64,
+        ready_tx: oneshot::Sender<Option<String>>,
+        data_tx: mpsc::Sender<Bytes>,
+    ) {
+        self.udp_sessions.lock().unwrap().insert(
+            seq,
+            SocksUdpSession {
+                ready_tx: Some(ready_tx),
+                data_tx,
+            },
+        );
+    }
+
+    pub fn udp_sender(&self, seq: u64) -> Option<mpsc::Sender<Bytes>> {
+        self.udp_sessions
+            .lock()
+            .unwrap()
+            .get(&seq)
+            .map(|s| s.data_tx.clone())
+    }
+
+    pub fn complete_udp_ready(&self, seq: u64, addr: Option<String>) {
+        let ready = self
+            .udp_sessions
+            .lock()
+            .unwrap()
+            .get_mut(&seq)
+            .and_then(|s| s.ready_tx.take());
+        if let Some(tx) = ready {
+            let _ = tx.send(addr);
+        }
+    }
+
+    pub fn remove_udp_session(&self, seq: u64) {
+        self.udp_sessions.lock().unwrap().remove(&seq);
+    }
+
+    pub fn clear_udp_sessions(&self) {
+        self.udp_sessions.lock().unwrap().clear();
+    }
+}
+
+struct IncomingFileSlot {
+    id: u64,
+    slices_total: u64,
+    slices_queued: Arc<AtomicU64>,
+    tx: mpsc::Sender<Vec<u8>>,
+    done_rx: watch::Receiver<bool>,
+}
+
+pub(crate) struct IncomingSliceClaim {
+    pub slot_id: u64,
+    pub is_final_slice: bool,
     pub tx: mpsc::Sender<Vec<u8>>,
     pub done_rx: watch::Receiver<bool>,
 }
 
-pub struct InteractiveSessionEntry {
-    pub id: u64,
-    pub stdin_tx: mpsc::Sender<Vec<u8>>,
-    pub cancel_tx: watch::Sender<bool>,
+/// Cohesive owner of node-side incoming slice writers and outgoing `FILESTATRES` waiters.
+pub(crate) struct NodeFileRegistry {
+    incoming: Mutex<HashMap<String, IncomingFileSlot>>,
+    outgoing_pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    next_id: AtomicU64,
+}
+
+impl Default for NodeFileRegistry {
+    fn default() -> Self {
+        Self {
+            incoming: Mutex::new(HashMap::new()),
+            outgoing_pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+}
+
+impl NodeFileRegistry {
+    pub fn start_incoming(
+        &self,
+        peer: String,
+        slices_total: u64,
+    ) -> (u64, mpsc::Receiver<Vec<u8>>, watch::Sender<bool>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(512);
+        let (done_tx, done_rx) = watch::channel(false);
+        let slices_queued = Arc::new(AtomicU64::new(0));
+        self.incoming.lock().unwrap().insert(
+            peer,
+            IncomingFileSlot {
+                id,
+                slices_total,
+                slices_queued,
+                tx,
+                done_rx,
+            },
+        );
+        (id, rx, done_tx)
+    }
+
+    pub fn claim_incoming_slice(&self, peer: &str) -> Option<IncomingSliceClaim> {
+        self.incoming.lock().unwrap().get(peer).map(|slot| {
+            let queued = slot.slices_queued.fetch_add(1, Ordering::SeqCst) + 1;
+            IncomingSliceClaim {
+                slot_id: slot.id,
+                is_final_slice: queued >= slot.slices_total,
+                tx: slot.tx.clone(),
+                done_rx: slot.done_rx.clone(),
+            }
+        })
+    }
+
+    pub fn remove_incoming(&self, peer: &str) {
+        self.incoming.lock().unwrap().remove(peer);
+    }
+
+    pub fn remove_incoming_if_id(&self, peer: &str, id: u64) {
+        let mut map = self.incoming.lock().unwrap();
+        if map.get(peer).map(|s| s.id) == Some(id) {
+            map.remove(peer);
+        }
+    }
+
+    pub fn register_outgoing(&self, peer: String) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.outgoing_pending.lock().unwrap().insert(peer, tx);
+        rx
+    }
+
+    pub fn complete_outgoing(&self, peer: &str, ok: bool) {
+        if let Some(tx) = self.outgoing_pending.lock().unwrap().remove(peer) {
+            let _ = tx.send(ok);
+        }
+    }
+
+    pub fn cancel_outgoing(&self, peer: &str) {
+        self.outgoing_pending.lock().unwrap().remove(peer);
+    }
+
+    pub fn reset_all(&self) {
+        self.incoming.lock().unwrap().clear();
+        let pending: Vec<oneshot::Sender<bool>> = self
+            .outgoing_pending
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, tx)| tx)
+            .collect();
+        for tx in pending {
+            let _ = tx.send(false);
+        }
+    }
 }
 
 pub struct NodeContext {
@@ -100,44 +576,22 @@ pub struct NodeContext {
     memo: RwLock<String>,
     upstream_tx: RwLock<Option<FrameSender>>,
     upstream_gen_tx: watch::Sender<u64>,
-    pub children: RwLock<HashMap<String, ChildPeer>>,
-    pub pending_child_uuids: Mutex<VecDeque<oneshot::Sender<String>>>,
-    pub downstream_listeners: Mutex<Vec<AbortHandle>>,
-    pub ssh_tunnel_handles: Mutex<
-        HashMap<
-            String,
-            Arc<
-                tokio::sync::Mutex<
-                    russh::client::Handle<crate::handlers::ssh_tunnel::SshClientHandler>,
-                >,
-            >,
-        >,
-    >,
-    pub shell_session: Mutex<Option<InteractiveSessionEntry>>,
-    pub ssh_session: Mutex<Option<InteractiveSessionEntry>>,
-    pub next_session_id: std::sync::atomic::AtomicU64,
+
+    pub(crate) peers: PeerRegistry,
+    pub(crate) sessions: NodeSessionRegistry,
+    pub(crate) backward: BackwardRegistry,
+    pub(crate) socks: SocksExitRegistry,
+    pub(crate) files: NodeFileRegistry,
 
     // Data-plane stream multiplexers
     pub forward_mux: StreamMux,
     pub backward_mux: StreamMux,
-    pub backward_listeners: Mutex<HashMap<String, BackwardListenerEntry>>,
-    pub backward_seq_rport: Mutex<HashMap<u64, String>>,
-    pub pending_backward_seqs: Mutex<HashMap<String, VecDeque<oneshot::Sender<u64>>>>,
-
-    pub socks_credentials: RwLock<(String, String)>,
     pub socks_tcp_mux: StreamMux,
-    pub socks_udp_sessions: Mutex<HashMap<u64, SocksUdpSession>>,
 
-    // File transfer state keyed by remote peer UUID
-    pub incoming_file_txs: Mutex<HashMap<String, IncomingFileSlot>>,
-    pub outgoing_file_pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
-    pub next_file_session_id: std::sync::atomic::AtomicU64,
-    pub child_conn_seq: std::sync::atomic::AtomicU64,
-    pub heartbeat_count: std::sync::atomic::AtomicU64,
-
+    heartbeat_count: AtomicU64,
     bound_listen_addr: Mutex<Option<SocketAddr>>,
     shutdown_tx: watch::Sender<bool>,
-    pub shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 impl NodeContext {
@@ -151,26 +605,15 @@ impl NodeContext {
             memo: RwLock::new(memo),
             upstream_tx: RwLock::new(None),
             upstream_gen_tx,
-            children: RwLock::new(HashMap::new()),
-            pending_child_uuids: Mutex::new(VecDeque::new()),
-            downstream_listeners: Mutex::new(Vec::new()),
-            ssh_tunnel_handles: Mutex::new(HashMap::new()),
-            shell_session: Mutex::new(None),
-            ssh_session: Mutex::new(None),
-            next_session_id: std::sync::atomic::AtomicU64::new(1),
+            peers: PeerRegistry::default(),
+            sessions: NodeSessionRegistry::default(),
+            backward: BackwardRegistry::default(),
+            socks: SocksExitRegistry::default(),
+            files: NodeFileRegistry::default(),
             forward_mux: StreamMux::new(),
             backward_mux: StreamMux::new(),
-            backward_listeners: Mutex::new(HashMap::new()),
-            backward_seq_rport: Mutex::new(HashMap::new()),
-            pending_backward_seqs: Mutex::new(HashMap::new()),
-            socks_credentials: RwLock::new((String::new(), String::new())),
             socks_tcp_mux: StreamMux::new(),
-            socks_udp_sessions: Mutex::new(HashMap::new()),
-            incoming_file_txs: Mutex::new(HashMap::new()),
-            outgoing_file_pending: Mutex::new(HashMap::new()),
-            next_file_session_id: std::sync::atomic::AtomicU64::new(1),
-            child_conn_seq: std::sync::atomic::AtomicU64::new(1),
-            heartbeat_count: std::sync::atomic::AtomicU64::new(0),
+            heartbeat_count: AtomicU64::new(0),
             bound_listen_addr: Mutex::new(None),
             shutdown_tx,
             shutdown_rx,
@@ -179,11 +622,6 @@ impl NodeContext {
 
     pub fn uuid(&self) -> String {
         self.uuid.read().unwrap().clone()
-    }
-
-    pub fn next_child_conn_id(&self) -> u64 {
-        self.child_conn_seq
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn set_uuid(&self, uuid: impl Into<String>) {
@@ -207,6 +645,10 @@ impl NodeContext {
         self.upstream_gen_tx.subscribe()
     }
 
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_rx.clone()
+    }
+
     pub fn upstream(&self) -> Option<FrameSender> {
         self.upstream_tx.read().unwrap().clone()
     }
@@ -217,6 +659,23 @@ impl NodeContext {
 
     pub fn set_bound_listen_addr(&self, addr: SocketAddr) {
         *self.bound_listen_addr.lock().unwrap() = Some(addr);
+    }
+
+    pub fn record_heartbeat(&self) {
+        self.heartbeat_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn heartbeat_count(&self) -> u64 {
+        self.heartbeat_count.load(Ordering::Relaxed)
+    }
+
+    pub fn has_active_shell(&self) -> bool {
+        self.sessions.is_active(NodeSessionKind::Shell)
+    }
+
+    /// Force-aborts the downstream connection to `child_uuid`, if present.
+    pub fn disconnect_child(&self, child_uuid: &str) -> bool {
+        self.peers.disconnect_child(child_uuid)
     }
 
     pub async fn send_to_controller(&self, message: &Message) -> Result<(), TransportError> {
@@ -235,24 +694,15 @@ impl NodeContext {
 
     pub async fn broadcast_to_children(&self, message: &Message) {
         let my_uuid = self.uuid();
-        let targets: Vec<(String, FrameSender)> = self
-            .children
-            .read()
-            .unwrap()
-            .values()
-            .map(|p| (p.uuid.clone(), p.tx.clone()))
-            .collect();
-        for (child_uuid, tx) in targets {
-            if let Ok(hdr) = Header::new(&my_uuid, &child_uuid, message.message_type(), TEMP_ROUTE)
-            {
-                let _ = tx.send_message(hdr, message).await;
+        for peer in self.peers.snapshot() {
+            if let Ok(hdr) = Header::new(&my_uuid, &peer.uuid, message.message_type(), TEMP_ROUTE) {
+                let _ = peer.tx.send_message(hdr, message).await;
             }
         }
     }
 
     pub async fn tell_admin_children_reonline(&self) {
-        let children: Vec<ChildPeer> = self.children.read().unwrap().values().cloned().collect();
-        for child in children {
+        for child in self.peers.snapshot() {
             let _ = self
                 .send_to_controller(&Message::NodeReonline {
                     parent_uuid: self.uuid(),
@@ -263,41 +713,14 @@ impl NodeContext {
         }
     }
 
-    pub fn clear_interactive_sessions(&self) {
-        if let Some(entry) = self.shell_session.lock().unwrap().take() {
-            let _ = entry.cancel_tx.send_replace(true);
-        }
-        if let Some(entry) = self.ssh_session.lock().unwrap().take() {
-            let _ = entry.cancel_tx.send_replace(true);
-        }
-    }
-
     /// Terminates all active data-plane tunnels on this node (invoked on upstream disconnect or shutdown).
     pub fn reset_active_tunnels(&self) {
-        self.clear_interactive_sessions();
+        self.sessions.clear_all();
         self.forward_mux.clear_all();
-        self.backward_mux.clear_all();
-        self.backward_seq_rport.lock().unwrap().clear();
-        for (_, mut entry) in self.backward_listeners.lock().unwrap().drain() {
-            if let Some(tx) = entry.stop_tx.take() {
-                let _ = tx.send(());
-            }
-            entry.abort_handle.abort();
-        }
-        self.pending_backward_seqs.lock().unwrap().clear();
+        self.backward.reset_all(&self.backward_mux);
         self.socks_tcp_mux.clear_all();
-        self.socks_udp_sessions.lock().unwrap().clear();
-        self.incoming_file_txs.lock().unwrap().clear();
-        let pending: Vec<_> = self
-            .outgoing_file_pending
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, tx)| tx)
-            .collect();
-        for tx in pending {
-            let _ = tx.send(false);
-        }
+        self.socks.clear_udp_sessions();
+        self.files.reset_all();
     }
 
     /// Simulates or forces an immediate upstream link drop (used by chaos/reconnect tests and shutdown).
@@ -313,11 +736,8 @@ impl NodeContext {
             return;
         }
         self.reset_active_tunnels();
-        self.clear_interactive_sessions();
-        self.ssh_tunnel_handles.lock().unwrap().clear();
-        for handle in self.downstream_listeners.lock().unwrap().drain(..) {
-            handle.abort();
-        }
+        self.peers.clear_ssh_tunnels();
+        self.peers.abort_all_listeners();
         if let Some(tx) = self.upstream() {
             tx.abort_writer();
         }

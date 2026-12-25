@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -17,89 +16,111 @@ use crate::config::{
     BackwardServiceInfo, ControllerConfig, ControllerEvent, ControllerMode, ForwardServiceInfo,
     NodeStatusReport, SocksServiceInfo,
 };
-use crate::services::backward::BackwardServiceEntry;
-use crate::services::common::{AckMap, FinTracker};
-use crate::services::file::{self, DownloadSession};
-use crate::services::forward::ForwardServiceEntry;
-use crate::services::socks::{self, SocksServiceEntry, UdpRelayEntry};
+use crate::services::backward::{self, BackwardRegistry};
+use crate::services::common::{AckKind, AckRegistry, FinTracker};
+use crate::services::file::{self, ServerFileRegistry};
+use crate::services::forward::{self, ForwardRegistry};
+use crate::services::session::{self, InteractiveSessionHandle, SessionRegistry};
+use crate::services::socks::{self, SocksRegistry};
 use crate::{heartbeat, link};
 
-pub struct ControllerInner {
-    pub config: ControllerConfig,
-    pub endpoint: EndpointConfig,
-    pub topology: RwLock<Topology>,
-    pub upstream_tx: RwLock<Option<FrameSender>>,
-    pub root_uuid: RwLock<Option<String>>,
-    pub root_online_tx: watch::Sender<bool>,
-    pub ready_tx: watch::Sender<bool>,
-    pub epoch_tx: watch::Sender<u64>,
-    pub events_tx: broadcast::Sender<ControllerEvent>,
-    pub shutdown_tx: watch::Sender<bool>,
-    pub shutdown_rx: watch::Receiver<bool>,
-    pub link_drop_tx: watch::Sender<u64>,
-    pub bound_local_addr: Mutex<Option<SocketAddr>>,
-    pub next_seq: AtomicU64,
-    pub fin_tracker: Arc<FinTracker>,
+pub(crate) struct ControllerInner {
+    pub(crate) config: ControllerConfig,
+    pub(crate) endpoint: EndpointConfig,
+    topology: RwLock<Topology>,
+    upstream_tx: RwLock<Option<FrameSender>>,
+    root_uuid: RwLock<Option<String>>,
+    root_online_tx: watch::Sender<bool>,
+    ready_tx: watch::Sender<bool>,
+    epoch_tx: watch::Sender<u64>,
+    events_tx: broadcast::Sender<ControllerEvent>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    link_drop_tx: watch::Sender<u64>,
+    bound_local_addr: Mutex<Option<SocketAddr>>,
+    next_seq: AtomicU64,
+    pub(crate) fin_tracker: Arc<FinTracker>,
 
-    pub socks_op_lock: tokio::sync::Mutex<()>,
-    pub forward_op_lock: tokio::sync::Mutex<()>,
-    pub backward_op_lock: tokio::sync::Mutex<()>,
+    pub(crate) acks: AckRegistry,
+    pub(crate) sessions: SessionRegistry,
+    pub(crate) files: ServerFileRegistry,
+    pub(crate) socks: SocksRegistry,
+    pub(crate) forwards: ForwardRegistry,
+    pub(crate) backwards: BackwardRegistry,
 
-    pub listen_acks: AckMap,
-    pub connect_acks: AckMap,
-    pub forward_test_acks: AckMap,
-    pub socks_ready_acks: AckMap,
-    pub backward_test_acks: AckMap,
-    pub sshtunnel_acks: AckMap,
-    pub upload_stat_acks: AckMap,
-    pub shell_acks: AckMap,
-    pub ssh_acks: AckMap,
-    pub shell_sessions: Mutex<HashMap<String, crate::services::session::SessionSlot>>,
-    pub ssh_sessions: Mutex<HashMap<String, crate::services::session::SessionSlot>>,
-
-    pub socks_tcp_mux: Arc<StreamMux>,
-    pub forward_mux: Arc<StreamMux>,
-    pub backward_mux: Arc<StreamMux>,
-
-    pub socks_services: Mutex<HashMap<String, SocksServiceEntry>>,
-    pub socks_seq_owner: Mutex<HashMap<u64, String>>,
-    pub socks_seq_local_ip: Mutex<HashMap<u64, IpAddr>>,
-    pub socks_udp_relays: Mutex<HashMap<u64, UdpRelayEntry>>,
-    pub forward_services: Mutex<HashMap<String, Vec<ForwardServiceEntry>>>,
-    pub backward_services: Mutex<HashMap<String, Vec<BackwardServiceEntry>>>,
-    pub backward_seq_rport: Mutex<HashMap<u64, String>>,
-    pub backward_stop_seq: AtomicU64,
-
-    pub upload_inflight: Mutex<HashMap<String, u64>>,
-    pub downloads: Mutex<HashMap<String, Arc<DownloadSession>>>,
+    pub(crate) socks_tcp_mux: Arc<StreamMux>,
+    pub(crate) forward_mux: Arc<StreamMux>,
+    pub(crate) backward_mux: Arc<StreamMux>,
 }
 
 impl ControllerInner {
-    pub fn next_global_seq(&self) -> u64 {
+    pub(crate) fn next_global_seq(&self) -> u64 {
         self.next_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn bump_epoch(&self) {
+    pub(crate) fn bump_epoch(&self) {
         self.epoch_tx.send_modify(|e| *e += 1);
     }
 
-    pub fn subscribe_epoch(&self) -> watch::Receiver<u64> {
+    pub(crate) fn subscribe_epoch(&self) -> watch::Receiver<u64> {
         self.epoch_tx.subscribe()
     }
 
-    pub fn notify_event(&self, ev: ControllerEvent) {
+    pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_rx.clone()
+    }
+
+    pub(crate) fn subscribe_link_drop(&self) -> watch::Receiver<u64> {
+        self.link_drop_tx.subscribe()
+    }
+
+    pub(crate) fn mark_shutdown_complete(&self) {
+        let _ = self.shutdown_tx.send_replace(true);
+    }
+
+    pub(crate) fn notify_event(&self, ev: ControllerEvent) {
         let _ = self.events_tx.send(ev);
     }
 
-    pub fn upstream(&self) -> Option<FrameSender> {
+    pub(crate) fn upstream(&self) -> Option<FrameSender> {
         self.upstream_tx.read().unwrap().clone()
     }
 
-    pub fn is_shutdown(&self) -> bool {
+    pub(crate) fn current_root_uuid(&self) -> Option<String> {
+        self.root_uuid.read().unwrap().clone()
+    }
+
+    pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
+        *self.bound_local_addr.lock().unwrap()
+    }
+
+    pub(crate) fn is_shutdown(&self) -> bool {
         *self.shutdown_rx.borrow()
     }
 
-    pub fn route_for(&self, node_uuid: &str) -> Option<String> {
+    pub(crate) fn topology_snapshot(&self) -> Topology {
+        self.topology.read().unwrap().clone()
+    }
+
+    pub(crate) fn topology_node_uuids(&self) -> Vec<String> {
+        self.topology
+            .read()
+            .unwrap()
+            .iter_nodes()
+            .map(|n| n.uuid.clone())
+            .collect()
+    }
+
+    pub(crate) fn ensure_node_online(&self, node_uuid: &str) -> anyhow::Result<()> {
+        let topo = self.topology.read().unwrap();
+        anyhow::ensure!(
+            topo.node_by_uuid(node_uuid).is_some() && topo.get_route(node_uuid).is_some(),
+            "node {node_uuid} is not online"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn route_for(&self, node_uuid: &str) -> Option<String> {
         self.topology
             .read()
             .unwrap()
@@ -107,7 +128,65 @@ impl ControllerInner {
             .map(str::to_string)
     }
 
-    pub async fn send_to_node(&self, node_uuid: &str, msg: &Message) -> anyhow::Result<()> {
+    pub(crate) fn node_uuid_by_id(&self, id_num: usize) -> Option<String> {
+        self.topology
+            .read()
+            .unwrap()
+            .uuid_for_id(id_num)
+            .map(str::to_string)
+    }
+
+    pub(crate) fn node_id_by_uuid(&self, uuid: &str) -> Option<usize> {
+        self.topology.read().unwrap().id_for_uuid(uuid)
+    }
+
+    pub(crate) fn update_node_detail(
+        &self,
+        uuid: &str,
+        username: String,
+        hostname: String,
+        memo: String,
+    ) -> bool {
+        self.topology
+            .write()
+            .unwrap()
+            .update_detail(uuid, username, hostname, memo)
+    }
+
+    pub(crate) fn add_child_node(
+        &self,
+        child_uuid: &str,
+        ip: &str,
+        parent_uuid: &str,
+    ) -> Option<usize> {
+        self.topology
+            .write()
+            .unwrap()
+            .add_node(child_uuid, ip, parent_uuid, false)
+    }
+
+    pub(crate) fn remove_node_cascade(&self, uuid: &str) -> Vec<(usize, String)> {
+        self.topology.write().unwrap().remove_node_cascade(uuid)
+    }
+
+    pub(crate) fn reonline_node(
+        &self,
+        uuid: &str,
+        ip: &str,
+        parent_uuid: &str,
+        is_root: bool,
+    ) -> Option<usize> {
+        self.topology
+            .write()
+            .unwrap()
+            .reonline_node(uuid, ip, parent_uuid, is_root)
+    }
+
+    pub(crate) fn update_node_memo(&self, uuid: &str, memo: String) {
+        self.topology.write().unwrap().update_memo(uuid, memo);
+    }
+
+    pub(crate) async fn send_to_node(&self, node_uuid: &str, msg: &Message) -> anyhow::Result<()> {
         let tx = self
             .upstream()
             .ok_or_else(|| anyhow::anyhow!("root link to node is offline"))?;
@@ -119,7 +198,7 @@ impl ControllerInner {
         Ok(())
     }
 
-    pub fn register_root_link(&self, tx: &FrameSender, root_uuid: &str) {
+    pub(crate) fn register_root_link(&self, tx: &FrameSender, root_uuid: &str) {
         *self.upstream_tx.write().unwrap() = Some(tx.clone());
         *self.root_uuid.write().unwrap() = Some(root_uuid.to_string());
         let _ = self.ready_tx.send_replace(true);
@@ -127,13 +206,10 @@ impl ControllerInner {
         self.bump_epoch();
     }
 
-    pub fn clear_root_link(&self, root_uuid: &str) {
+    pub(crate) fn clear_root_link(&self, root_uuid: &str) {
         *self.upstream_tx.write().unwrap() = None;
         let _ = self.root_online_tx.send_replace(false);
-        let removed = {
-            let mut topo = self.topology.write().unwrap();
-            topo.remove_node_cascade(root_uuid)
-        };
+        let removed = self.remove_node_cascade(root_uuid);
         for (id_num, uuid) in removed {
             self.notify_event(ControllerEvent::NodeOffline { id_num, uuid });
         }
@@ -141,15 +217,30 @@ impl ControllerInner {
         self.bump_epoch();
     }
 
-    pub fn upsert_root_node(&self, node_uuid: &str, ip: &str) -> usize {
+    pub(crate) fn upsert_root_node(&self, node_uuid: &str, ip: &str) -> usize {
         let id = self
-            .topology
-            .write()
-            .unwrap()
             .reonline_node(node_uuid, ip, CONTROLLER_UUID, true)
             .unwrap_or(0);
         self.bump_epoch();
         id
+    }
+}
+
+async fn load_ssh_certificate(
+    method: u16,
+    key_path: Option<&str>,
+    context_label: &str,
+) -> anyhow::Result<Vec<u8>> {
+    match method {
+        0 => Ok(Vec::new()),
+        1 => {
+            let kp = key_path
+                .ok_or_else(|| anyhow::anyhow!("private key path required for certificate auth"))?;
+            tokio::fs::read(kp)
+                .await
+                .with_context(|| format!("failed to read private key file {kp}"))
+        }
+        _ => anyhow::bail!("{context_label} auth method must be 0 (password) or 1 (certificate)"),
     }
 }
 
@@ -193,38 +284,20 @@ impl Controller {
             epoch_tx,
             events_tx,
             shutdown_tx,
-            shutdown_rx: shutdown_rx.clone(),
+            shutdown_rx,
             link_drop_tx,
             bound_local_addr: Mutex::new(bound_addr),
             next_seq: AtomicU64::new(1),
             fin_tracker: Arc::new(FinTracker::default()),
-            socks_op_lock: tokio::sync::Mutex::new(()),
-            forward_op_lock: tokio::sync::Mutex::new(()),
-            backward_op_lock: tokio::sync::Mutex::new(()),
-            listen_acks: AckMap::default(),
-            connect_acks: AckMap::default(),
-            forward_test_acks: AckMap::default(),
-            socks_ready_acks: AckMap::default(),
-            backward_test_acks: AckMap::default(),
-            sshtunnel_acks: AckMap::default(),
-            upload_stat_acks: AckMap::default(),
-            shell_acks: AckMap::default(),
-            ssh_acks: AckMap::default(),
-            shell_sessions: Mutex::new(HashMap::new()),
-            ssh_sessions: Mutex::new(HashMap::new()),
+            acks: AckRegistry::default(),
+            sessions: SessionRegistry::default(),
+            files: ServerFileRegistry::default(),
+            socks: SocksRegistry::default(),
+            forwards: ForwardRegistry::default(),
+            backwards: BackwardRegistry::default(),
             socks_tcp_mux: Arc::new(StreamMux::new()),
             forward_mux: Arc::new(StreamMux::new()),
             backward_mux: Arc::new(StreamMux::new()),
-            socks_services: Mutex::new(HashMap::new()),
-            socks_seq_owner: Mutex::new(HashMap::new()),
-            socks_seq_local_ip: Mutex::new(HashMap::new()),
-            socks_udp_relays: Mutex::new(HashMap::new()),
-            forward_services: Mutex::new(HashMap::new()),
-            backward_services: Mutex::new(HashMap::new()),
-            backward_seq_rport: Mutex::new(HashMap::new()),
-            backward_stop_seq: AtomicU64::new(0),
-            upload_inflight: Mutex::new(HashMap::new()),
-            downloads: Mutex::new(HashMap::new()),
         });
 
         let sup_inner = inner.clone();
@@ -240,7 +313,7 @@ impl Controller {
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
-        *self.inner.bound_local_addr.lock().unwrap()
+        self.inner.local_addr()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<ControllerEvent> {
@@ -256,24 +329,19 @@ impl Controller {
     }
 
     pub fn root_uuid(&self) -> Option<String> {
-        self.inner.root_uuid.read().unwrap().clone()
+        self.inner.current_root_uuid()
     }
 
     pub fn topology_snapshot(&self) -> Topology {
-        self.inner.topology.read().unwrap().clone()
+        self.inner.topology_snapshot()
     }
 
     pub fn node_uuid_by_id(&self, id_num: usize) -> Option<String> {
-        self.inner
-            .topology
-            .read()
-            .unwrap()
-            .uuid_for_id(id_num)
-            .map(str::to_string)
+        self.inner.node_uuid_by_id(id_num)
     }
 
     pub fn node_id_by_uuid(&self, uuid: &str) -> Option<usize> {
-        self.inner.topology.read().unwrap().id_for_uuid(uuid)
+        self.inner.node_id_by_uuid(uuid)
     }
 
     pub fn route_to(&self, node_uuid: &str) -> Option<String> {
@@ -325,7 +393,7 @@ impl Controller {
         } else {
             String::new()
         };
-        let rx = self.inner.listen_acks.register(node_uuid);
+        let rx = self.inner.acks.register(AckKind::Listen, node_uuid);
         self.inner
             .send_to_node(
                 node_uuid,
@@ -335,13 +403,11 @@ impl Controller {
                 },
             )
             .await?;
-        let ok = match timeout(Duration::from_secs(15), rx).await {
-            Ok(Ok(v)) => v,
-            _ => {
-                self.inner.listen_acks.cancel(node_uuid);
-                false
-            }
-        };
+        let ok = self
+            .inner
+            .acks
+            .await_ack(AckKind::Listen, node_uuid, rx, Duration::from_secs(15))
+            .await;
         if !ok {
             if method == 0 {
                 anyhow::bail!("Node cannot listen on {addr}");
@@ -357,17 +423,15 @@ impl Controller {
     pub async fn connect_node(&self, node_uuid: &str, addr: &str) -> anyhow::Result<()> {
         let (normal, _) = parse_listen_addr(addr)
             .map_err(|_| anyhow::anyhow!("invalid target node address {addr}"))?;
-        let rx = self.inner.connect_acks.register(node_uuid);
+        let rx = self.inner.acks.register(AckKind::Connect, node_uuid);
         self.inner
             .send_to_node(node_uuid, &Message::ConnectStart { addr: normal })
             .await?;
-        let ok = match timeout(Duration::from_secs(35), rx).await {
-            Ok(Ok(v)) => v,
-            _ => {
-                self.inner.connect_acks.cancel(node_uuid);
-                false
-            }
-        };
+        let ok = self
+            .inner
+            .acks
+            .await_ack(AckKind::Connect, node_uuid, rx, Duration::from_secs(35))
+            .await;
         if !ok {
             anyhow::bail!("Cannot connect to node {addr}");
         }
@@ -388,11 +452,8 @@ impl Controller {
         socks::stop_socks(&self.inner, node_uuid).await
     }
 
-    pub async fn shell_start(
-        &self,
-        node_uuid: &str,
-    ) -> anyhow::Result<crate::services::session::InteractiveSessionHandle> {
-        crate::services::session::start_shell(&self.inner, node_uuid).await
+    pub async fn shell_start(&self, node_uuid: &str) -> anyhow::Result<InteractiveSessionHandle> {
+        session::start_shell(&self.inner, node_uuid).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -404,20 +465,9 @@ impl Controller {
         username: &str,
         password: &str,
         key_path: Option<&str>,
-    ) -> anyhow::Result<crate::services::session::InteractiveSessionHandle> {
-        let certificate = match method {
-            0 => Vec::new(),
-            1 => {
-                let kp = key_path.ok_or_else(|| {
-                    anyhow::anyhow!("private key path required for certificate auth")
-                })?;
-                tokio::fs::read(kp)
-                    .await
-                    .with_context(|| format!("failed to read private key file {kp}"))?
-            }
-            _ => anyhow::bail!("ssh method must be 0 (password) or 1 (certificate)"),
-        };
-        crate::services::session::start_ssh(
+    ) -> anyhow::Result<InteractiveSessionHandle> {
+        let certificate = load_ssh_certificate(method, key_path, "ssh").await?;
+        session::start_ssh(
             &self.inner,
             node_uuid,
             method,
@@ -430,11 +480,11 @@ impl Controller {
     }
 
     pub fn socks_info(&self, node_uuid: &str) -> Option<SocksServiceInfo> {
-        socks::socks_info(&self.inner, node_uuid)
+        self.inner.socks.info(node_uuid)
     }
 
     pub fn all_socks_services(&self) -> Vec<SocksServiceInfo> {
-        socks::all_socks_services(&self.inner)
+        self.inner.socks.all_info()
     }
 
     pub async fn forward_start(
@@ -443,25 +493,19 @@ impl Controller {
         local_bind_spec: &str,
         remote_addr: &str,
     ) -> anyhow::Result<SocketAddr> {
-        crate::services::forward::start_forward(
-            &self.inner,
-            node_uuid,
-            local_bind_spec,
-            remote_addr,
-        )
-        .await
+        forward::start_forward(&self.inner, node_uuid, local_bind_spec, remote_addr).await
     }
 
     pub async fn forward_stop(&self, node_uuid: &str, choice: usize) -> anyhow::Result<usize> {
-        crate::services::forward::stop_forward(&self.inner, node_uuid, choice).await
+        forward::stop_forward(&self.inner, node_uuid, choice).await
     }
 
     pub fn forward_info(&self, node_uuid: &str) -> Vec<ForwardServiceInfo> {
-        crate::services::forward::forward_info(&self.inner, node_uuid)
+        self.inner.forwards.info(node_uuid)
     }
 
     pub fn all_forward_services(&self) -> Vec<ForwardServiceInfo> {
-        crate::services::forward::all_forward_services(&self.inner)
+        self.inner.forwards.all_info()
     }
 
     /// `lport` = local target port on controller machine; `rport` = port opened on remote node.
@@ -471,7 +515,7 @@ impl Controller {
         lport: &str,
         rport: &str,
     ) -> anyhow::Result<()> {
-        crate::services::backward::start_backward(&self.inner, node_uuid, lport, rport).await
+        backward::start_backward(&self.inner, node_uuid, lport, rport).await
     }
 
     pub async fn backward_stop(
@@ -480,15 +524,15 @@ impl Controller {
         choice: usize,
         rport: Option<String>,
     ) -> anyhow::Result<usize> {
-        crate::services::backward::stop_backward(&self.inner, node_uuid, choice, rport).await
+        backward::stop_backward(&self.inner, node_uuid, choice, rport).await
     }
 
     pub fn backward_info(&self, node_uuid: &str) -> Vec<BackwardServiceInfo> {
-        crate::services::backward::backward_info(&self.inner, node_uuid)
+        self.inner.backwards.info(node_uuid)
     }
 
     pub fn all_backward_services(&self) -> Vec<BackwardServiceInfo> {
-        crate::services::backward::all_backward_services(&self.inner)
+        self.inner.backwards.all_info()
     }
 
     pub fn node_status(&self, node_uuid: &str) -> NodeStatusReport {
@@ -565,20 +609,9 @@ impl Controller {
             .map_err(|_| anyhow::anyhow!("invalid target agent port {agent_port}"))?;
         anyhow::ensure!(p != 0, "target agent port must be non-zero");
 
-        let certificate = match method {
-            0 => Vec::new(),
-            1 => {
-                let kp = key_path.ok_or_else(|| {
-                    anyhow::anyhow!("private key path required for certificate auth")
-                })?;
-                tokio::fs::read(kp)
-                    .await
-                    .with_context(|| format!("failed to read private key file {kp}"))?
-            }
-            _ => anyhow::bail!("sshtunnel auth method must be 0 (password) or 1 (certificate)"),
-        };
+        let certificate = load_ssh_certificate(method, key_path, "sshtunnel").await?;
 
-        let rx = self.inner.sshtunnel_acks.register(node_uuid);
+        let rx = self.inner.acks.register(AckKind::SshTunnel, node_uuid);
         self.inner
             .send_to_node(
                 node_uuid,
@@ -592,13 +625,11 @@ impl Controller {
                 },
             )
             .await?;
-        let ok = match timeout(Duration::from_secs(45), rx).await {
-            Ok(Ok(v)) => v,
-            _ => {
-                self.inner.sshtunnel_acks.cancel(node_uuid);
-                false
-            }
-        };
+        let ok = self
+            .inner
+            .acks
+            .await_ack(AckKind::SshTunnel, node_uuid, rx, Duration::from_secs(45))
+            .await;
         if !ok {
             anyhow::bail!("Fail to add target node via SSHTunnel");
         }
@@ -614,11 +645,7 @@ impl Controller {
                 },
             )
             .await?;
-        self.inner
-            .topology
-            .write()
-            .unwrap()
-            .update_memo(node_uuid, memo.to_string());
+        self.inner.update_node_memo(node_uuid, memo.to_string());
         self.inner.bump_epoch();
         self.inner.notify_event(ControllerEvent::MemoUpdated {
             uuid: node_uuid.to_string(),

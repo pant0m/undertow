@@ -608,12 +608,7 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
     wait_predicate(
         Duration::from_secs(18),
         "HEARTBEAT received by root node",
-        || {
-            n0.context()
-                .heartbeat_count
-                .load(std::sync::atomic::Ordering::Relaxed)
-                >= 1
-        },
+        || n0.context().heartbeat_count() >= 1,
     )
     .await;
 

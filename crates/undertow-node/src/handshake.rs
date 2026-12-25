@@ -184,10 +184,7 @@ pub fn spawn_root_reuse_acceptor(
             });
         }
     });
-    ctx.downstream_listeners
-        .lock()
-        .unwrap()
-        .push(accept_task.abort_handle());
+    ctx.peers.track_listener(accept_task.abort_handle());
     res_rx
 }
 
@@ -278,18 +275,9 @@ pub fn attach_child_peer(
 ) {
     // Relay only decrypts frames addressed to itself; all controller-bound frames stay opaque.
     reader.set_local_uuid(ctx.uuid());
-    let conn_id = ctx.next_child_conn_id();
-    if let Some(prev) = ctx.children.write().unwrap().insert(
-        child_uuid.clone(),
-        crate::context::ChildPeer {
-            uuid: child_uuid.clone(),
-            peer_addr,
-            tx,
-            conn_id,
-        },
-    ) {
-        prev.tx.abort_writer();
-    }
+    let conn_id = ctx
+        .peers
+        .register_child(child_uuid.clone(), peer_addr, tx);
 
     let child_ctx = ctx.clone();
     let fallback_uuid = child_uuid.clone();
@@ -315,22 +303,10 @@ pub fn attach_child_peer(
             }
         }
         writer_task.abort();
-        let removed = {
-            let mut guard = child_ctx.children.write().unwrap();
-            if guard.get(&fallback_uuid).map(|p| p.conn_id) == Some(conn_id) {
-                guard.remove(&fallback_uuid)
-            } else {
-                None
-            }
-        };
-        if removed.is_some() {
-            child_ctx
-                .ssh_tunnel_handles
-                .lock()
-                .unwrap()
-                .remove(&fallback_uuid);
-        }
-        if removed.is_some() && !child_ctx.is_shutting_down() {
+        let removed = child_ctx
+            .peers
+            .unregister_child_if_conn(&fallback_uuid, conn_id);
+        if removed && !child_ctx.is_shutting_down() {
             let _ = child_ctx
                 .send_to_controller(&Message::NodeOffline {
                     uuid: fallback_uuid,
@@ -350,8 +326,7 @@ pub async fn allocate_or_report_child_uuid(
     peer_addr: &str,
 ) -> Result<String, TransportError> {
     if is_reconnect == 0 {
-        let (uuid_tx, uuid_rx) = tokio::sync::oneshot::channel();
-        ctx.pending_child_uuids.lock().unwrap().push_back(uuid_tx);
+        let uuid_rx = ctx.peers.enqueue_pending_uuid();
         if let Err(e) = ctx
             .send_to_controller(&Message::ChildUuidReq {
                 parent_uuid: ctx.uuid(),
@@ -359,10 +334,7 @@ pub async fn allocate_or_report_child_uuid(
             })
             .await
         {
-            ctx.pending_child_uuids
-                .lock()
-                .unwrap()
-                .retain(|tx| !tx.is_closed());
+            ctx.peers.prune_closed_pending_uuids();
             return Err(e);
         }
 

@@ -379,9 +379,7 @@ async fn child_offline_cascade_and_reonline_preserve_ids_and_traffic() {
     );
 
     // Break N1 <-> N0 link: N0 child peer writer abort + N1 local upstream drop.
-    if let Some(peer) = n0.context().children.read().unwrap().get(&n1_uuid).cloned() {
-        peer.tx.abort_writer();
-    }
+    n0.context().disconnect_child(&n1_uuid);
     n1.force_disconnect_upstream();
 
     // Controller should observe NODEOFFLINE for N1 (and cascade remove N2 from topology).
