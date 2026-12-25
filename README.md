@@ -6,19 +6,19 @@
 - **`undertow-server`（服务端 / 控制端）**：负责节点接入鉴权、多级树状拓扑与路由表管理、本地 SOCKS5 / 正向转发 / 反向映射服务监听、大文件分发，以及交互式管理控制台与自动化批处理执行。
 - **`undertow-node`（客户端 / 节点端）**：部署于目标主机或各级中继主机，支持主动回连、被动监听、端口复用接入、断线自动重连、多级零解密透传转发、SOCKS5（TCP + UDP）出口、交互式 Shell（UTF-8 / GBK）、SSH 登录与 SSH 隧道扩展节点入网。
 
-详细架构与帧协议设计请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+详细架构与帧协议设计请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；V2 零信任安全模型、身份/吊销、配置审计与单应用打包规范请参阅 [docs/ZERO_TRUST_V2.md](docs/ZERO_TRUST_V2.md)。
 
 ---
 
 ## 核心特性
 
-- **极低资源占用与纯静态分发**：纯 Rust 依赖栈（`tokio` + `rustls`/`ring` + `flate2` + `russh` + `rustyline`），零 OpenSSL / CMake 依赖；Release 单文件体积仅 **2.2 MB（服务端）** / **2.9 MB（节点端）**，多级大流量传输下中继节点物理内存（RSS）仅 **5～6.5 MiB**。
+- **极低资源占用与纯静态分发**：纯 Rust 依赖栈（`tokio` + `rustls`/`ring` + `lz4_flex` + `russh` + `rustyline`），零 OpenSSL / CMake 依赖；Release 单文件体积仅 **2.2 MB（服务端）** / **2.9 MB（节点端）**，多级大流量传输下中继节点物理内存（RSS）仅 **5～6.5 MiB**。
 - **无上限多根节点星树混合组网与逐跳异构协议**：
   - 单个 `undertow-server` 同时支持**无上限数量的独立根设备并发直连**（星型汇聚）以及任意根设备向下无限级联内网子节点（多级树状扩展），构成 **Star + Tree 混合森林拓扑**；中间节点采用**零解密透传（Zero-Decrypt Passthrough）**转发。
-  - 支持 **`raw`**（原始二进制流）、**`ws`**（HTTP Upgrade 握手穿透）、**`http`**（HTTP POST 报文封装）三种线模式，每一跳可独立组合切换，并支持 **`--tls-enable`** 动态自签 TLS 传输加密。
+  - 支持 **`raw`**（Noise 风格 X25519+ChaCha20-Poly1305 全帧加密流）、**`ws`/`wss`**（标准 RFC 6455 WebSocket / TLS 1.3，支持真实证书与 `--ws-path`）、**`quic`**（UDP 原生 QUIC / TLS 1.3）三种传输模式（另保留 `http` 兼容模式），每一跳可独立组合切换，并支持 `--tls-enable`、`--tls-cert/--tls-key`、`--tls-pin-sha256`。
 - **服务端常驻守护（`--daemon`）与随时挂载控制台（`attach`）**：
   - 支持 `undertow-server --daemon` 后台/系统服务（如 `systemd`）7×24 常驻运行，不依赖前台终端存活；断开控制台后所有在线节点与已开启的 SOCKS5 / 正向 / 反向隧道持续稳定转发。
-  - 支持 `undertow-server attach` 随时挂载交互式 `rustyline` 控制台或 `--exec` 自动化批处理：默认通过本地 **Unix Domain Socket（`0600` 严格权限）** 接入，同时支持可选 **`--control-addr <ip:port>`** 配合 `-s/--secret` 预认证令牌跨容器/跨平台安全挂载。
+  - 支持 `undertow-server attach` 随时挂载交互式 `rustyline` 控制台或 `--exec` 自动化批处理：默认通过本地 **Unix Domain Socket（`0600` 严格权限）** 接入，同时支持可选 **`--control-addr <ip:port>`** 跨容器/跨平台挂载：TCP 管理口强制使用独立 **`--admin-token`**（绝不复用数据面 `-s`）并全程 `ChaCha20-Poly1305` 加密传输。新增 `attach --json`（自动脱敏）与 `revoke`/`revoked`/`identity` 吊销管理命令，详见 [docs/ZERO_TRUST_V2.md](docs/ZERO_TRUST_V2.md)。
 - **全功能数据面隧道**：
   - **SOCKS5 全协议代理**：完整实现 RFC 1928，支持无认证与账号密码认证、IPv4 / IPv6 / 远端域名解析（防 DNS 泄漏），以及 **`TCP CONNECT`** 与 **`UDP ASSOCIATE`**。
   - **正向端口转发（`forward`）** 与 **反向端口映射（`backward`）**：基于 `Seq (u64)` 独立流多路复用表，高并发多连接零串流、无队头阻塞。

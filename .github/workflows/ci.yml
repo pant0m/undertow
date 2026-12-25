@@ -57,6 +57,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Build only the client package target
         run: cargo build --locked --release -p undertow-node --target ${{ matrix.target }}
       - name: Package single-file client archive
@@ -69,21 +72,29 @@ jobs:
             --format "${{ matrix.fmt }}" \
             --out-dir dist/client
       - name: Verify archive contains only one executable and smoke-run it
-        if: runner.os != 'Windows'
         shell: bash
         run: |
-          PY="$(command -v python3 || command -v python)"
-          TMPDIR=$(mktemp -d)
-          ARC=$(ls dist/client/*.tar.gz)
-          "$PY" - "$ARC" "$TMPDIR" <<'EOF'
-          import sys, tarfile
-          with tarfile.open(sys.argv[1]) as tf:
-              assert tf.getnames() == ["undertow-node"], tf.getnames()
-              tf.extractall(sys.argv[2])
+          ARC=$(find dist/client -name '*.tar.gz' -o -name '*.zip' | head -n 1)
+          python - "$ARC" <<'EOF'
+          import os, subprocess, sys, tarfile, tempfile, zipfile
+          arc = sys.argv[1]
+          with tempfile.TemporaryDirectory() as d:
+              if arc.endswith(".zip"):
+                  with zipfile.ZipFile(arc) as z:
+                      assert z.namelist() == ["undertow-node.exe"], z.namelist()
+                      z.extractall(d)
+              else:
+                  with tarfile.open(arc) as t:
+                      assert t.getnames() == ["undertow-node"], t.getnames()
+                      t.extractall(d)
+              files = os.listdir(d)
+              assert len(files) == 1, f"expected 1 file in dir, got {files}"
+              bpath = os.path.join(d, files[0])
+              if os.name != "nt":
+                  os.chmod(bpath, 0o755)
+              subprocess.run([bpath, "--help"], cwd=d, check=True, stdout=subprocess.DEVNULL)
+              print("single-file archive verified and smoke-ran OK:", files[0])
           EOF
-          test "$(ls -A "$TMPDIR" | wc -l)" -eq 1
-          test -x "$TMPDIR/undertow-node"
-          (cd "$TMPDIR" && ./undertow-node --help > /dev/null)
       - uses: actions/upload-artifact@v4
         with:
           name: undertow-client-${{ matrix.name }}
@@ -116,3 +127,17 @@ jobs:
           name: undertow-client-linux-musl-x86_64-static
           path: dist/client/*
           if-no-files-found: error
+
+  platform-check:
+    name: Native Platform Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check all targets on native runner
+        run: cargo check --locked --workspace --all-targets
