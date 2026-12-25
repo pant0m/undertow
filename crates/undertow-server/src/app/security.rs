@@ -23,7 +23,7 @@ impl Controller {
     /// Revokes `node_uuid` (and its bound Ed25519 public key), sends a shutdown
     /// directive, and severs/removes its topology subtree immediately.
     pub async fn revoke_node(&self, node_uuid: &str) -> anyhow::Result<String> {
-        let label = self.inner.security.revoke_node(node_uuid);
+        let label = self.inner.security.revoke_node(node_uuid)?;
         let _ = self
             .inner
             .send_to_node(node_uuid, &Message::Shutdown { ok: 1 })

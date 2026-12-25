@@ -1,6 +1,7 @@
 mod commands;
 mod completer;
 mod format;
+mod security;
 mod tokenizer;
 
 use std::sync::{Arc, Mutex};

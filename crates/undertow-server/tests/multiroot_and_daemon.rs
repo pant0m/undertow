@@ -453,6 +453,7 @@ async fn daemon_process_persists_tunnels_across_unix_and_tcp_attach_detach_and_p
     let server_bin = ensure_server_bin_built();
     let node_bin = ensure_node_bin_built();
     let secret = "daemon-s3cret";
+    let admin_token = "admin-only-t0ken-9f2a";
 
     // Keep Unix socket path short (< 100 bytes) under /tmp for macOS SUN_LEN compatibility.
     let sock_path = PathBuf::from(format!(
@@ -473,6 +474,8 @@ async fn daemon_process_persists_tunnels_across_unix_and_tcp_attach_detach_and_p
             sock_path.to_str().unwrap(),
             "--control-addr",
             "127.0.0.1:0",
+            "--admin-token",
+            admin_token,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -651,14 +654,14 @@ async fn daemon_process_persists_tunnels_across_unix_and_tcp_attach_detach_and_p
     assert_eq!(&sgot, b"headless-daemon-socks");
     drop(sc);
 
-    // 6. Verify --control-addr rejects wrong -s/--secret!
+    // 6. Verify --control-addr rejects wrong admin-token AND rejects fleet -s!
     let bad_auth = Command::new(&server_bin)
         .args([
             "attach",
             "--control-addr",
             &tcp_control_addr.to_string(),
-            "-s",
-            "wrong-secret",
+            "--admin-token",
+            "wrong-admin-token",
             "-e",
             "detail",
         ])
@@ -667,14 +670,20 @@ async fn daemon_process_persists_tunnels_across_unix_and_tcp_attach_detach_and_p
         .unwrap();
     assert!(
         !bad_auth.status.success(),
-        "attach over TCP with wrong secret must be rejected"
+        "attach over TCP with wrong admin-token must be rejected"
     );
 
     // 7. Attach #2 over TCP (--control-addr + right secret) inside a real interactive PTY!
     let tcp_addr_str = tcp_control_addr.to_string();
     let mut pty = PtyHarness::start_binary(
         &server_bin,
-        &["attach", "--control-addr", &tcp_addr_str, "-s", secret],
+        &[
+            "attach",
+            "--control-addr",
+            &tcp_addr_str,
+            "--admin-token",
+            admin_token,
+        ],
     )
     .await
     .expect("start attach PTY over --control-addr");
@@ -725,8 +734,8 @@ async fn daemon_process_persists_tunnels_across_unix_and_tcp_attach_detach_and_p
             "attach",
             "--control-addr",
             &tcp_addr_str,
-            "-s",
-            secret,
+            "--admin-token",
+            admin_token,
             "-e",
             "shutdown-server y",
         ])

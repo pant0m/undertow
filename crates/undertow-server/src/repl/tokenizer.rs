@@ -92,6 +92,9 @@ pub const MAIN_HELP: &str = r#"Main panel commands:
   topo                        Show ASCII topology tree
   use <id|uuid>               Enter node panel for a node (e.g. 'use 0')
   tunnels / status            Show all active tunnels and traffic statistics
+  identity                    Show this server's Ed25519 public key (for node --server-pubkey)
+  revoke <id|uuid>            Revoke a compromised node (persisted if revocation file configured)
+  revoked                     List revoked node UUIDs and public keys
   help                        Show this help
   exit / quit                 Confirm (y/n) before exiting undertow-server (or 'exit y')"#;
 

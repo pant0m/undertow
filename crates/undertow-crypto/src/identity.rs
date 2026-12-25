@@ -1,4 +1,6 @@
+use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ring::agreement::{
     agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey as AgreementPublicKey, X25519,
@@ -136,6 +138,7 @@ impl IdentityKeyPair {
     /// a new one with strict `0600` permissions on Unix.
     pub fn load_or_generate_file(path: &Path) -> Result<Self, CryptoError> {
         if path.exists() {
+            validate_private_file(path)?;
             let text = Zeroizing::new(std::fs::read_to_string(path).map_err(CryptoError::Io)?);
             return Self::from_pkcs8_hex(&text);
         }
@@ -176,28 +179,95 @@ impl IdentityKeyPair {
     }
 }
 
-pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), CryptoError> {
+fn private_file_permission_error(path: &Path, detail: &str) -> CryptoError {
+    CryptoError::Io(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("insecure private file {}: {detail}", path.display()),
+    ))
+}
+
+/// Verifies that `path` is a regular file (not a symlink) and, on Unix, is readable only by its
+/// owner (e.g. `0600` or `0400`, no group/other permission bits).
+pub fn validate_private_file(path: &Path) -> Result<(), CryptoError> {
+    let meta = std::fs::symlink_metadata(path).map_err(CryptoError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(private_file_permission_error(
+            path,
+            "expected a regular file, not a symlink",
+        ));
+    }
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(CryptoError::Io)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(CryptoError::Io)?;
-        f.write_all(contents).map_err(CryptoError::Io)?;
-        f.sync_all().map_err(CryptoError::Io)?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, contents).map_err(CryptoError::Io)?;
+        use std::os::unix::fs::MetadataExt;
+        let mode = meta.mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(private_file_permission_error(
+                path,
+                "group or other permission bits set (expected 0600 or 0400)",
+            ));
+        }
     }
     Ok(())
+}
+
+/// Reads a private credential file after verifying strict owner-only permissions, rejecting
+/// unexpectedly large files and stripping only trailing CR/LF line endings.
+pub fn read_private_secret(path: &Path) -> Result<String, CryptoError> {
+    validate_private_file(path)?;
+    let meta = std::fs::metadata(path).map_err(CryptoError::Io)?;
+    if meta.len() > 64 * 1024 {
+        return Err(CryptoError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("private credential file too large: {}", path.display()),
+        )));
+    }
+    let raw = Zeroizing::new(std::fs::read_to_string(path).map_err(CryptoError::Io)?);
+    Ok(raw.trim_end_matches(['\r', '\n']).to_string())
+}
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `contents` to `path` with `0600` permissions on Unix (temp file + fsync +
+/// rename in the same directory), so concurrent readers never observe partial key material.
+pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), CryptoError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "private".to_string());
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.tmp.{}.{}", std::process::id(), seq));
+
+    let result = (|| -> Result<(), CryptoError> {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(CryptoError::Io)?;
+            f.write_all(contents).map_err(CryptoError::Io)?;
+            f.sync_all().map_err(CryptoError::Io)?;
+            drop(f);
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, contents).map_err(CryptoError::Io)?;
+        }
+        std::fs::rename(&tmp, path).map_err(CryptoError::Io)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 pub fn parse_ed25519_pubkey_hex(

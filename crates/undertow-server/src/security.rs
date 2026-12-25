@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 
 use undertow_protocol::E2eKeyring;
 use undertow_transport::{
     constant_time_eq, derive_psk, verify_ed25519_signature, E2eSessionCipher, EphemeralX25519,
     IdentityKeyPair, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN,
+};
+
+use crate::revocation::{
+    load_revocation_file, save_revocation_file, RevocationRecord, REVOCATION_VERSION,
 };
 
 pub const MAX_CHILDREN_PER_NODE: usize = 1024;
@@ -19,6 +23,8 @@ pub struct NodeSecurityRegistry {
     node_pubkeys: RwLock<HashMap<String, [u8; ED25519_PUBLIC_KEY_LEN]>>,
     revoked_pubkeys: RwLock<HashSet<[u8; ED25519_PUBLIC_KEY_LEN]>>,
     revoked_uuids: RwLock<HashSet<String>>,
+    revocation_file: Option<PathBuf>,
+    persist_mu: Mutex<()>,
 }
 
 impl NodeSecurityRegistry {
@@ -33,6 +39,8 @@ impl NodeSecurityRegistry {
             node_pubkeys: RwLock::new(HashMap::new()),
             revoked_pubkeys: RwLock::new(HashSet::new()),
             revoked_uuids: RwLock::new(HashSet::new()),
+            revocation_file: None,
+            persist_mu: Mutex::new(()),
         })
     }
 
@@ -43,7 +51,62 @@ impl NodeSecurityRegistry {
             node_pubkeys: RwLock::new(HashMap::new()),
             revoked_pubkeys: RwLock::new(HashSet::new()),
             revoked_uuids: RwLock::new(HashSet::new()),
+            revocation_file: None,
+            persist_mu: Mutex::new(()),
         }
+    }
+
+    /// Attaches a persistent revocation file (`0600` on Unix). Loads existing revocations before
+    /// serving traffic and fails closed on corrupt JSON, bad hex keys, or unsafe permissions.
+    pub fn with_revocation_file(
+        mut self,
+        revocation_file: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        if let Some(ref path) = revocation_file {
+            let rec = load_revocation_file(path)?;
+            {
+                let mut uuids = self.revoked_uuids.write().unwrap();
+                for u in rec.uuids {
+                    uuids.insert(u);
+                }
+            }
+            {
+                let mut pks = self.revoked_pubkeys.write().unwrap();
+                for pk_hex in rec.pubkeys_hex {
+                    let bytes = hex::decode(&pk_hex)?;
+                    let mut arr = [0u8; ED25519_PUBLIC_KEY_LEN];
+                    arr.copy_from_slice(&bytes);
+                    pks.insert(arr);
+                }
+            }
+        }
+        self.revocation_file = revocation_file;
+        Ok(self)
+    }
+
+    fn persist_revocations_locked(&self) -> anyhow::Result<()> {
+        if let Some(ref path) = self.revocation_file {
+            let mut uuids: Vec<String> =
+                self.revoked_uuids.read().unwrap().iter().cloned().collect();
+            uuids.sort();
+            let mut pubkeys_hex: Vec<String> = self
+                .revoked_pubkeys
+                .read()
+                .unwrap()
+                .iter()
+                .map(hex::encode)
+                .collect();
+            pubkeys_hex.sort();
+            save_revocation_file(
+                path,
+                &RevocationRecord {
+                    version: REVOCATION_VERSION,
+                    uuids,
+                    pubkeys_hex,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     pub fn server_identity(&self) -> &IdentityKeyPair {
@@ -92,24 +155,32 @@ impl NodeSecurityRegistry {
         false
     }
 
-    /// Permanently revokes `node_uuid` and its bound Ed25519 public key (if known), tearing down
-    /// its active E2E session key immediately.
-    pub fn revoke_node(&self, node_uuid: &str) -> String {
+    /// Revokes `node_uuid` and its bound Ed25519 public key (if known), wipes its E2E session key,
+    /// and atomically persists the revocation record when `--revocation-file` is configured.
+    /// If persistence fails, returns `Err` so callers never report durable success.
+    pub fn revoke_node(&self, node_uuid: &str) -> anyhow::Result<String> {
+        let _guard = self.persist_mu.lock().unwrap();
         self.revoked_uuids
             .write()
             .unwrap()
             .insert(node_uuid.to_string());
         self.e2e_keyring.remove(node_uuid);
-        if let Some(pk) = self.node_pubkeys.read().unwrap().get(node_uuid).copied() {
+        let pk_opt = self.node_pubkeys.read().unwrap().get(node_uuid).copied();
+        let label = if let Some(pk) = pk_opt {
             self.revoked_pubkeys.write().unwrap().insert(pk);
             format!("{node_uuid}:{}", hex::encode(pk))
         } else {
             node_uuid.to_string()
-        }
+        };
+        self.persist_revocations_locked()?;
+        Ok(label)
     }
 
-    pub fn revoke_pubkey_bytes(&self, pubkey: [u8; ED25519_PUBLIC_KEY_LEN]) {
+    pub fn revoke_pubkey_bytes(&self, pubkey: [u8; ED25519_PUBLIC_KEY_LEN]) -> anyhow::Result<()> {
+        let _guard = self.persist_mu.lock().unwrap();
         self.revoked_pubkeys.write().unwrap().insert(pubkey);
+        self.persist_revocations_locked()?;
+        Ok(())
     }
 
     pub fn revoked_list(&self) -> Vec<String> {

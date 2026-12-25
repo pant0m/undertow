@@ -1,4 +1,6 @@
 pub mod client;
+mod encrypted;
+pub use encrypted::EncryptedControlStream;
 pub mod protocol;
 pub mod server;
 

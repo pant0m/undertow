@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use rustyline::error::ReadlineError;
 use rustyline::{ColorMode, CompletionType, Config, EditMode};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
@@ -13,140 +13,15 @@ use tokio::task::JoinHandle;
 use undertow_core::normalize_cli_flags;
 use undertow_transport::endpoint::{UpstreamProxy, WireMode};
 
+use undertow_server::cli::{CliArgs, ServerSubcommand};
 use undertow_server::control::{
     run_attach_client, AttachClientOptions, ControlEndpointConfig, ControlServer,
 };
 use undertow_server::repl::{
     format_event, PromptRequest, ReplEditor, ReplHelper, ReplResult, ReplSession,
 };
+use undertow_server::secrets::{resolve_admin_token, resolve_secret_from};
 use undertow_server::{Controller, ControllerConfig, ControllerMode};
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "undertow-server",
-    about = "Undertow multi-hop tunnel server and controller console"
-)]
-struct CliArgs {
-    /// Shared secret for frame encryption and pre-authentication
-    #[arg(short = 's', long = "secret", default_value = "")]
-    secret: String,
-
-    /// Passive listen port or ip:port
-    #[arg(short = 'l', long = "listen")]
-    listen: Option<String>,
-
-    /// Active target node address(es) (ip:port); repeat `-c` to connect multiple roots concurrently
-    #[arg(short = 'c', long = "connect")]
-    connect: Vec<String>,
-
-    /// SOCKS5 proxy address for active connections (ip:port)
-    #[arg(long = "socks5-proxy", default_value = "")]
-    socks5_proxy: String,
-
-    /// SOCKS5 proxy username
-    #[arg(long = "socks5-proxyu", default_value = "")]
-    socks5_proxyu: String,
-
-    /// SOCKS5 proxy password
-    #[arg(long = "socks5-proxyp", default_value = "")]
-    socks5_proxyp: String,
-
-    /// HTTP CONNECT proxy address for active connections (ip:port)
-    #[arg(long = "http-proxy", default_value = "")]
-    http_proxy: String,
-
-    /// Downstream wire mode: raw, ws or http
-    #[arg(long = "down", default_value = "raw")]
-    down: String,
-
-    /// SNI / WS domain name
-    #[arg(long = "domain", default_value = "")]
-    domain: String,
-
-    /// Enable TLS transport
-    #[arg(long = "tls-enable", default_value_t = false)]
-    tls_enable: bool,
-
-    /// Send periodic heartbeat packet to root node
-    #[arg(long = "heartbeat", default_value_t = false)]
-    heartbeat: bool,
-
-    /// Disable native root link reconnect (exit session handling on root drop instead of reconnecting)
-    #[arg(long = "no-root-reconnect", default_value_t = false)]
-    no_root_reconnect: bool,
-
-    /// Active root reconnect interval in seconds
-    #[arg(long = "reconnect-interval", default_value_t = 2)]
-    reconnect_interval: u64,
-
-    /// Command(s) to execute sequentially once root link is online; exits when all finish
-    #[arg(short = 'e', long = "exec")]
-    exec: Vec<String>,
-
-    /// Keep executing `--exec` commands even if one fails
-    #[arg(long = "continue-on-error", default_value_t = false)]
-    continue_on_error: bool,
-
-    /// Exit with non-zero status code if a command fails (also applies to stdin batch mode)
-    #[arg(long = "strict", default_value_t = false)]
-    strict: bool,
-
-    /// Enter REPL immediately without waiting for initial root node connection
-    #[arg(long = "no-wait", default_value_t = false)]
-    no_wait: bool,
-
-    /// Timeout in seconds to wait for initial root connection before REPL/batch execution
-    #[arg(long = "ready-timeout", default_value_t = 30)]
-    ready_timeout: u64,
-
-    /// Run continuously as a background/service daemon (never exits on stdin EOF; attach via `undertow-server attach`)
-    #[arg(long = "daemon", default_value_t = false)]
-    daemon: bool,
-
-    /// Local Unix domain socket path for `undertow-server attach` (0600 permissions)
-    #[arg(long = "control-socket")]
-    control_socket: Option<PathBuf>,
-
-    /// Optional TCP control endpoint (ip:port) authenticated with `-s/--secret` for `undertow-server attach`
-    #[arg(long = "control-addr")]
-    control_addr: Option<String>,
-
-    #[command(subcommand)]
-    command: Option<ServerSubcommand>,
-}
-
-#[derive(Debug, Subcommand)]
-enum ServerSubcommand {
-    /// Attach an interactive or batch console to a running resident undertow-server daemon
-    Attach(AttachCliArgs),
-}
-
-#[derive(Debug, clap::Args)]
-struct AttachCliArgs {
-    /// Unix domain control socket path of the resident daemon
-    #[arg(long = "control-socket")]
-    control_socket: Option<PathBuf>,
-
-    /// TCP control address (ip:port) of the resident daemon
-    #[arg(long = "control-addr")]
-    control_addr: Option<String>,
-
-    /// Shared secret used when authenticating over --control-addr
-    #[arg(short = 's', long = "secret")]
-    secret: Option<String>,
-
-    /// Command(s) to execute sequentially against the daemon before detaching
-    #[arg(short = 'e', long = "exec")]
-    exec: Vec<String>,
-
-    /// Keep executing `--exec` commands even if one fails
-    #[arg(long = "continue-on-error", default_value_t = false)]
-    continue_on_error: bool,
-
-    /// Exit with non-zero status code if a command fails
-    #[arg(long = "strict", default_value_t = false)]
-    strict: bool,
-}
 
 fn color_output_enabled() -> bool {
     std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
@@ -208,10 +83,18 @@ async fn main() -> Result<()> {
 
     let mut args = CliArgs::parse_from(normalize_cli_flags(std::env::args()));
     if let Some(ServerSubcommand::Attach(sub)) = args.command.take() {
+        let admin_token = resolve_admin_token(
+            sub.admin_token_file
+                .as_deref()
+                .or(args.admin_token_file.as_deref()),
+            sub.admin_token.as_deref().or(args.admin_token.as_deref()),
+        )?;
         let opts = AttachClientOptions {
             unix_socket: sub.control_socket.or(args.control_socket),
             tcp_addr: sub.control_addr.or(args.control_addr),
             secret: sub.secret.unwrap_or(args.secret),
+            admin_token,
+            json: sub.json,
             exec: if sub.exec.is_empty() {
                 args.exec
             } else {
@@ -251,7 +134,13 @@ async fn main() -> Result<()> {
         ),
     };
 
-    let mut config = ControllerConfig::new(mode, args.secret.clone());
+    let fleet_secret =
+        resolve_secret_from(args.secret_file.as_deref(), &args.secret, "UNDERTOW_SECRET")?;
+    let admin_token = resolve_admin_token(
+        args.admin_token_file.as_deref(),
+        args.admin_token.as_deref(),
+    )?;
+    let mut config = ControllerConfig::new(mode, fleet_secret.clone());
     config.wire_mode = WireMode::parse(&args.down);
     config.tls_enable = args.tls_enable;
     config.domain = args.domain.clone();
@@ -259,6 +148,23 @@ async fn main() -> Result<()> {
     config.heartbeat = args.heartbeat;
     config.root_reconnect = !args.no_root_reconnect;
     config.reconnect_interval_secs = args.reconnect_interval.max(1);
+    config.identity_file = args.id_file.clone();
+    config.revocation_file = args.revocation_file.clone().or_else(|| {
+        args.id_file.as_deref().map(|id| match id.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.join("revocations.json"),
+            _ => PathBuf::from("revocations.json"),
+        })
+    });
+    config.ws_path = args.ws_path.clone();
+    config.tls_cert_path = args.tls_cert.clone();
+    config.tls_key_path = args.tls_key.clone();
+    config.tls_pin_sha256 = args.tls_pin_sha256.clone();
+    if let Some(hi) = args.heartbeat_interval {
+        config.heartbeat_interval_secs = hi.max(1);
+    }
+    if let Some(ht) = args.heartbeat_timeout {
+        config.heartbeat_timeout_secs = ht;
+    }
 
     let controller = Controller::start(config).await?;
     if let Some(addr) = controller.local_addr() {
@@ -271,7 +177,8 @@ async fn main() -> Result<()> {
             let mut ctrl_cfg = ControlEndpointConfig {
                 unix_socket: args.control_socket.clone(),
                 tcp_addr: args.control_addr.clone(),
-                secret: args.secret.clone(),
+                secret: fleet_secret.clone(),
+                admin_token,
             };
             if ctrl_cfg.unix_socket.is_none() && ctrl_cfg.tcp_addr.is_none() {
                 #[cfg(unix)]

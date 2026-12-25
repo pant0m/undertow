@@ -1,11 +1,14 @@
 pub mod app;
+pub mod cli;
 pub mod config;
 pub mod control;
 pub(crate) mod dispatcher;
 pub(crate) mod heartbeat;
 pub(crate) mod link;
 pub mod repl;
+mod revocation;
 pub(crate) mod roots;
+pub mod secrets;
 pub mod security;
 pub(crate) mod services;
 

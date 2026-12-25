@@ -177,6 +177,9 @@ impl ReplSession {
             }
             return self.cmd_use(&args[0]);
         }
+        if let Some(res) = super::security::try_handle_security_cmd(self, cmd, args).await {
+            return res;
+        }
         if matches!(cmd, "detail" | "topo" | "tunnels") {
             return match cmd {
                 "detail" => ReplResult::ok(format_detail(&self.controller.topology_snapshot())),

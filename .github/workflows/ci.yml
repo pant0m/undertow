@@ -18,6 +18,8 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
       - name: Enforce workspace Clippy & forbidden unsafe
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Enforce architecture boundary contracts
@@ -25,4 +27,92 @@ jobs:
       - name: Build binaries
         run: cargo build -p undertow-server -p undertow-node
       - name: Run full workspace unit & multi-hop protocol tests
-        run: cargo test --workspace -- --test-threads=4
+        run: cargo test --workspace --no-fail-fast -- --test-threads=4
+
+  client-package:
+    name: Single-App Client Package (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            fmt: tar.gz
+            bin: undertow-node
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            fmt: tar.gz
+            bin: undertow-node
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            fmt: zip
+            bin: undertow-node.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build only the client package target
+        run: cargo build --locked --release -p undertow-node --target ${{ matrix.target }}
+      - name: Package single-file client archive
+        shell: bash
+        run: |
+          PY="$(command -v python3 || command -v python)"
+          "$PY" scripts/package_client.py \
+            --binary "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            --target "${{ matrix.target }}" \
+            --format "${{ matrix.fmt }}" \
+            --out-dir dist/client
+      - name: Verify archive contains only one executable and smoke-run it
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          PY="$(command -v python3 || command -v python)"
+          TMPDIR=$(mktemp -d)
+          ARC=$(ls dist/client/*.tar.gz)
+          "$PY" - "$ARC" "$TMPDIR" <<'EOF'
+          import sys, tarfile
+          with tarfile.open(sys.argv[1]) as tf:
+              assert tf.getnames() == ["undertow-node"], tf.getnames()
+              tf.extractall(sys.argv[2])
+          EOF
+          test "$(ls -A "$TMPDIR" | wc -l)" -eq 1
+          test -x "$TMPDIR/undertow-node"
+          (cd "$TMPDIR" && ./undertow-node --help > /dev/null)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: undertow-client-${{ matrix.name }}
+          path: dist/client/*
+          if-no-files-found: error
+
+  client-musl-static-package:
+    name: Static Musl Single-App Client Package
+    runs-on: ubuntu-latest
+    container: rust:1.94-alpine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install python for packaging verification
+        run: apk add --no-cache python3 bash
+      - name: Build static musl client only
+        run: cargo build --release --locked -p undertow-node --target x86_64-unknown-linux-musl
+      - name: Package & verify static ELF with no PT_INTERP and exactly 1 archive entry
+        run: |
+          python3 scripts/package_client.py \
+            --target x86_64-unknown-linux-musl \
+            --expect-static \
+            --out-dir dist/client
+          mkdir /tmp/verify-client
+          python3 scripts/package_client.py --verify-only dist/client/undertow-client-x86_64-unknown-linux-musl.tar.gz
+          python3 -c "import tarfile; tarfile.open('dist/client/undertow-client-x86_64-unknown-linux-musl.tar.gz').extractall('/tmp/verify-client')"
+          test "$(ls -A /tmp/verify-client | wc -l)" = "1"
+          /tmp/verify-client/undertow-node --help > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: undertow-client-linux-musl-x86_64-static
+          path: dist/client/*
+          if-no-files-found: error

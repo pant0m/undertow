@@ -1,7 +1,7 @@
 CARGO ?= $(shell [ -x "$(HOME)/.cargo/bin/cargo" ] && echo "$(HOME)/.cargo/bin/cargo" || echo cargo)
 
 .PHONY: all build release clippy check-arch test test-unit test-fullstack test-e2e \
-	cross-windows-x64 cross-musl-aarch64 cross-musl-x86_64 clean
+	package-client package-client-musl-x86_64 clean
 
 all: build
 
@@ -37,6 +37,14 @@ cross-musl-aarch64:
 
 cross-musl-x86_64:
 	bash scripts/cross_musl_docker.sh x86_64-unknown-linux-musl linux/amd64
+
+# Client release archives contain EXACTLY ONE executable (`undertow-node`), nothing else.
+package-client:
+	python3 scripts/package_client.py
+
+package-client-musl-x86_64: cross-musl-x86_64
+	python3 scripts/package_client.py --target x86_64-unknown-linux-musl --expect-static \
+		--binary target/musl-x86_64-unknown-linux-musl/x86_64-unknown-linux-musl/release/undertow-node
 
 clean:
 	$(CARGO) clean

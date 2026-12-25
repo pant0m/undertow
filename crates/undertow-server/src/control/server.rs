@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use tokio::io::WriteHalf;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Notify};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, warn};
@@ -16,13 +16,29 @@ use undertow_transport::{passive_preauth, BoxStream};
 use crate::app::Controller;
 use crate::repl::{format_event, PromptRequest, ReplResult, ReplSession};
 
+use super::encrypted::EncryptedControlStream;
 use super::protocol::{read_client_frame, write_server_frame, ClientFrame, ServerFrame};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ControlEndpointConfig {
     pub unix_socket: Option<PathBuf>,
     pub tcp_addr: Option<String>,
     pub secret: String,
+    pub admin_token: Option<String>,
+}
+
+impl std::fmt::Debug for ControlEndpointConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlEndpointConfig")
+            .field("unix_socket", &self.unix_socket)
+            .field("tcp_addr", &self.tcp_addr)
+            .field("secret", &"<redacted>")
+            .field(
+                "admin_token",
+                &self.admin_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 pub struct ControlServer {
@@ -78,15 +94,18 @@ impl ControlServer {
         }
 
         if let Some(raw_tcp) = cfg.tcp_addr {
+            let admin_token = cfg
+                .admin_token
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .context(
+                    "--control-addr TCP control requires an independent non-empty --admin-token (or --admin-token-file / UNDERTOW_ADMIN_TOKEN); it never falls back to -s/--secret",
+                )?;
             let norm = normalize_bind_addr(&raw_tcp)
                 .map_err(|_| anyhow::anyhow!("invalid --control-addr {raw_tcp:?}"))?;
             let pre_check: SocketAddr = norm
                 .parse()
                 .with_context(|| format!("invalid --control-addr {norm}"))?;
-            ensure!(
-                pre_check.ip().is_loopback() || !cfg.secret.is_empty(),
-                "refusing to bind --control-addr {pre_check} on a non-loopback address with an empty -s/--secret"
-            );
 
             let listener = TcpListener::bind(pre_check)
                 .await
@@ -95,7 +114,7 @@ impl ControlServer {
             bound_tcp = Some(local_addr);
 
             let ctrl_c = controller.clone();
-            let secret = cfg.secret.clone();
+            let conn_sem = Arc::new(Semaphore::new(64));
             let mut rx_stop = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
                 loop {
@@ -107,15 +126,27 @@ impl ControlServer {
                     match accepted {
                         Ok((mut tcp, peer)) => {
                             let _ = tcp.set_nodelay(true);
+                            let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                                continue;
+                            };
                             let c = ctrl_c.clone();
-                            let sec = secret.clone();
+                            let token = admin_token.clone();
                             let s_rx = rx_stop.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = passive_preauth(&mut tcp, &sec).await {
-                                    warn!(%peer, error = %e, "rejected unauthorized TCP control client");
-                                    return;
+                                let _permit = permit;
+                                match passive_preauth(&mut tcp, &token).await {
+                                    Ok(outcome) => {
+                                        let stream = EncryptedControlStream::new(
+                                            tcp,
+                                            outcome.sealer,
+                                            outcome.opener,
+                                        );
+                                        serve_control_stream(c, Box::new(stream), s_rx).await;
+                                    }
+                                    Err(e) => {
+                                        warn!(%peer, error = %e, "rejected unauthorized TCP control client");
+                                    }
                                 }
-                                serve_control_stream(c, Box::new(tcp), s_rx).await;
                             });
                         }
                         Err(e) => {

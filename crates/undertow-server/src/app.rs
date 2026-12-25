@@ -307,7 +307,8 @@ pub struct Controller {
 
 impl Controller {
     pub async fn start(config: ControllerConfig) -> anyhow::Result<Self> {
-        let security = NodeSecurityRegistry::new(config.identity_file.as_deref())?;
+        let security = NodeSecurityRegistry::new(config.identity_file.as_deref())?
+            .with_revocation_file(config.revocation_file.clone())?;
         let connect_hint = match &config.mode {
             ControllerMode::Active { connect } => Some(connect.as_str()),
             ControllerMode::ActiveList { connects } => connects.first().map(String::as_str),
