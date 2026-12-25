@@ -9,9 +9,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-aes-gcm.workspace = true
-flate2.workspace = true
 hex.workspace = true
-md-5.workspace = true
-rand.workspace = true
+lz4_flex.workspace = true
+ring.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true

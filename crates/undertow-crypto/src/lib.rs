@@ -1,129 +1,65 @@
-use std::io::{Read, Write};
+pub mod aead;
+pub mod compress;
+pub mod identity;
 
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
-use flate2::read::GzDecoder;
-use flate2::write::GzEncoder;
-use flate2::Compression;
-use md5::{Digest, Md5};
-use rand::RngCore;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
-pub const AES_KEY_LEN: usize = 32;
-pub const GCM_NONCE_LEN: usize = 12;
-pub const GCM_TAG_LEN: usize = 16;
-pub const PREAUTH_TOKEN_LEN: usize = 16;
+pub use aead::{
+    chacha_open_random_nonce, chacha_seal_random_nonce, DirectionalOpener, DirectionalSealer,
+    E2eSessionCipher, AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN,
+};
+pub use compress::{
+    compress_adaptive, decompress_adaptive, decompress_adaptive_with_limit,
+    MAX_DECOMPRESSED_FRAME_LEN,
+};
+pub use identity::{
+    constant_time_eq, derive_psk, fill_random, hkdf_sha256, hmac_sha256, parse_ed25519_pubkey_hex,
+    random_bytes_32, verify_ed25519_signature, verify_hmac_sha256, write_private_file,
+    EphemeralX25519, IdentityKeyPair, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, HMAC_TAG_LEN,
+    X25519_PUBLIC_KEY_LEN,
+};
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
-    #[error("ciphertext too short for AES-256-GCM nonce and tag: {0} bytes")]
+    #[error("system CSPRNG failure")]
+    RngFailed,
+    #[error("key generation failed")]
+    KeyGenFailed,
+    #[error("invalid cryptographic key format")]
+    InvalidKey,
+    #[error("X25519 key agreement failed")]
+    KeyAgreementFailed,
+    #[error("HKDF key derivation failed")]
+    KdfFailed,
+    #[error("Ed25519 signature verification failed")]
+    SignatureInvalid,
+    #[error("ciphertext too short for AEAD nonce/tag: {0} bytes")]
     CiphertextTooShort(usize),
-    #[error("AES-256-GCM encryption failed")]
+    #[error("ChaCha20-Poly1305 encryption failed")]
     EncryptFailed,
-    #[error("AES-256-GCM authentication or decryption failed")]
+    #[error("ChaCha20-Poly1305 authentication or decryption failed")]
     DecryptFailed,
-    #[error("gzip compression failed: {0}")]
-    GzipCompress(#[source] std::io::Error),
-    #[error("gzip decompression failed: {0}")]
-    GzipDecompress(#[source] std::io::Error),
+    #[error("packet replay or out-of-window sequence detected")]
+    ReplayDetected,
+    #[error("64-bit directional nonce counter exhausted")]
+    NonceExhausted,
+    #[error("decompressed payload ({declared} bytes) exceeds maximum allowed ({max} bytes)")]
+    DecompressedTooLarge { declared: usize, max: usize },
+    #[error("LZ4 decompression failed: {0}")]
+    DecompressFailed(String),
+    #[error("I/O error handling key file: {0}")]
+    Io(#[source] std::io::Error),
 }
 
-/// Derives a 32-byte AES-256 key compatible with the legacy `KeyPadding` behavior:
-/// - Empty secret returns `None` (plaintext passthrough).
-/// - Secrets longer than 32 bytes are truncated to 32 bytes.
-/// - Secrets shorter than 32 bytes are right-padded with `0x00`.
-pub fn pad_key(secret: &[u8]) -> Option<[u8; AES_KEY_LEN]> {
+/// Derives a 32-byte key from a non-empty secret passphrase via HKDF-SHA256.
+/// Returns `None` only when `secret` is empty (used when caller delegates confidentiality to hop/E2E layer).
+pub fn derive_bootstrap_key(secret: &str) -> Option<Zeroizing<[u8; AEAD_KEY_LEN]>> {
     if secret.is_empty() {
-        return None;
+        None
+    } else {
+        derive_psk(secret).ok()
     }
-    let mut out = [0u8; AES_KEY_LEN];
-    let copy_len = secret.len().min(AES_KEY_LEN);
-    out[..copy_len].copy_from_slice(&secret[..copy_len]);
-    Some(out)
-}
-
-/// Encrypts `plaintext` with AES-256-GCM, prepending a random 12-byte nonce:
-/// `nonce (12B) || ciphertext || tag (16B)`.
-/// When `key` is `None`, returns `plaintext` unchanged.
-pub fn aes_encrypt(
-    plaintext: &[u8],
-    key: Option<&[u8; AES_KEY_LEN]>,
-) -> Result<Vec<u8>, CryptoError> {
-    let Some(key_bytes) = key else {
-        return Ok(plaintext.to_vec());
-    };
-    let mut nonce_bytes = [0u8; GCM_NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    aes_encrypt_with_nonce(plaintext, key_bytes, &nonce_bytes)
-}
-
-/// Deterministic helper for vector verification tests using an explicit 12-byte nonce.
-pub fn aes_encrypt_with_nonce(
-    plaintext: &[u8],
-    key: &[u8; AES_KEY_LEN],
-    nonce_bytes: &[u8; GCM_NONCE_LEN],
-) -> Result<Vec<u8>, CryptoError> {
-    let cipher = Aes256Gcm::new(key.into());
-    let nonce = Nonce::from_slice(nonce_bytes);
-    let ciphertext = cipher
-        .encrypt(nonce, plaintext)
-        .map_err(|_| CryptoError::EncryptFailed)?;
-
-    let mut out = Vec::with_capacity(GCM_NONCE_LEN + ciphertext.len());
-    out.extend_from_slice(nonce_bytes);
-    out.extend_from_slice(&ciphertext);
-    Ok(out)
-}
-
-/// Decrypts `nonce (12B) || ciphertext || tag (16B)` using AES-256-GCM.
-/// When `key` is `None`, returns `ciphertext` unchanged.
-pub fn aes_decrypt(
-    ciphertext: &[u8],
-    key: Option<&[u8; AES_KEY_LEN]>,
-) -> Result<Vec<u8>, CryptoError> {
-    let Some(key_bytes) = key else {
-        return Ok(ciphertext.to_vec());
-    };
-    if ciphertext.len() < GCM_NONCE_LEN + GCM_TAG_LEN {
-        return Err(CryptoError::CiphertextTooShort(ciphertext.len()));
-    }
-    let (nonce_bytes, body) = ciphertext.split_at(GCM_NONCE_LEN);
-    let cipher = Aes256Gcm::new(key_bytes.into());
-    let nonce = Nonce::from_slice(nonce_bytes);
-    cipher
-        .decrypt(nonce, body)
-        .map_err(|_| CryptoError::DecryptFailed)
-}
-
-/// Compresses bytes using standard Gzip framing.
-pub fn gzip_compress(src: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(src).map_err(CryptoError::GzipCompress)?;
-    encoder.finish().map_err(CryptoError::GzipCompress)
-}
-
-/// Decompresses standard Gzip bytes.
-pub fn gzip_decompress(src: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    let mut decoder = GzDecoder::new(src);
-    let mut out = Vec::new();
-    decoder
-        .read_to_end(&mut out)
-        .map_err(CryptoError::GzipDecompress)?;
-    Ok(out)
-}
-
-/// Computes lowercase hex MD5 of `input` (32 ASCII characters).
-pub fn md5_hex(input: &[u8]) -> String {
-    let digest = Md5::digest(input);
-    hex::encode(digest)
-}
-
-/// Derives the 16-byte ASCII pre-authentication token (first 16 chars of lowercase hex MD5).
-pub fn derive_preauth_token(secret: &str) -> [u8; PREAUTH_TOKEN_LEN] {
-    let hex_str = md5_hex(secret.as_bytes());
-    let mut token = [0u8; PREAUTH_TOKEN_LEN];
-    token.copy_from_slice(&hex_str.as_bytes()[..PREAUTH_TOKEN_LEN]);
-    token
 }
 
 #[cfg(test)]
@@ -131,51 +67,120 @@ mod tests {
     use super::*;
 
     #[test]
-    fn key_padding_matches_legacy_rules() {
-        assert_eq!(pad_key(b""), None);
+    fn ed25519_identity_sign_verify_and_hex_roundtrip() {
+        let id = IdentityKeyPair::generate().unwrap();
+        let pub_hex = id.public_key_hex();
+        assert_eq!(pub_hex.len(), 64);
 
-        let short = pad_key(b"mysecret").unwrap();
-        assert_eq!(&short[..8], b"mysecret");
-        assert_eq!(&short[8..], &[0u8; 24]);
+        let msg = b"undertow-v2-server-identity-proof";
+        let sig = id.sign(msg).unwrap();
+        let parsed_pub = parse_ed25519_pubkey_hex(&pub_hex).unwrap();
+        verify_ed25519_signature(&parsed_pub, msg, &sig).unwrap();
 
-        let exact = [0x42u8; 32];
-        assert_eq!(pad_key(&exact).unwrap(), exact);
+        let mut tampered = sig;
+        tampered[0] ^= 0xff;
+        assert!(verify_ed25519_signature(&parsed_pub, msg, &tampered).is_err());
 
-        let long = [0x99u8; 48];
-        assert_eq!(pad_key(&long).unwrap(), [0x99u8; 32]);
+        let reloaded = IdentityKeyPair::from_pkcs8_hex(&id.to_pkcs8_hex()).unwrap();
+        assert_eq!(reloaded.public_key_bytes(), id.public_key_bytes());
     }
 
     #[test]
-    fn aes_gcm_roundtrip_and_passthrough() {
-        let msg = b"undertow wire frame payload";
-        assert_eq!(aes_encrypt(msg, None).unwrap(), msg);
-        assert_eq!(aes_decrypt(msg, None).unwrap(), msg);
+    fn x25519_ephemeral_ecdh_and_directional_chacha_counters() {
+        let alice = EphemeralX25519::generate().unwrap();
+        let bob = EphemeralX25519::generate().unwrap();
+        let alice_pub = alice.public_key();
+        let bob_pub = bob.public_key();
 
-        let key = pad_key(b"s3cr3t").unwrap();
-        let encrypted = aes_encrypt(msg, Some(&key)).unwrap();
-        assert_eq!(encrypted.len(), GCM_NONCE_LEN + msg.len() + GCM_TAG_LEN);
+        let s1 = alice.diffie_hellman(&bob_pub).unwrap();
+        let s2 = bob.diffie_hellman(&alice_pub).unwrap();
+        assert_eq!(&*s1, &*s2);
 
-        let decrypted = aes_decrypt(&encrypted, Some(&key)).unwrap();
-        assert_eq!(decrypted, msg);
+        let key = hkdf_sha256(b"salt", &*s1, b"hop-key").unwrap();
+        let mut sealer = DirectionalSealer::new(&key, *b"I2R0").unwrap();
+        let mut opener = DirectionalOpener::new(&key, *b"I2R0").unwrap();
 
-        let wrong_key = pad_key(b"wrong").unwrap();
-        assert!(aes_decrypt(&encrypted, Some(&wrong_key)).is_err());
+        let c0 = sealer.seal(b"aad-0", b"frame-zero").unwrap();
+        let c1 = sealer.seal(b"aad-1", b"frame-one").unwrap();
+
+        // Out-of-order / replay must fail because counter expects seq 0 first!
+        assert!(opener.open(b"aad-1", &c1).is_err());
+        assert_eq!(opener.open(b"aad-0", &c0).unwrap(), b"frame-zero");
+        assert_eq!(opener.open(b"aad-1", &c1).unwrap(), b"frame-one");
+        // Replaying c1 now fails because counter advanced to 2!
+        assert!(opener.open(b"aad-1", &c1).is_err());
     }
 
     #[test]
-    fn gzip_roundtrip() {
-        let data = b"hello world ".repeat(128);
-        let compressed = gzip_compress(&data).unwrap();
-        assert!(compressed.len() < data.len());
-        let decompressed = gzip_decompress(&compressed).unwrap();
-        assert_eq!(decompressed, data);
+    fn e2e_session_cipher_prevents_replay_and_aad_transplantation() {
+        let a = EphemeralX25519::generate().unwrap();
+        let b = EphemeralX25519::generate().unwrap();
+        let ap = a.public_key();
+        let bp = b.public_key();
+        let shared_a = a.diffie_hellman(&bp).unwrap();
+        let shared_b = b.diffie_hellman(&ap).unwrap();
+        let psk = derive_psk("fleet-secret").unwrap();
+
+        let ctrl_e2e =
+            E2eSessionCipher::from_shared_secret(&shared_a, &psk, "a1b2c3d4e5", true).unwrap();
+        let node_e2e =
+            E2eSessionCipher::from_shared_secret(&shared_b, &psk, "a1b2c3d4e5", false).unwrap();
+
+        let aad = b"CTRL->a1b2c3d4e5:SHELL_CMD";
+        let pkt1 = ctrl_e2e.seal(aad, b"id && uname -a").unwrap();
+        let pkt2 = ctrl_e2e.seal(aad, b"ls -la").unwrap();
+
+        // Out-of-order delivery across async tasks works within sliding window:
+        assert_eq!(node_e2e.open(aad, &pkt2).unwrap(), b"ls -la");
+        assert_eq!(node_e2e.open(aad, &pkt1).unwrap(), b"id && uname -a");
+
+        // Replay of pkt1 or pkt2 is strictly rejected!
+        assert!(matches!(
+            node_e2e.open(aad, &pkt1),
+            Err(CryptoError::ReplayDetected)
+        ));
+        assert!(matches!(
+            node_e2e.open(aad, &pkt2),
+            Err(CryptoError::ReplayDetected)
+        ));
+
+        // Compromised relay modifying target node AAD fails AEAD tag check!
+        let pkt3 = ctrl_e2e.seal(aad, b"whoami").unwrap();
+        assert!(node_e2e
+            .open(b"CTRL->9999999999:SHELL_CMD", &pkt3)
+            .is_err());
     }
 
     #[test]
-    fn preauth_token_is_ascii_hex_prefix() {
-        // MD5("") = d41d8cd98f00b204e9800998ecf8427e -> first 16 chars: d41d8cd98f00b204
-        assert_eq!(&derive_preauth_token(""), b"d41d8cd98f00b204");
-        // MD5("secret") = 5ebe2294ecd0e0f08eab7690d2a6ee69 -> first 16 chars: 5ebe2294ecd0e0f0
-        assert_eq!(&derive_preauth_token("secret"), b"5ebe2294ecd0e0f0");
+    fn adaptive_lz4_skips_small_and_incompressible_and_blocks_bombs() {
+        // Small frame (<128B) stays uncompressed (tag 0x00)
+        let small = b"short-control-msg";
+        let c_small = compress_adaptive(small).unwrap();
+        assert_eq!(c_small[0], 0x00);
+        assert_eq!(decompress_adaptive(&c_small).unwrap(), small);
+
+        // Repetitive large payload compresses with LZ4 (tag 0x01)
+        let text = b"undertow-high-speed-lz4-payload-".repeat(128);
+        let c_text = compress_adaptive(&text).unwrap();
+        assert_eq!(c_text[0], 0x01);
+        assert!(c_text.len() < text.len() / 4);
+        assert_eq!(decompress_adaptive(&c_text).unwrap(), text);
+
+        // High-entropy random block does NOT expand (falls back to tag 0x00)
+        let mut random_block = vec![0u8; 4096];
+        fill_random(&mut random_block).unwrap();
+        let c_rand = compress_adaptive(&random_block).unwrap();
+        assert_eq!(c_rand[0], 0x00);
+        assert_eq!(c_rand.len(), 1 + random_block.len());
+        assert_eq!(decompress_adaptive(&c_rand).unwrap(), random_block);
+
+        // Forged 1 GiB LZ4 decompression bomb header is rejected BEFORE allocation!
+        let mut bomb = vec![0x01];
+        bomb.extend_from_slice(&(1024u32 * 1024 * 1024).to_le_bytes());
+        bomb.extend_from_slice(&[0u8; 8]);
+        assert!(matches!(
+            decompress_adaptive_with_limit(&bomb, 1024 * 1024),
+            Err(CryptoError::DecompressedTooLarge { .. })
+        ));
     }
 }
