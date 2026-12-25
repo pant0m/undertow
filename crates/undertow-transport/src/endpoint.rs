@@ -6,6 +6,7 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 
 use crate::channel::{spawn_frame_channel_with_mode, FrameReader, FrameSender};
+use crate::listener::configure_tcp_stream;
 use crate::preauth::{active_preauth, passive_preauth};
 use crate::proxy::{dial_via_http_connect, dial_via_socks5};
 use crate::tls::{
@@ -156,6 +157,7 @@ impl EndpointConfig {
         tcp: TcpStream,
         client_tls: Option<Arc<ClientConfig>>,
     ) -> Result<BoxStream, TransportError> {
+        configure_tcp_stream(&tcp);
         let mut stream: BoxStream = if self.tls_enable {
             let cfg = match client_tls {
                 Some(c) => c,
@@ -177,6 +179,7 @@ impl EndpointConfig {
         tcp: TcpStream,
         server_tls: Option<Arc<ServerConfig>>,
     ) -> Result<BoxStream, TransportError> {
+        configure_tcp_stream(&tcp);
         let mut stream: BoxStream = if self.tls_enable {
             let cfg = match server_tls {
                 Some(c) => c,

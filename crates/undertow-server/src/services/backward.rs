@@ -209,10 +209,7 @@ pub(crate) fn handle_backward_start(
         } else {
             sender_uuid
         };
-        let Some(route) = inner.route_for(&node_uuid) else {
-            return;
-        };
-        let Some(tx) = inner.upstream() else {
+        let Some((route, tx)) = inner.route_and_sender(&node_uuid) else {
             return;
         };
 

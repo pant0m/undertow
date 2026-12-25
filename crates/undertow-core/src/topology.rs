@@ -44,6 +44,7 @@ pub struct Topology {
     nodes: BTreeMap<usize, NodeRecord>,
     uuid_to_id: HashMap<String, usize>,
     routes: HashMap<String, String>,
+    root_ancestors: HashMap<String, String>,
     history: HashMap<String, usize>,
     history_meta: HashMap<String, (String, String, String)>,
 }
@@ -286,18 +287,22 @@ impl Topology {
         }
 
         let mut new_routes = HashMap::with_capacity(self.nodes.len());
+        let mut new_roots = HashMap::with_capacity(self.nodes.len());
         for (&id_num, node) in &self.nodes {
             if node.parent_uuid == CONTROLLER_UUID {
                 new_routes.insert(node.uuid.clone(), String::new());
+                new_roots.insert(node.uuid.clone(), node.uuid.clone());
                 continue;
             }
 
             let mut hops = Vec::new();
             let mut cursor_id = id_num;
+            let mut root_ancestor: Option<String> = None;
             let mut valid = true;
             let max_hops = self.nodes.len();
             while let Some(cur) = self.nodes.get(&cursor_id) {
                 if cur.parent_uuid == CONTROLLER_UUID {
+                    root_ancestor = Some(cur.uuid.clone());
                     break;
                 }
                 if hops.len() >= max_hops {
@@ -315,15 +320,32 @@ impl Topology {
             }
 
             if valid {
-                hops.reverse();
-                new_routes.insert(node.uuid.clone(), hops.join(":"));
+                if let Some(root_uuid) = root_ancestor {
+                    hops.reverse();
+                    new_routes.insert(node.uuid.clone(), hops.join(":"));
+                    new_roots.insert(node.uuid.clone(), root_uuid);
+                }
             }
         }
         self.routes = new_routes;
+        self.root_ancestors = new_roots;
     }
 
     pub fn get_route(&self, uuid: &str) -> Option<&str> {
         self.routes.get(uuid).map(String::as_str)
+    }
+
+    /// Returns the direct root ancestor UUID (`parent_uuid == CONTROLLER_UUID`) for `uuid`.
+    pub fn root_for(&self, uuid: &str) -> Option<&str> {
+        self.root_ancestors.get(uuid).map(String::as_str)
+    }
+
+    /// Returns `(route, root_uuid)` for `uuid` in `O(1)` time.
+    pub fn route_and_root(&self, uuid: &str) -> Option<(&str, &str)> {
+        Some((
+            self.routes.get(uuid)?.as_str(),
+            self.root_ancestors.get(uuid)?.as_str(),
+        ))
     }
 
     /// Renders an ASCII/Unicode box-drawing topology tree showing node hierarchy, IP,
@@ -501,5 +523,46 @@ mod tests {
         topo.reonline_node(ids[1], "10.0.0.1:9", ids[2], false);
         assert_eq!(topo.get_route(ids[1]), None);
         assert_eq!(topo.get_route(ids[5]), None);
+    }
+
+    #[test]
+    fn multi_root_forest_routes_and_isolated_cascade_offline() {
+        let mut topo = Topology::new();
+        assert_eq!(topo.add_node("r000000000", "10.1.0.1:1", "", true), Some(0));
+        assert_eq!(topo.add_node("r111111111", "10.2.0.1:1", "", true), Some(1));
+        assert_eq!(topo.add_node("r222222222", "10.3.0.1:1", "", true), Some(2));
+        assert_eq!(
+            topo.add_node("c100000000", "10.2.1.1:1", "r111111111", false),
+            Some(3)
+        );
+        assert_eq!(
+            topo.add_node("g100000000", "10.2.2.1:1", "c100000000", false),
+            Some(4)
+        );
+        assert_eq!(
+            topo.add_node("c200000000", "10.3.1.1:1", "r222222222", false),
+            Some(5)
+        );
+
+        assert_eq!(topo.root_uuids().len(), 3);
+        assert_eq!(topo.route_and_root("r000000000"), Some(("", "r000000000")));
+        assert_eq!(
+            topo.route_and_root("g100000000"),
+            Some(("c100000000:g100000000", "r111111111"))
+        );
+        assert_eq!(
+            topo.route_and_root("c200000000"),
+            Some(("c200000000", "r222222222"))
+        );
+
+        // Dropping root 1 only cascades its own subtree; roots 0 and 2 remain online and routable.
+        let removed = topo.remove_node_cascade("r111111111");
+        assert_eq!(removed.len(), 3);
+        assert_eq!(topo.route_and_root("g100000000"), None);
+        assert_eq!(topo.route_and_root("r000000000"), Some(("", "r000000000")));
+        assert_eq!(
+            topo.route_and_root("c200000000"),
+            Some(("c200000000", "r222222222"))
+        );
     }
 }

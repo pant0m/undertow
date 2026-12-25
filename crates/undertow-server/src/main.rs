@@ -31,9 +31,9 @@ struct CliArgs {
     #[arg(short = 'l', long = "listen")]
     listen: Option<String>,
 
-    /// Active target node address (ip:port)
+    /// Active target node address(es) (ip:port); repeat `-c` to connect multiple roots concurrently
     #[arg(short = 'c', long = "connect")]
-    connect: Option<String>,
+    connect: Vec<String>,
 
     /// SOCKS5 proxy address for active connections (ip:port)
     #[arg(long = "socks5-proxy", default_value = "")]
@@ -162,13 +162,18 @@ async fn main() -> Result<()> {
         &args.http_proxy,
     );
 
-    let mode = match (&args.listen, &args.connect) {
-        (Some(l), None) if proxy == UpstreamProxy::Direct => {
+    let mode = match (&args.listen, args.connect.as_slice()) {
+        (Some(l), []) if proxy == UpstreamProxy::Direct => {
             ControllerMode::Passive { listen: l.clone() }
         }
-        (None, Some(c)) => ControllerMode::Active { connect: c.clone() },
+        (None, [only]) => ControllerMode::Active {
+            connect: only.clone(),
+        },
+        (None, many) if many.len() > 1 => ControllerMode::ActiveList {
+            connects: many.to_vec(),
+        },
         _ => anyhow::bail!(
-            "specify either -l/--listen <port|ip:port> (without proxy) or -c/--connect <ip:port>"
+            "specify either -l/--listen <port|ip:port> (without proxy) or one or more -c/--connect <ip:port>"
         ),
     };
 

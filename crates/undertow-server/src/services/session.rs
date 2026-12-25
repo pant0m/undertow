@@ -392,7 +392,7 @@ fn deliver_event(tx: mpsc::Sender<SessionEvent>, ev: SessionEvent) {
     }
 }
 
-pub(crate) fn cleanup_sessions_for_node(inner: &Arc<ControllerInner>, node_uuid: &str) {
+pub(crate) fn cleanup_sessions_for_node(inner: &ControllerInner, node_uuid: &str) {
     for kind in [SessionKind::Shell, SessionKind::Ssh] {
         if let Some(tx) = inner.sessions.remove(kind, node_uuid) {
             deliver_event(tx, SessionEvent::Exited);

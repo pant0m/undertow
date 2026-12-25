@@ -253,7 +253,7 @@ pub(crate) async fn upload_file(
         );
     }
 
-    if let Some(tx) = inner.upstream() {
+    if let Some(tx) = inner.sender_for_node(node_uuid) {
         tx.flush()
             .await
             .context("tunnel writer flush failed after uploading all slices")?;
@@ -471,7 +471,7 @@ pub(crate) fn handle_file_stat_res(inner: &Arc<ControllerInner>, node_uuid: &str
 }
 
 pub(crate) fn fail_download_for_node(
-    inner: &Arc<ControllerInner>,
+    inner: &ControllerInner,
     node_uuid: &str,
     reason: &str,
 ) {
@@ -481,11 +481,11 @@ pub(crate) fn fail_download_for_node(
     }
 }
 
-pub(crate) fn handle_file_err(inner: &Arc<ControllerInner>, node_uuid: &str) {
+pub(crate) fn handle_file_err(inner: &ControllerInner, node_uuid: &str) {
     fail_download_for_node(inner, node_uuid, "received FILEERR from node");
 }
 
-pub(crate) fn handle_file_down_res(inner: &Arc<ControllerInner>, node_uuid: &str, ok: u16) {
+pub(crate) fn handle_file_down_res(inner: &ControllerInner, node_uuid: &str, ok: u16) {
     if ok != 1 {
         fail_download_for_node(
             inner,
@@ -495,13 +495,13 @@ pub(crate) fn handle_file_down_res(inner: &Arc<ControllerInner>, node_uuid: &str
     }
 }
 
-pub(crate) fn cleanup_files_for_node(inner: &Arc<ControllerInner>, node_uuid: &str) {
+pub(crate) fn cleanup_files_for_node(inner: &ControllerInner, node_uuid: &str) {
     inner.files.remove_upload(node_uuid);
     inner.acks.cancel(AckKind::UploadStat, node_uuid);
     fail_download_for_node(inner, node_uuid, "node went offline");
 }
 
-pub(crate) fn cleanup_all_files(inner: &Arc<ControllerInner>) {
+pub(crate) fn cleanup_all_files(inner: &ControllerInner) {
     inner.files.clear_uploads();
     for k in inner.files.download_keys() {
         fail_download_for_node(inner, &k, "controller link lost");

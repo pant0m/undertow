@@ -12,6 +12,10 @@ pub mod socks;
 
 /// Stops local controller listeners/bridges tied to `node_uuid` (called on node offline and cleanup).
 pub(crate) async fn cleanup_node_services(inner: &Arc<ControllerInner>, node_uuid: &str) {
+    cleanup_node_services_ref(inner, node_uuid).await;
+}
+
+pub(crate) async fn cleanup_node_services_ref(inner: &ControllerInner, node_uuid: &str) {
     let _ = socks::stop_socks_inner(inner, node_uuid).await;
     let _ = forward::stop_forward_inner(inner, node_uuid, 0).await;
     backward::cleanup_node_backward(inner, node_uuid);

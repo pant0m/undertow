@@ -7,6 +7,7 @@ use undertow_transport::endpoint::{EndpointConfig, UpstreamProxy, WireMode};
 pub enum ControllerMode {
     Passive { listen: String },
     Active { connect: String },
+    ActiveList { connects: Vec<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -43,8 +44,13 @@ impl ControllerConfig {
     pub fn endpoint(&self) -> EndpointConfig {
         let connect_addr = match &self.mode {
             ControllerMode::Active { connect } => Some(connect.as_str()),
+            ControllerMode::ActiveList { connects } => connects.first().map(String::as_str),
             ControllerMode::Passive { .. } => None,
         };
+        self.endpoint_for_target(connect_addr)
+    }
+
+    pub fn endpoint_for_target(&self, connect_addr: Option<&str>) -> EndpointConfig {
         let domain = resolve_tls_domain(&self.domain, connect_addr);
         EndpointConfig {
             wire_mode: self.wire_mode,

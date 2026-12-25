@@ -1,8 +1,9 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::ReadHalf;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -28,14 +29,91 @@ struct RootLink {
     writer_task: JoinHandle<Result<(), TransportError>>,
     node_uuid: String,
     node_ip: String,
+    is_reconnect: bool,
 }
 
 pub(crate) async fn run_root_supervisor(
     inner: Arc<ControllerInner>,
     passive_listener: Option<TcpListener>,
 ) {
+    match inner.config.mode.clone() {
+        ControllerMode::Passive { .. } => {
+            if let Some(listener) = passive_listener {
+                run_passive_multiroot_listener(inner.clone(), listener).await;
+            }
+        }
+        ControllerMode::Active { connect } => {
+            run_active_target_supervisor(inner.clone(), connect).await;
+        }
+        ControllerMode::ActiveList { connects } => {
+            let mut handles = Vec::with_capacity(connects.len());
+            for target in connects {
+                let target_inner = inner.clone();
+                handles.push(tokio::spawn(async move {
+                    run_active_target_supervisor(target_inner, target).await;
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        }
+    }
+
+    inner.roots.disconnect_all();
+    for root_uuid in inner.topology_root_uuids() {
+        inner.clear_root_subtree(&root_uuid).await;
+    }
+    services::cleanup_all_services(&inner).await;
+    inner.mark_shutdown_complete();
+}
+
+async fn run_passive_multiroot_listener(inner: Arc<ControllerInner>, listener: TcpListener) {
     let mut shutdown_rx = inner.subscribe_shutdown();
-    let listener_ref = passive_listener.as_ref();
+    let sem = inner.roots.handshake_semaphore();
+
+    loop {
+        if inner.is_shutdown() {
+            break;
+        }
+        let accepted = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            res = listener.accept() => res,
+        };
+        let (tcp, peer_addr) = match accepted {
+            Ok(v) => v,
+            Err(e) => {
+                debug!(error = %e, "passive root listener accept error");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    _ = shutdown_rx.changed() => break,
+                }
+                continue;
+            }
+        };
+
+        let permit = match sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let conn_inner = inner.clone();
+        tokio::spawn(async move {
+            let hs = handshake_passive_conn(&conn_inner, tcp, peer_addr).await;
+            drop(permit);
+            match hs {
+                Ok(link) => {
+                    let _ = activate_and_serve_root(conn_inner, link, false).await;
+                }
+                Err(e) => {
+                    debug!(%peer_addr, error = %e, "rejected invalid incoming root node candidate");
+                }
+            }
+        });
+    }
+}
+
+async fn run_active_target_supervisor(inner: Arc<ControllerInner>, connect_addr: String) {
+    let mut shutdown_rx = inner.subscribe_shutdown();
     let mut had_previous_link = false;
 
     loop {
@@ -43,72 +121,94 @@ pub(crate) async fn run_root_supervisor(
             break;
         }
 
-        let attempt: Result<RootLink, TransportError> = match &inner.config.mode {
-            ControllerMode::Passive { .. } => {
-                if let Some(l) = listener_ref {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown_rx.changed() => break,
-                        r = establish_passive_link(&inner, l) => r,
-                    }
-                } else {
-                    Err(TransportError::ChannelClosed)
-                }
-            }
-            ControllerMode::Active { connect } => {
-                let res = tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    r = establish_active_link(&inner, connect) => r,
-                };
-                match res {
-                    Ok(link) => Ok(link),
-                    Err(e) => {
-                        debug!(error = %e, "active root connect attempt failed");
-                        let dur = if had_previous_link {
-                            Duration::from_secs(inner.config.reconnect_interval_secs.max(1))
-                        } else {
-                            Duration::from_millis(300)
-                        };
-                        tokio::select! {
-                            _ = tokio::time::sleep(dur) => {}
-                            _ = shutdown_rx.changed() => break,
-                        }
-                        continue;
-                    }
-                }
-            }
+        let attempt = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            r = establish_active_link(&inner, &connect_addr) => r,
         };
 
-        let RootLink {
-            mut reader,
-            tx,
-            writer_task,
-            node_uuid,
-            node_ip,
-        } = match attempt {
+        let link = match attempt {
             Ok(v) => v,
             Err(e) => {
-                warn!(error = %e, "root link establishment failed");
+                debug!(target = %connect_addr, error = %e, "active root connect attempt failed");
+                let dur = if had_previous_link {
+                    Duration::from_secs(inner.config.reconnect_interval_secs.max(1))
+                } else {
+                    Duration::from_millis(300)
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = tokio::time::sleep(dur) => {}
                     _ = shutdown_rx.changed() => break,
                 }
                 continue;
             }
         };
 
-        let id_num = inner.upsert_root_node(&node_uuid, &node_ip);
-        inner.register_root_link(&tx, &node_uuid);
-        inner.notify_event(ControllerEvent::RootOnline {
-            uuid: node_uuid.clone(),
-            id_num,
-            reconnect: had_previous_link,
-        });
-        info!(uuid = %node_uuid, id_num, reconnect = had_previous_link, "root link established");
+        let was_prev = had_previous_link;
         had_previous_link = true;
+        activate_and_serve_root(inner.clone(), link, was_prev).await;
 
-        let mut link_drop_rx = inner.subscribe_link_drop();
+        if inner.is_shutdown() || !inner.config.root_reconnect {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+            _ = shutdown_rx.changed() => break,
+        }
+    }
+}
+
+/// Atomically installs a handshaken root connection (preempting any stale zombie socket for the
+/// same `node_uuid`), pumps inbound frames until disconnect, and isolates teardown strictly to
+/// this root's subtree.
+async fn activate_and_serve_root(
+    inner: Arc<ControllerInner>,
+    link: RootLink,
+    had_previous_link: bool,
+) -> bool {
+    let RootLink {
+        mut reader,
+        tx,
+        writer_task,
+        node_uuid,
+        node_ip,
+        is_reconnect,
+    } = link;
+
+    // If a half-open zombie TCP connection still exists for `node_uuid` (e.g. NAT rebind),
+    // preempt it first and tear down only its orphaned subtree services before re-registering.
+    let preempted = inner.roots.preempt(&node_uuid).is_some();
+    if preempted {
+        inner.clear_root_subtree(&node_uuid).await;
+    }
+
+    let conn_id = inner.roots.next_conn_id();
+    inner
+        .roots
+        .install(node_uuid.clone(), conn_id, tx.clone(), writer_task.abort_handle());
+    let id_num = inner.upsert_root_node(&node_uuid, &node_ip);
+    inner.mark_root_online();
+
+    let reconnect_flag = is_reconnect || had_previous_link || preempted;
+    inner.notify_event(ControllerEvent::RootOnline {
+        uuid: node_uuid.clone(),
+        id_num,
+        reconnect: reconnect_flag,
+    });
+    info!(
+        uuid = %node_uuid,
+        id_num,
+        conn_id,
+        reconnect = reconnect_flag,
+        "root link established"
+    );
+
+    let reader_inner = inner.clone();
+    let reader_uuid = node_uuid.clone();
+    let reader_tx = tx.clone();
+    let reader_task = tokio::spawn(async move {
+        let mut shutdown_rx = reader_inner.subscribe_shutdown();
+        let mut link_drop_rx = reader_inner.subscribe_link_drop();
         loop {
             tokio::select! {
                 biased;
@@ -117,55 +217,60 @@ pub(crate) async fn run_root_supervisor(
                 frame = reader.read_frame() => {
                     match frame {
                         Ok(InboundFrame::Local { header, message }) => {
-                            dispatcher::handle_inbound(inner.clone(), header, message).await;
+                            dispatcher::handle_inbound(reader_inner.clone(), header, message).await;
                         }
                         Ok(InboundFrame::Forward { .. }) => {}
                         Err(e) => {
-                            debug!(error = %e, "controller upstream reader terminated");
+                            debug!(uuid = %reader_uuid, error = %e, "controller root reader terminated");
                             break;
                         }
                     }
                 }
             }
-            if inner.is_shutdown() {
+            if reader_inner.is_shutdown() {
                 break;
             }
         }
-
         writer_task.abort();
-        tx.abort_writer();
-        inner.clear_root_link(&node_uuid);
-        services::cleanup_all_services(&inner).await;
+        reader_tx.abort_writer();
+    });
+
+    inner
+        .roots
+        .attach_reader_abort(&node_uuid, conn_id, reader_task.abort_handle());
+    let _ = reader_task.await;
+
+    // Only clean up topology and subtree services if this `conn_id` was NOT superseded by a newer
+    // reconnect of the same `node_uuid`.
+    if let Some((_, now_empty)) = inner.roots.remove_if_conn(&node_uuid, conn_id) {
+        if now_empty {
+            inner.set_root_online_state(false);
+        }
+        inner.clear_root_subtree(&node_uuid).await;
         inner.notify_event(ControllerEvent::RootOffline {
             uuid: Some(node_uuid.clone()),
         });
-        warn!(uuid = %node_uuid, "root link dropped");
+        warn!(uuid = %node_uuid, conn_id, "root link dropped");
 
-        if inner.is_shutdown() || !inner.config.root_reconnect {
-            break;
+        if now_empty
+            && !inner.config.root_reconnect
+            && matches!(inner.config.mode, ControllerMode::Passive { .. })
+        {
+            inner.request_shutdown();
         }
-        if matches!(inner.config.mode, ControllerMode::Active { .. }) {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
-                _ = shutdown_rx.changed() => break,
-            }
-        }
+        true
+    } else {
+        false
     }
-
-    inner.clear_root_link("");
-    services::cleanup_all_services(&inner).await;
-    inner.mark_shutdown_complete();
 }
 
 async fn establish_active_link(
     inner: &Arc<ControllerInner>,
     connect_addr: &str,
 ) -> Result<RootLink, TransportError> {
+    let ep = inner.config.endpoint_for_target(Some(connect_addr));
     timeout(ROOT_HANDSHAKE_TIMEOUT, async {
-        let (mut reader, tx, writer_task) = inner
-            .endpoint
-            .connect(connect_addr, CONTROLLER_UUID, None)
-            .await?;
+        let (mut reader, tx, writer_task) = ep.connect(connect_addr, CONTROLLER_UUID, None).await?;
 
         let hi_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::HI, TEMP_ROUTE)?;
         let hi_msg = Message::Hi {
@@ -220,86 +325,78 @@ async fn establish_active_link(
             writer_task,
             node_uuid,
             node_ip: connect_addr.to_string(),
+            is_reconnect: is_reconnect != 0,
         })
     })
     .await
     .map_err(|_| TransportError::Timeout)?
 }
 
-async fn establish_passive_link(
+async fn handshake_passive_conn(
     inner: &Arc<ControllerInner>,
-    listener: &TcpListener,
+    tcp: TcpStream,
+    peer_addr: SocketAddr,
 ) -> Result<RootLink, TransportError> {
-    loop {
-        let (tcp, peer_addr) = listener.accept().await?;
-        let attempt = timeout(ROOT_HANDSHAKE_TIMEOUT, async {
-            let (mut reader, tx, writer_task) =
-                inner.endpoint.accept(tcp, CONTROLLER_UUID, None).await?;
+    timeout(ROOT_HANDSHAKE_TIMEOUT, async {
+        let (mut reader, tx, writer_task) =
+            inner.endpoint.accept(tcp, CONTROLLER_UUID, None).await?;
 
-            let (is_reconnect, hi_uuid, hi_sender) = match reader.read_frame().await? {
-                InboundFrame::Local {
-                    header,
-                    message:
-                        Message::Hi {
-                            greeting,
-                            uuid,
-                            is_admin: 0,
-                            is_reconnect,
-                        },
-                } if greeting == HI_GREETING_ACTIVE => (is_reconnect, uuid, header.sender),
-                _ => {
-                    writer_task.abort();
-                    tx.abort_writer();
-                    return Err(invalid_root("incoming node did not send valid active HI"));
-                }
-            };
-
-            let hi_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::HI, TEMP_ROUTE)?;
-            let hi_msg = Message::Hi {
-                greeting: HI_GREETING_PASSIVE.to_string(),
-                uuid: CONTROLLER_UUID.to_string(),
-                is_admin: 1,
-                is_reconnect: 0,
-            };
-            tx.send_message(hi_hdr, &hi_msg).await?;
-
-            let node_uuid = if is_reconnect == 0 {
-                let new_id = generate_node_uuid();
-                let u_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::UUID, TEMP_ROUTE)?;
-                tx.send_message(
-                    u_hdr,
-                    &Message::Uuid {
-                        uuid: new_id.clone(),
+        let (is_reconnect, hi_uuid, hi_sender) = match reader.read_frame().await? {
+            InboundFrame::Local {
+                header,
+                message:
+                    Message::Hi {
+                        greeting,
+                        uuid,
+                        is_admin: 0,
+                        is_reconnect,
                     },
-                )
-                .await?;
-                new_id
-            } else if hi_uuid.len() == 10 && hi_uuid != TEMP_UUID {
-                hi_uuid
-            } else {
-                hi_sender
-            };
-
-            reader.set_local_uuid(CONTROLLER_UUID);
-            Ok(RootLink {
-                reader,
-                tx,
-                writer_task,
-                node_uuid,
-                node_ip: peer_addr.to_string(),
-            })
-        })
-        .await;
-
-        match attempt {
-            Ok(Ok(link)) => return Ok(link),
-            Ok(Err(e)) => {
-                debug!(error = %e, "rejected invalid incoming root node candidate");
-                continue;
+            } if greeting == HI_GREETING_ACTIVE => (is_reconnect, uuid, header.sender),
+            _ => {
+                writer_task.abort();
+                tx.abort_writer();
+                return Err(invalid_root("incoming node did not send valid active HI"));
             }
-            Err(_) => continue,
-        }
-    }
+        };
+
+        let hi_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::HI, TEMP_ROUTE)?;
+        let hi_msg = Message::Hi {
+            greeting: HI_GREETING_PASSIVE.to_string(),
+            uuid: CONTROLLER_UUID.to_string(),
+            is_admin: 1,
+            is_reconnect: 0,
+        };
+        tx.send_message(hi_hdr, &hi_msg).await?;
+
+        let node_uuid = if is_reconnect == 0 {
+            let new_id = generate_node_uuid();
+            let u_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::UUID, TEMP_ROUTE)?;
+            tx.send_message(
+                u_hdr,
+                &Message::Uuid {
+                    uuid: new_id.clone(),
+                },
+            )
+            .await?;
+            new_id
+        } else if hi_uuid.len() == 10 && hi_uuid != TEMP_UUID {
+            hi_uuid
+        } else {
+            hi_sender
+        };
+
+        reader.set_local_uuid(CONTROLLER_UUID);
+        Ok(RootLink {
+            reader,
+            tx,
+            writer_task,
+            node_uuid,
+            node_ip: peer_addr.to_string(),
+            is_reconnect: is_reconnect != 0,
+        })
+    })
+    .await
+    .map_err(|_| TransportError::Timeout)?
 }
 
 fn invalid_root(msg: &str) -> TransportError {

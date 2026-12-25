@@ -166,8 +166,7 @@ pub(crate) async fn start_forward(
                 seqs.lock().unwrap().insert(seq);
                 metrics.on_open();
 
-                let route = inner.route_for(&node_uuid).unwrap_or_default();
-                let started = if let Some(tx) = inner.upstream() {
+                let started = if let Some((route, tx)) = inner.route_and_sender(&node_uuid) {
                     let sent = inner
                         .send_to_node(
                             &node_uuid,
@@ -239,7 +238,7 @@ pub(crate) async fn stop_forward(
 }
 
 pub(crate) async fn stop_forward_inner(
-    inner: &Arc<ControllerInner>,
+    inner: &ControllerInner,
     node_uuid: &str,
     choice: usize,
 ) -> anyhow::Result<usize> {

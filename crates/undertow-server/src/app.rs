@@ -16,20 +16,20 @@ use crate::config::{
     BackwardServiceInfo, ControllerConfig, ControllerEvent, ControllerMode, ForwardServiceInfo,
     NodeStatusReport, SocksServiceInfo,
 };
+use crate::roots::RootLinkRegistry;
 use crate::services::backward::{self, BackwardRegistry};
 use crate::services::common::{AckKind, AckRegistry, FinTracker};
 use crate::services::file::{self, ServerFileRegistry};
 use crate::services::forward::{self, ForwardRegistry};
 use crate::services::session::{self, InteractiveSessionHandle, SessionRegistry};
 use crate::services::socks::{self, SocksRegistry};
-use crate::{heartbeat, link};
+use crate::{heartbeat, link, services};
 
 pub(crate) struct ControllerInner {
     pub(crate) config: ControllerConfig,
     pub(crate) endpoint: EndpointConfig,
     topology: RwLock<Topology>,
-    upstream_tx: RwLock<Option<FrameSender>>,
-    root_uuid: RwLock<Option<String>>,
+    pub(crate) roots: RootLinkRegistry,
     root_online_tx: watch::Sender<bool>,
     ready_tx: watch::Sender<bool>,
     epoch_tx: watch::Sender<u64>,
@@ -74,20 +74,19 @@ impl ControllerInner {
         self.link_drop_tx.subscribe()
     }
 
+    pub(crate) fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.link_drop_tx.send_modify(|g| *g += 1);
+        self.roots.disconnect_all();
+        self.bump_epoch();
+    }
+
     pub(crate) fn mark_shutdown_complete(&self) {
         let _ = self.shutdown_tx.send_replace(true);
     }
 
     pub(crate) fn notify_event(&self, ev: ControllerEvent) {
         let _ = self.events_tx.send(ev);
-    }
-
-    pub(crate) fn upstream(&self) -> Option<FrameSender> {
-        self.upstream_tx.read().unwrap().clone()
-    }
-
-    pub(crate) fn current_root_uuid(&self) -> Option<String> {
-        self.root_uuid.read().unwrap().clone()
     }
 
     pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
@@ -102,6 +101,10 @@ impl ControllerInner {
         self.topology.read().unwrap().clone()
     }
 
+    pub(crate) fn topology_root_uuids(&self) -> Vec<String> {
+        self.topology.read().unwrap().root_uuids()
+    }
+
     pub(crate) fn topology_node_uuids(&self) -> Vec<String> {
         self.topology
             .read()
@@ -112,9 +115,8 @@ impl ControllerInner {
     }
 
     pub(crate) fn ensure_node_online(&self, node_uuid: &str) -> anyhow::Result<()> {
-        let topo = self.topology.read().unwrap();
         anyhow::ensure!(
-            topo.node_by_uuid(node_uuid).is_some() && topo.get_route(node_uuid).is_some(),
+            self.route_and_sender(node_uuid).is_some(),
             "node {node_uuid} is not online"
         );
         Ok(())
@@ -126,6 +128,21 @@ impl ControllerInner {
             .unwrap()
             .get_route(node_uuid)
             .map(str::to_string)
+    }
+
+    /// Resolves `(route, root_sender)` for `node_uuid` across the multi-root forest.
+    pub(crate) fn route_and_sender(&self, node_uuid: &str) -> Option<(String, FrameSender)> {
+        let (route, root_uuid) = {
+            let topo = self.topology.read().unwrap();
+            let (r, root) = topo.route_and_root(node_uuid)?;
+            (r.to_string(), root.to_string())
+        };
+        let tx = self.roots.sender_for(&root_uuid)?;
+        Some((route, tx))
+    }
+
+    pub(crate) fn sender_for_node(&self, node_uuid: &str) -> Option<FrameSender> {
+        self.route_and_sender(node_uuid).map(|(_, tx)| tx)
     }
 
     pub(crate) fn node_uuid_by_id(&self, id_num: usize) -> Option<String> {
@@ -187,33 +204,40 @@ impl ControllerInner {
     }
 
     pub(crate) async fn send_to_node(&self, node_uuid: &str, msg: &Message) -> anyhow::Result<()> {
-        let tx = self
-            .upstream()
-            .ok_or_else(|| anyhow::anyhow!("root link to node is offline"))?;
-        let route = self
-            .route_for(node_uuid)
-            .ok_or_else(|| anyhow::anyhow!("node {node_uuid} is not in topology"))?;
+        let (route, tx) = self.route_and_sender(node_uuid).ok_or_else(|| {
+            if self.roots.is_empty() {
+                anyhow::anyhow!("root link to node is offline")
+            } else {
+                anyhow::anyhow!("node {node_uuid} is not in topology")
+            }
+        })?;
         let hdr = Header::new(CONTROLLER_UUID, node_uuid, msg.message_type(), route)?;
         tx.send_message(hdr, msg).await?;
         Ok(())
     }
 
-    pub(crate) fn register_root_link(&self, tx: &FrameSender, root_uuid: &str) {
-        *self.upstream_tx.write().unwrap() = Some(tx.clone());
-        *self.root_uuid.write().unwrap() = Some(root_uuid.to_string());
+    pub(crate) fn mark_root_online(&self) {
         let _ = self.ready_tx.send_replace(true);
         let _ = self.root_online_tx.send_replace(true);
         self.bump_epoch();
     }
 
-    pub(crate) fn clear_root_link(&self, root_uuid: &str) {
-        *self.upstream_tx.write().unwrap() = None;
-        let _ = self.root_online_tx.send_replace(false);
+    pub(crate) fn set_root_online_state(&self, online: bool) {
+        let _ = self.root_online_tx.send_replace(online);
+        self.bump_epoch();
+    }
+
+    /// Removes `root_uuid` and its descendants from topology and cleans up ONLY local services
+    /// bound to nodes in that subtree, leaving all other root devices and their tunnels intact.
+    pub(crate) async fn clear_root_subtree(&self, root_uuid: &str) {
+        if root_uuid.is_empty() {
+            return;
+        }
         let removed = self.remove_node_cascade(root_uuid);
         for (id_num, uuid) in removed {
+            services::cleanup_node_services_ref(self, &uuid).await;
             self.notify_event(ControllerEvent::NodeOffline { id_num, uuid });
         }
-        *self.root_uuid.write().unwrap() = None;
         self.bump_epoch();
     }
 
@@ -263,7 +287,7 @@ impl Controller {
                 let addr = l.local_addr()?;
                 (Some(l), Some(addr))
             }
-            ControllerMode::Active { .. } => (None, None),
+            ControllerMode::Active { .. } | ControllerMode::ActiveList { .. } => (None, None),
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -277,8 +301,7 @@ impl Controller {
             config,
             endpoint,
             topology: RwLock::new(Topology::new()),
-            upstream_tx: RwLock::new(None),
-            root_uuid: RwLock::new(None),
+            roots: RootLinkRegistry::default(),
             root_online_tx,
             ready_tx,
             epoch_tx,
@@ -325,11 +348,19 @@ impl Controller {
     }
 
     pub fn is_root_online(&self) -> bool {
-        *self.inner.root_online_tx.borrow()
+        !self.inner.roots.is_empty()
     }
 
     pub fn root_uuid(&self) -> Option<String> {
-        self.inner.current_root_uuid()
+        self.inner.roots.first_root_uuid()
+    }
+
+    pub fn root_uuids(&self) -> Vec<String> {
+        self.inner.roots.active_root_uuids()
+    }
+
+    pub fn root_count(&self) -> usize {
+        self.inner.roots.count()
     }
 
     pub fn topology_snapshot(&self) -> Topology {
@@ -692,18 +723,15 @@ impl Controller {
 
     pub fn force_disconnect_root(&self) {
         self.inner.link_drop_tx.send_modify(|g| *g += 1);
-        if let Some(tx) = self.inner.upstream() {
-            tx.abort_writer();
-        }
+        self.inner.roots.disconnect_all();
+    }
+
+    pub fn force_disconnect_root_uuid(&self, root_uuid: &str) -> bool {
+        self.inner.roots.disconnect_root(root_uuid)
     }
 
     pub fn shutdown(&self) {
-        let _ = self.inner.shutdown_tx.send(true);
-        self.inner.link_drop_tx.send_modify(|g| *g += 1);
-        if let Some(tx) = self.inner.upstream() {
-            tx.abort_writer();
-        }
-        self.inner.bump_epoch();
+        self.inner.request_shutdown();
     }
 
     pub async fn wait_stopped(&self, timeout_dur: Duration) -> bool {

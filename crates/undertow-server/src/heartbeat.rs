@@ -20,7 +20,7 @@ pub(crate) fn spawn_heartbeat_if_enabled(inner: Arc<ControllerInner>) {
                     if inner.is_shutdown() {
                         break;
                     }
-                    if let Some(uuid) = inner.current_root_uuid() {
+                    for uuid in inner.roots.active_root_uuids() {
                         let _ = inner.send_to_node(&uuid, &Message::Heartbeat { ping: 1 }).await;
                     }
                 }

@@ -4,6 +4,7 @@ pub(crate) mod dispatcher;
 pub(crate) mod heartbeat;
 pub(crate) mod link;
 pub mod repl;
+pub(crate) mod roots;
 pub(crate) mod services;
 
 pub use app::Controller;

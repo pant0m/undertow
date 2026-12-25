@@ -25,10 +25,6 @@ const SOCKS5_GENERAL_ERROR: [u8; 10] = socks5::encode_reply_unspecified(REP_GENE
 const SOCKS5_OK_UNSPECIFIED: [u8; 10] = socks5::encode_reply_unspecified(REP_SUCCEEDED);
 
 pub async fn handle_socks_start(ctx: Arc<NodeContext>, username: String, password: String) {
-    if ctx.socks_tcp_mux.active_count() > 0 {
-        let _ = ctx.send_to_controller(&Message::SocksReady { ok: 0 }).await;
-        return;
-    }
     ctx.socks.reset_with_credentials(username, password);
     ctx.socks_tcp_mux.clear_all();
     let _ = ctx.send_to_controller(&Message::SocksReady { ok: 1 }).await;

@@ -217,8 +217,7 @@ pub(crate) async fn start_socks(
                 inner.socks.bind_seq(seq, node_uuid.clone(), local_ip);
                 metrics.on_open();
 
-                let route = inner.route_for(&node_uuid).unwrap_or_default();
-                let Some(tx) = inner.upstream() else {
+                let Some((route, tx)) = inner.route_and_sender(&node_uuid) else {
                     inner.socks_tcp_mux.remove(seq);
                     inner.fin_tracker.bridge_exit_claim_fin(seq);
                     metrics.on_close();
@@ -274,7 +273,7 @@ pub(crate) async fn stop_socks(
 }
 
 pub(crate) async fn stop_socks_inner(
-    inner: &Arc<ControllerInner>,
+    inner: &ControllerInner,
     node_uuid: &str,
 ) -> anyhow::Result<bool> {
     let Some(mut entry) = inner.socks.remove_service(node_uuid) else {

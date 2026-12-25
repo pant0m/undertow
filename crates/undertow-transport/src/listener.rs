@@ -2,7 +2,7 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, timeout_at, Instant};
@@ -14,6 +14,18 @@ use crate::preauth::ct_eq_token;
 pub const REUSE_PREAUTH_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
 const PREAUTH_FRAGMENT_COALESCE_TIMEOUT: Duration = Duration::from_millis(80);
 pub const FALLBACK_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Applies `TCP_NODELAY` and kernel TCP keepalive probes so silent NAT/WAN drops on long-lived
+/// device connections are detected and cleaned up automatically.
+pub fn configure_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let ka = TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    let _ = SockRef::from(stream).set_tcp_keepalive(&ka);
+}
 
 pub fn resolve_socket_addr(spec: &str) -> io::Result<SocketAddr> {
     if let Ok(sa) = spec.parse::<SocketAddr>() {
