@@ -314,7 +314,7 @@ fn enforces_production_module_size_guardrails() {
 }
 
 #[test]
-fn enforces_wire_message_type_bijection_0_through_53() {
+fn enforces_wire_message_type_bijection_0_through_57() {
     use undertow_protocol::msg_type::*;
     let ids = [
         HI,
@@ -371,8 +371,12 @@ fn enforces_wire_message_type_bijection_0_through_53() {
         UPSTREAM_REONLINE,
         SHUTDOWN,
         HEARTBEAT,
+        HEARTBEAT_ACK,
+        E2E_KEY_ANNOUNCE,
+        E2E_KEY_ESTABLISH,
+        SHELL_RESIZE,
     ];
-    assert_eq!(ids.len(), 54);
+    assert_eq!(ids.len(), 58);
     for (expected, &actual) in ids.iter().enumerate() {
         assert_eq!(
             actual, expected as u16,

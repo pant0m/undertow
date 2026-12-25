@@ -1,22 +1,30 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
 use undertow_crypto::{
-    aes_decrypt, aes_encrypt, gzip_compress, gzip_decompress, CryptoError, AES_KEY_LEN,
+    chacha_open_random_nonce, chacha_seal_random_nonce, compress_adaptive, decompress_adaptive,
+    CryptoError, AEAD_KEY_LEN,
 };
 
+pub mod keyring;
 pub mod socks5;
+
+pub use keyring::{always_uses_bootstrap_envelope, is_bootstrap_envelope_allowed, E2eKeyring};
 
 pub const NODE_ID_LEN: usize = 10;
 pub const FIXED_HEADER_PREFIX_LEN: usize = NODE_ID_LEN + NODE_ID_LEN + 2 + 4; // sender(10) + accepter(10) + msg_type(2) + route_len(4)
+pub const HEADER_AAD_LEN: usize = NODE_ID_LEN + NODE_ID_LEN + 2;
 pub const MAX_ROUTE_LEN: usize = 64 * 1024;
 pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
 
-pub const CONTROLLER_UUID: &str = "IAMADMINXD";
-pub const TEMP_UUID: &str = "IAMNEWHERE";
-pub const TEMP_ROUTE: &str = "THEREISNOROUTE";
-/// Handshake greeting strings exchanged in `HI` frames.
-pub const HI_GREETING_ACTIVE: &str = "Shhh...";
-pub const HI_GREETING_PASSIVE: &str = "Keep slient";
+pub const ENVELOPE_BOOTSTRAP_PSK: u8 = 0x01;
+pub const ENVELOPE_E2E_SESSION: u8 = 0x02;
+
+pub const CONTROLLER_UUID: &str = "ctrl000000";
+pub const TEMP_UUID: &str = "init000000";
+pub const TEMP_ROUTE: &str = "";
+/// Handshake greeting strings exchanged in `HI` frames (inside encrypted transport).
+pub const HI_GREETING_ACTIVE: &str = "ut-v2-hello";
+pub const HI_GREETING_PASSIVE: &str = "ut-v2-ready";
 
 pub mod msg_type {
     pub const HI: u16 = 0;
@@ -73,6 +81,10 @@ pub mod msg_type {
     pub const UPSTREAM_REONLINE: u16 = 51;
     pub const SHUTDOWN: u16 = 52;
     pub const HEARTBEAT: u16 = 53;
+    pub const HEARTBEAT_ACK: u16 = 54;
+    pub const E2E_KEY_ANNOUNCE: u16 = 55;
+    pub const E2E_KEY_ESTABLISH: u16 = 56;
+    pub const SHELL_RESIZE: u16 = 57;
 }
 
 #[derive(Debug, Error)]
@@ -89,6 +101,12 @@ pub enum ProtocolError {
     FieldTooLong(usize),
     #[error("invalid UTF-8 string in protocol field: {0}")]
     InvalidUtf8(#[from] std::string::FromUtf8Error),
+    #[error("unknown payload security envelope tag 0x{0:02x}")]
+    InvalidEnvelopeTag(u8),
+    #[error("missing active E2E session key for peer")]
+    MissingE2eSession,
+    #[error("rejected unauthenticated bootstrap downgrade for message type {0}")]
+    DowngradeRejected(u16),
     #[error("crypto/compression failure: {0}")]
     Crypto(#[from] CryptoError),
 }
@@ -149,6 +167,20 @@ impl Header {
 
     pub fn should_decrypt_for(&self, local_uuid: &str) -> bool {
         self.accepter == TEMP_UUID || local_uuid == CONTROLLER_UUID || local_uuid == self.accepter
+    }
+
+    /// Returns the 22-byte end-to-end invariant AAD (`sender || accepter || message_type`)
+    /// authenticated by AEAD so intermediate relays cannot spoof sender/target IDs or message types.
+    pub fn aad_bytes(&self) -> [u8; HEADER_AAD_LEN] {
+        let mut aad = [0u8; HEADER_AAD_LEN];
+        let s = self.sender.as_bytes();
+        let a = self.accepter.as_bytes();
+        let s_len = s.len().min(NODE_ID_LEN);
+        let a_len = a.len().min(NODE_ID_LEN);
+        aad[..s_len].copy_from_slice(&s[..s_len]);
+        aad[NODE_ID_LEN..NODE_ID_LEN + a_len].copy_from_slice(&a[..a_len]);
+        aad[NODE_ID_LEN * 2..].copy_from_slice(&self.message_type.to_be_bytes());
+        aad
     }
 
     pub fn encode_with_payload_len(
@@ -379,6 +411,22 @@ pub enum Message {
     Heartbeat {
         ping: u16,
     },
+    HeartbeatAck {
+        pong: u16,
+    },
+    E2eKeyAnnounce {
+        node_eph_pub: [u8; 32],
+        node_identity_pub: [u8; 32],
+        signature: Vec<u8>,
+    },
+    E2eKeyEstablish {
+        ctrl_eph_pub: [u8; 32],
+        server_signature: Vec<u8>,
+    },
+    ShellResize {
+        cols: u16,
+        rows: u16,
+    },
     /// Preserves unknown or unsupported message discriminants without crashing framing.
     Unsupported {
         message_type: u16,
@@ -444,6 +492,10 @@ impl Message {
             Self::UpstreamReonline { .. } => UPSTREAM_REONLINE,
             Self::Shutdown { .. } => SHUTDOWN,
             Self::Heartbeat { .. } => HEARTBEAT,
+            Self::HeartbeatAck { .. } => HEARTBEAT_ACK,
+            Self::E2eKeyAnnounce { .. } => E2E_KEY_ANNOUNCE,
+            Self::E2eKeyEstablish { .. } => E2E_KEY_ESTABLISH,
+            Self::ShellResize { .. } => SHELL_RESIZE,
             Self::Unsupported { message_type, .. } => *message_type,
         }
     }
@@ -629,6 +681,27 @@ impl Message {
             Self::UpstreamReonline { ok } => buf.put_u16(*ok),
             Self::Shutdown { ok } => buf.put_u16(*ok),
             Self::Heartbeat { ping } => buf.put_u16(*ping),
+            Self::HeartbeatAck { pong } => buf.put_u16(*pong),
+            Self::E2eKeyAnnounce {
+                node_eph_pub,
+                node_identity_pub,
+                signature,
+            } => {
+                buf.put_slice(node_eph_pub);
+                buf.put_slice(node_identity_pub);
+                put_bytes_u64(&mut buf, signature);
+            }
+            Self::E2eKeyEstablish {
+                ctrl_eph_pub,
+                server_signature,
+            } => {
+                buf.put_slice(ctrl_eph_pub);
+                put_bytes_u64(&mut buf, server_signature);
+            }
+            Self::ShellResize { cols, rows } => {
+                buf.put_u16(*cols);
+                buf.put_u16(*rows);
+            }
             Self::Unsupported { raw, .. } => buf.put_slice(raw),
         }
         Ok(buf.to_vec())
@@ -837,6 +910,38 @@ impl Message {
             HEARTBEAT => Self::Heartbeat {
                 ping: read_u16(&mut src)?,
             },
+            HEARTBEAT_ACK => Self::HeartbeatAck {
+                pong: read_u16(&mut src)?,
+            },
+            E2E_KEY_ANNOUNCE => {
+                ensure_rem(src, 64)?;
+                let mut node_eph_pub = [0u8; 32];
+                let mut node_identity_pub = [0u8; 32];
+                node_eph_pub.copy_from_slice(&src[..32]);
+                node_identity_pub.copy_from_slice(&src[32..64]);
+                src.advance(64);
+                let signature = read_bytes_u64(&mut src)?;
+                Self::E2eKeyAnnounce {
+                    node_eph_pub,
+                    node_identity_pub,
+                    signature,
+                }
+            }
+            E2E_KEY_ESTABLISH => {
+                ensure_rem(src, 32)?;
+                let mut ctrl_eph_pub = [0u8; 32];
+                ctrl_eph_pub.copy_from_slice(&src[..32]);
+                src.advance(32);
+                let server_signature = read_bytes_u64(&mut src)?;
+                Self::E2eKeyEstablish {
+                    ctrl_eph_pub,
+                    server_signature,
+                }
+            }
+            SHELL_RESIZE => Self::ShellResize {
+                cols: read_u16(&mut src)?,
+                rows: read_u16(&mut src)?,
+            },
             other => Self::Unsupported {
                 message_type: other,
                 raw: src.to_vec(),
@@ -858,17 +963,88 @@ pub enum InboundFrame {
     },
 }
 
-/// Encodes a strongly-typed `Message` into a complete wire frame:
-/// `Header || AES-256-GCM(Gzip(MessagePayload))`.
+/// Seals a compressed payload into an authenticated v2 security envelope (`0x02` E2E session if
+/// available for non-bootstrap messages, or `0x01` bootstrap ChaCha20-Poly1305 with header AAD).
+pub fn seal_payload_envelope(
+    header: &Header,
+    compressed: &[u8],
+    bootstrap_key: Option<&[u8; AEAD_KEY_LEN]>,
+    keyring: Option<&E2eKeyring>,
+) -> Result<Vec<u8>, ProtocolError> {
+    let aad = header.aad_bytes();
+    if !always_uses_bootstrap_envelope(header.message_type) {
+        if let Some(cipher) =
+            keyring.and_then(|kr| kr.resolve_for_header(&header.sender, &header.accepter))
+        {
+            let ct = cipher.seal(&aad, compressed)?;
+            let mut out = Vec::with_capacity(1 + ct.len());
+            out.push(ENVELOPE_E2E_SESSION);
+            out.extend_from_slice(&ct);
+            return Ok(out);
+        }
+    }
+
+    let ct = chacha_seal_random_nonce(compressed, &aad, bootstrap_key)?;
+    let mut out = Vec::with_capacity(1 + ct.len());
+    out.push(ENVELOPE_BOOTSTRAP_PSK);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Opens an authenticated v2 security envelope and enforces anti-downgrade once an E2E session
+/// is active for `(header.sender, header.accepter)`.
+pub fn open_payload_envelope(
+    header: &Header,
+    envelope: &[u8],
+    bootstrap_key: Option<&[u8; AEAD_KEY_LEN]>,
+    keyring: Option<&E2eKeyring>,
+) -> Result<Vec<u8>, ProtocolError> {
+    let (&tag, body) = envelope.split_first().ok_or(ProtocolError::UnexpectedEof {
+        needed: 1,
+        remaining: 0,
+    })?;
+    let aad = header.aad_bytes();
+
+    match tag {
+        ENVELOPE_E2E_SESSION => {
+            let cipher = keyring
+                .and_then(|kr| kr.resolve_for_header(&header.sender, &header.accepter))
+                .ok_or(ProtocolError::MissingE2eSession)?;
+            Ok(cipher.open(&aad, body)?)
+        }
+        ENVELOPE_BOOTSTRAP_PSK => {
+            let has_e2e = keyring
+                .and_then(|kr| kr.resolve_for_header(&header.sender, &header.accepter))
+                .is_some();
+            if has_e2e && !is_bootstrap_envelope_allowed(header.message_type) {
+                return Err(ProtocolError::DowngradeRejected(header.message_type));
+            }
+            Ok(chacha_open_random_nonce(body, &aad, bootstrap_key)?)
+        }
+        other => Err(ProtocolError::InvalidEnvelopeTag(other)),
+    }
+}
+
+/// Encodes a strongly-typed `Message` into a complete v2 wire frame:
+/// `Header || Envelope(ChaCha20-Poly1305(AAD=Header, AdaptiveLZ4(MessagePayload)))`.
 pub fn encode_message_frame(
+    header: Header,
+    message: &Message,
+    bootstrap_key: Option<&[u8; AEAD_KEY_LEN]>,
+) -> Result<Bytes, ProtocolError> {
+    encode_message_frame_with_keyring(header, message, bootstrap_key, None)
+}
+
+pub fn encode_message_frame_with_keyring(
     mut header: Header,
     message: &Message,
-    key: Option<&[u8; AES_KEY_LEN]>,
+    bootstrap_key: Option<&[u8; AEAD_KEY_LEN]>,
+    keyring: Option<&E2eKeyring>,
 ) -> Result<Bytes, ProtocolError> {
     header.message_type = message.message_type();
     let plain = message.encode_payload()?;
-    let compressed = gzip_compress(&plain)?;
-    let encrypted = aes_encrypt(&compressed, key)?;
+    let compressed = compress_adaptive(&plain)?;
+    let encrypted = seal_payload_envelope(&header, &compressed, bootstrap_key, keyring)?;
 
     let mut out =
         BytesMut::with_capacity(FIXED_HEADER_PREFIX_LEN + header.route.len() + 8 + encrypted.len());
@@ -877,7 +1053,7 @@ pub fn encode_message_frame(
     Ok(out.freeze())
 }
 
-/// Encodes an already-encrypted transit frame (`is_pass = true`) without re-encrypting the body.
+/// Encodes an already-encrypted transit frame without re-encrypting the body.
 pub fn encode_passthrough_frame(
     header: &Header,
     opaque_payload: &[u8],
@@ -890,11 +1066,20 @@ pub fn encode_passthrough_frame(
     Ok(out.freeze())
 }
 
-/// Decodes a complete wire frame from an in-memory buffer for unit/golden testing.
+/// Decodes a complete wire frame from an in-memory buffer.
 pub fn decode_frame_bytes(
+    frame: &[u8],
+    local_uuid: &str,
+    bootstrap_key: Option<&[u8; AEAD_KEY_LEN]>,
+) -> Result<InboundFrame, ProtocolError> {
+    decode_frame_bytes_with_keyring(frame, local_uuid, bootstrap_key, None)
+}
+
+pub fn decode_frame_bytes_with_keyring(
     mut frame: &[u8],
     local_uuid: &str,
-    key: Option<&[u8; AES_KEY_LEN]>,
+    bootstrap_key: Option<&[u8; AEAD_KEY_LEN]>,
+    keyring: Option<&E2eKeyring>,
 ) -> Result<InboundFrame, ProtocolError> {
     ensure_rem(frame, FIXED_HEADER_PREFIX_LEN)?;
     let sender = String::from_utf8(frame[..NODE_ID_LEN].to_vec())?;
@@ -929,8 +1114,8 @@ pub fn decode_frame_bytes(
     };
 
     if header.should_decrypt_for(local_uuid) {
-        let compressed = aes_decrypt(data, key)?;
-        let plain = gzip_decompress(&compressed)?;
+        let compressed = open_payload_envelope(&header, data, bootstrap_key, keyring)?;
+        let plain = decompress_adaptive(&compressed)?;
         let message = Message::decode_payload(header.message_type, &plain)?;
         Ok(InboundFrame::Local { header, message })
     } else {
@@ -1036,7 +1221,7 @@ fn read_bytes_u64(src: &mut &[u8]) -> Result<Vec<u8>, ProtocolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use undertow_crypto::pad_key;
+    use undertow_crypto::derive_psk;
 
     #[test]
     fn route_pop_matches_multihop_behavior() {
@@ -1058,7 +1243,7 @@ mod tests {
 
     #[test]
     fn all_supported_messages_roundtrip_and_passthrough() {
-        let key = pad_key(b"shared-key").unwrap();
+        let key = derive_psk("shared-key").unwrap();
         let samples = vec![
             Message::Hi {
                 greeting: "hello".into(),
@@ -1229,6 +1414,17 @@ mod tests {
             Message::UpstreamReonline { ok: 1 },
             Message::Shutdown { ok: 1 },
             Message::Heartbeat { ping: 1 },
+            Message::HeartbeatAck { pong: 1 },
+            Message::E2eKeyAnnounce {
+                node_eph_pub: [0x11; 32],
+                node_identity_pub: [0x22; 32],
+                signature: vec![0x33; 64],
+            },
+            Message::E2eKeyEstablish {
+                ctrl_eph_pub: [0x44; 32],
+                server_signature: vec![0x55; 64],
+            },
+            Message::ShellResize { cols: 120, rows: 40 },
         ];
 
         for msg in samples {
