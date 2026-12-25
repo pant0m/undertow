@@ -1,6 +1,6 @@
 CARGO ?= $(shell [ -x "$(HOME)/.cargo/bin/cargo" ] && echo "$(HOME)/.cargo/bin/cargo" || echo cargo)
 
-.PHONY: all build release clippy check-arch test test-unit test-fullstack test-e2e test-stress \
+.PHONY: all build release clippy check-arch test test-unit test-fullstack test-e2e test-stress test-soak \
 	package-client package-client-musl-x86_64 clean
 
 all: build
@@ -31,6 +31,9 @@ test-e2e: release
 
 test-stress: release
 	python3 scripts/stress_and_large_files.py --skip-build
+
+test-soak: release
+	python3 scripts/soak_and_multitier_large_files.py --skip-build
 
 cross-windows-x64:
 	$(CARGO) build --release --target x86_64-pc-windows-gnu -p undertow-server -p undertow-node

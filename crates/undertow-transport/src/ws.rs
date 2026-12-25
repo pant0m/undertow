@@ -142,9 +142,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsByteStream<S> {
                     self.eof = true;
                     return Poll::Ready(Ok(()));
                 }
-                Poll::Ready(Some(Ok(
-                    WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Frame(_),
-                ))) => continue,
+                Poll::Ready(Some(Ok(WsMessage::Ping(_)))) => {
+                    // Flush tungstenite's auto-queued Pong immediately so idle reverse proxies
+                    // (Nginx / Caddy / Cloudflare) never time out waiting for an outbound write.
+                    let _ = Pin::new(&mut self.ws).poll_flush(cx);
+                    continue;
+                }
+                Poll::Ready(Some(Ok(WsMessage::Pong(_) | WsMessage::Frame(_)))) => continue,
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
                 }

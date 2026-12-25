@@ -44,8 +44,16 @@ pub(crate) fn spawn_heartbeat_if_enabled(inner: Arc<ControllerInner>) {
                     if inner.config.heartbeat {
                         let cur_ping = ping_seq;
                         ping_seq = ping_seq.wrapping_add(1).max(1);
-                        for uuid in inner.roots.active_root_uuids() {
-                            let _ = inner.send_to_node(&uuid, &Message::Heartbeat { ping: cur_ping }).await;
+                        let mut targets = inner.roots.active_root_uuids();
+                        for uuid in inner.topology_node_uuids() {
+                            if !targets.contains(&uuid) && inner.security.has_e2e_session(&uuid) {
+                                targets.push(uuid);
+                            }
+                        }
+                        for uuid in targets {
+                            let _ = inner
+                                .send_to_node(&uuid, &Message::Heartbeat { ping: cur_ping })
+                                .await;
                         }
                     }
                 }

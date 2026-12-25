@@ -9,9 +9,9 @@ use undertow_crypto::{
 };
 use undertow_protocol::{
     encode_message_frame_with_keyring, encode_passthrough_frame, is_bootstrap_envelope_allowed,
-    open_bootstrap_envelope, open_payload_envelope, parse_wire_frame_parts, E2eKeyring, Header,
-    InboundFrame, Message, ProtocolError, ENVELOPE_BOOTSTRAP_PSK, MAX_PAYLOAD_LEN, MAX_ROUTE_LEN,
-    NODE_ID_LEN,
+    msg_type, open_bootstrap_envelope, open_payload_envelope, parse_wire_frame_parts, E2eKeyring,
+    Header, InboundFrame, Message, ProtocolError, ENVELOPE_BOOTSTRAP_PSK, MAX_PAYLOAD_LEN,
+    MAX_ROUTE_LEN, NODE_ID_LEN,
 };
 use zeroize::Zeroizing;
 
@@ -19,6 +19,24 @@ use crate::TransportError;
 
 const HOP_AAD: &[u8] = b"ut-v2-hop-frame";
 const MAX_ENCRYPTED_RECORD_LEN: usize = MAX_PAYLOAD_LEN + MAX_ROUTE_LEN + 1024;
+const CTRL_QUEUE_CAPACITY: usize = 64;
+const MAX_CTRL_BURST: usize = 16;
+
+/// Returns `true` for latency-sensitive keepalive and child-onboarding control frames that carry
+/// no ordering dependency on bulk stream/file data (`FILE_DATA`, `FORWARD_DATA`, `BACKWARD_DATA`,
+/// `SOCKS_*`). Session-mutating frames (`E2E_KEY_*`, `NODE_OFFLINE`, `SHUTDOWN`, `*FIN`, `FILE_*`)
+/// deliberately stay on the ordered data lane so key rotations and close signals never overtake
+/// in-flight encrypted payloads.
+#[inline]
+fn is_priority_control_message(mt: u16) -> bool {
+    matches!(
+        mt,
+        msg_type::HEARTBEAT
+            | msg_type::HEARTBEAT_ACK
+            | msg_type::CHILD_UUID_REQ
+            | msg_type::CHILD_UUID_RES
+    )
+}
 
 pub type FrameObserver = Arc<dyn Fn(u16) + Send + Sync>;
 
@@ -53,6 +71,7 @@ enum OutboundItem {
 
 #[derive(Clone)]
 pub struct FrameSender {
+    ctrl_tx: mpsc::Sender<Bytes>,
     tx: mpsc::Sender<OutboundItem>,
     bootstrap_key: Option<Arc<Zeroizing<[u8; AEAD_KEY_LEN]>>>,
     keyring: Option<E2eKeyring>,
@@ -83,12 +102,31 @@ impl FrameSender {
         header: Header,
         message: &Message,
     ) -> Result<(), TransportError> {
+        let mt = message.message_type();
+        if is_priority_control_message(mt) {
+            let permit = self
+                .ctrl_tx
+                .reserve()
+                .await
+                .map_err(|_| TransportError::ChannelClosed)?;
+            let frame = encode_message_frame_with_keyring(
+                header,
+                message,
+                self.key_ref(),
+                self.keyring.as_ref(),
+            )?;
+            if let Some(obs) = &self.observer {
+                obs(mt);
+            }
+            permit.send(frame);
+            return Ok(());
+        }
+
         let permit = self
             .tx
             .reserve()
             .await
             .map_err(|_| TransportError::ChannelClosed)?;
-        let mt = message.message_type();
         let frame = encode_message_frame_with_keyring(
             header,
             message,
@@ -107,6 +145,21 @@ impl FrameSender {
         header: &Header,
         opaque_payload: &[u8],
     ) -> Result<(), TransportError> {
+        let mt = header.message_type;
+        if is_priority_control_message(mt) {
+            let permit = self
+                .ctrl_tx
+                .reserve()
+                .await
+                .map_err(|_| TransportError::ChannelClosed)?;
+            let frame = encode_passthrough_frame(header, opaque_payload)?;
+            if let Some(obs) = &self.observer {
+                obs(mt);
+            }
+            permit.send(frame);
+            return Ok(());
+        }
+
         let permit = self
             .tx
             .reserve()
@@ -114,7 +167,7 @@ impl FrameSender {
             .map_err(|_| TransportError::ChannelClosed)?;
         let frame = encode_passthrough_frame(header, opaque_payload)?;
         if let Some(obs) = &self.observer {
-            obs(header.message_type);
+            obs(mt);
         }
         permit.send(OutboundItem::Frame(frame));
         Ok(())
@@ -366,6 +419,37 @@ where
     )
 }
 
+async fn write_outbound_frame<W: AsyncWrite + Unpin>(
+    write_half: &mut W,
+    hop_sealer: &mut Option<DirectionalSealer>,
+    http_mode: bool,
+    frame: Bytes,
+    unflushed_frames: &mut usize,
+    force_flush: bool,
+) -> Result<(), TransportError> {
+    let wire_payload: Bytes = if let Some(sealer) = hop_sealer.as_mut() {
+        let ct = sealer.seal(HOP_AAD, &frame).map_err(ProtocolError::from)?;
+        let mut rec = Vec::with_capacity(4 + ct.len());
+        rec.extend_from_slice(&(ct.len() as u32).to_be_bytes());
+        rec.extend_from_slice(&ct);
+        Bytes::from(rec)
+    } else {
+        frame
+    };
+    let final_bytes = if http_mode {
+        crate::http::wrap_http_frame(&wire_payload)
+    } else {
+        wire_payload
+    };
+    write_half.write_all(&final_bytes).await?;
+    *unflushed_frames += 1;
+    if force_flush || *unflushed_frames >= 16 {
+        write_half.flush().await?;
+        *unflushed_frames = 0;
+    }
+    Ok(())
+}
+
 pub fn spawn_frame_channel_with_security<S>(
     stream: S,
     local_uuid: impl Into<String>,
@@ -390,14 +474,66 @@ where
     } = security;
 
     let (read_half, mut write_half) = tokio::io::split(stream);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Bytes>(CTRL_QUEUE_CAPACITY);
     let (tx, mut rx) = mpsc::channel::<OutboundItem>(queue_capacity.max(16));
     let (close_tx, mut close_rx) = watch::channel(false);
     let bootstrap_key = derive_bootstrap_key(&bootstrap_secret).map(Arc::new);
 
     let writer_task = tokio::spawn(async move {
         let mut watch_close_open = true;
+        let mut ctrl_open = true;
+        let mut data_open = true;
+        let mut ctrl_burst: usize = 0;
         let mut unflushed_frames: usize = 0;
-        loop {
+
+        while ctrl_open || data_open {
+            // Bounded priority fairness: after MAX_CTRL_BURST consecutive control frames, service
+            // one ready item from the bulk data lane so control bursts can never starve data.
+            if ctrl_burst >= MAX_CTRL_BURST && data_open {
+                match rx.try_recv() {
+                    Ok(OutboundItem::Frame(frame)) => {
+                        ctrl_burst = 0;
+                        let flush_now = ctrl_rx.is_empty() && rx.is_empty();
+                        write_outbound_frame(
+                            &mut write_half,
+                            &mut hop_sealer,
+                            http_mode,
+                            frame,
+                            &mut unflushed_frames,
+                            flush_now,
+                        )
+                        .await?;
+                        continue;
+                    }
+                    Ok(OutboundItem::Flush(done)) => {
+                        ctrl_burst = 0;
+                        while let Ok(cframe) = ctrl_rx.try_recv() {
+                            write_outbound_frame(
+                                &mut write_half,
+                                &mut hop_sealer,
+                                http_mode,
+                                cframe,
+                                &mut unflushed_frames,
+                                false,
+                            )
+                            .await?;
+                        }
+                        write_half.flush().await?;
+                        unflushed_frames = 0;
+                        let _ = done.send(());
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        ctrl_burst = 0;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        data_open = false;
+                        ctrl_burst = 0;
+                        continue;
+                    }
+                }
+            }
+
             tokio::select! {
                 biased;
                 res = close_rx.changed(), if watch_close_open => {
@@ -412,36 +548,60 @@ where
                         }
                     }
                 }
-                item = rx.recv() => {
+                cframe = ctrl_rx.recv(), if ctrl_open => {
+                    match cframe {
+                        Some(frame) => {
+                            ctrl_burst += 1;
+                            let flush_now = ctrl_rx.is_empty();
+                            write_outbound_frame(
+                                &mut write_half,
+                                &mut hop_sealer,
+                                http_mode,
+                                frame,
+                                &mut unflushed_frames,
+                                flush_now,
+                            )
+                            .await?;
+                        }
+                        None => {
+                            ctrl_open = false;
+                        }
+                    }
+                }
+                item = rx.recv(), if data_open => {
+                    ctrl_burst = 0;
                     match item {
                         Some(OutboundItem::Frame(frame)) => {
-                            let wire_payload: Bytes = if let Some(sealer) = hop_sealer.as_mut() {
-                                let ct = sealer.seal(HOP_AAD, &frame).map_err(ProtocolError::from)?;
-                                let mut rec = Vec::with_capacity(4 + ct.len());
-                                rec.extend_from_slice(&(ct.len() as u32).to_be_bytes());
-                                rec.extend_from_slice(&ct);
-                                Bytes::from(rec)
-                            } else {
-                                frame
-                            };
-                            let final_bytes = if http_mode {
-                                crate::http::wrap_http_frame(&wire_payload)
-                            } else {
-                                wire_payload
-                            };
-                            write_half.write_all(&final_bytes).await?;
-                            unflushed_frames += 1;
-                            if rx.is_empty() || unflushed_frames >= 16 {
-                                write_half.flush().await?;
-                                unflushed_frames = 0;
-                            }
+                            let flush_now = ctrl_rx.is_empty() && rx.is_empty();
+                            write_outbound_frame(
+                                &mut write_half,
+                                &mut hop_sealer,
+                                http_mode,
+                                frame,
+                                &mut unflushed_frames,
+                                flush_now,
+                            )
+                            .await?;
                         }
                         Some(OutboundItem::Flush(done)) => {
+                            while let Ok(cframe) = ctrl_rx.try_recv() {
+                                write_outbound_frame(
+                                    &mut write_half,
+                                    &mut hop_sealer,
+                                    http_mode,
+                                    cframe,
+                                    &mut unflushed_frames,
+                                    false,
+                                )
+                                .await?;
+                            }
                             write_half.flush().await?;
                             unflushed_frames = 0;
                             let _ = done.send(());
                         }
-                        None => break,
+                        None => {
+                            data_open = false;
+                        }
                     }
                 }
             }
@@ -462,6 +622,7 @@ where
         observer: observer.clone(),
     };
     let sender = FrameSender {
+        ctrl_tx,
         tx,
         bootstrap_key,
         keyring,
