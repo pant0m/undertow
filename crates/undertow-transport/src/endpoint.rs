@@ -47,6 +47,12 @@ impl WireMode {
         }
     }
 
+    /// Returns `true` when the wire mode name explicitly requests TLS (`wss` / `https`), ensuring
+    /// `--down wss` or `-up wss -down raw` never silently downgrades to plaintext TCP.
+    pub fn implies_tls(s: &str) -> bool {
+        s.eq_ignore_ascii_case("wss") || s.eq_ignore_ascii_case("https")
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Raw => "raw",

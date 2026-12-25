@@ -211,5 +211,7 @@ async fn send_file_to_controller(ctx: Arc<NodeContext>, file_path: String, filen
     }
     if sent_bytes != src.file_size {
         let _ = ctx.send_to_controller(&Message::FileErr { error: 1 }).await;
+    } else if let Some(tx) = ctx.upstream() {
+        let _ = tx.flush().await;
     }
 }

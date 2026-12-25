@@ -2,12 +2,17 @@ mod common;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+#[cfg(unix)]
 use tokio::process::Command;
 use tokio::time::timeout;
 use undertow_node::NodeRuntimeHandle;
@@ -19,12 +24,13 @@ use undertow_server::{Controller, ControllerConfig, ControllerMode};
 use undertow_transport::endpoint::WireMode;
 
 use common::{
-    add_child_via_connect, add_child_via_listen, backward_free_port_bounded, ensure_node_bin_built,
-    ensure_server_bin_built, free_port, init_test_tracing, make_endpoint, sha256_hex_bytes,
-    sha256_hex_file, socks5_tcp_connect, spawn_active_node, spawn_passive_node,
-    start_controller_passive, start_tcp_echo_server, wait_assigned_uuid, PtyHarness, SocksTarget,
-    TestDir,
+    add_child_via_connect, add_child_via_listen, backward_free_port_bounded, init_test_tracing,
+    make_endpoint, sha256_hex_bytes, sha256_hex_file, socks5_tcp_connect, spawn_active_node,
+    spawn_passive_node, start_controller_passive, start_tcp_echo_server, wait_assigned_uuid,
+    SocksTarget, TestDir,
 };
+#[cfg(unix)]
+use common::{ensure_node_bin_built, ensure_server_bin_built, free_port, PtyHarness};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn fleet_200_concurrent_roots_with_hybrid_subtrees_and_fault_isolation() {

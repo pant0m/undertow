@@ -13,6 +13,12 @@ fn private_config_rejects_group_readable_world_readable_and_symlink() {
     let p = dir.join("secret.txt");
     std::fs::write(&p, b"top-secret-value\n").unwrap();
 
+    #[cfg(not(unix))]
+    {
+        assert!(validate_private_file(&p).is_ok());
+        assert_eq!(read_private_secret(&p).unwrap(), "top-secret-value");
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -344,19 +350,32 @@ async fn repl_revoke_revoked_and_identity_commands_enforce_and_persist() {
         .await
         .unwrap();
 
-    let r = repl.execute(&format!("revoke {node_uuid}")).await;
-    assert!(r.ok, "revoke failed: {:?}", r.lines);
+    let r = repl.execute("revoke 0").await;
+    assert!(r.ok, "revoke by numeric id failed: {:?}", r.lines);
     assert!(ctrl.revoked_nodes().iter().any(|u| u.contains(&node_uuid)));
+
+    // 10-char hex UUID whose characters happen to all be decimal digits must be treated as a UUID,
+    // never misclassified as an offline numeric node ID.
+    let all_digit_uuid = "8471920384";
+    let r_digits = repl.execute(&format!("revoke {all_digit_uuid}")).await;
+    assert!(
+        r_digits.ok,
+        "10-digit hex UUID revoke failed: {:?}",
+        r_digits.lines
+    );
 
     let list = repl.execute("revoked").await;
     assert!(list.ok);
     assert!(list.lines.join("\n").contains(&node_uuid));
+    assert!(list.lines.join("\n").contains(all_digit_uuid));
 
     let bad_num = repl.execute("revoke 424242").await;
     assert!(!bad_num.ok);
 
     let persisted = std::fs::read_to_string(&rev_path).unwrap();
     assert!(persisted.contains(&node_uuid));
+    assert!(persisted.contains(all_digit_uuid));
+    assert!(!persisted.contains("\"0\""));
     assert!(!persisted.contains("424242"));
 
     // Revoked node reconnect attempts never regain a valid E2E session on the controller.

@@ -2,7 +2,9 @@ mod common;
 
 use std::time::Duration;
 
-use common::{start_controller_passive, TestDir};
+use common::start_controller_passive;
+#[cfg(unix)]
+use common::TestDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;

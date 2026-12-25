@@ -390,6 +390,7 @@ where
 
     let writer_task = tokio::spawn(async move {
         let mut watch_close_open = true;
+        let mut unflushed_frames: usize = 0;
         loop {
             tokio::select! {
                 biased;
@@ -423,9 +424,15 @@ where
                                 wire_payload
                             };
                             write_half.write_all(&final_bytes).await?;
+                            unflushed_frames += 1;
+                            if rx.is_empty() || unflushed_frames >= 16 {
+                                write_half.flush().await?;
+                                unflushed_frames = 0;
+                            }
                         }
                         Some(OutboundItem::Flush(done)) => {
                             write_half.flush().await?;
+                            unflushed_frames = 0;
                             let _ = done.send(());
                         }
                         None => break,
@@ -433,6 +440,7 @@ where
                 }
             }
         }
+        let _ = write_half.flush().await;
         let _ = write_half.shutdown().await;
         Ok(())
     });

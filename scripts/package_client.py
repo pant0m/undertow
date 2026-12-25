@@ -22,6 +22,8 @@ import tempfile
 import zipfile
 
 WS = Path(__file__).resolve().parent.parent
+HOME = Path.home()
+CARGO = str(HOME / ".cargo/bin/cargo") if (HOME / ".cargo/bin/cargo").exists() else "cargo"
 
 
 def parse_args() -> argparse.Namespace:
@@ -111,7 +113,7 @@ def main() -> None:
         if not binary.is_file():
             raise SystemExit(f"FAIL: binary not found: {binary}")
     else:
-        cmd = ["cargo", "build", "--release", "-p", "undertow-node"]
+        cmd = [CARGO, "build", "--release", "-p", "undertow-node"]
         target_dir = WS / "target"
         if args.target:
             cmd += ["--target", args.target]

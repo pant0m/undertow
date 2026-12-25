@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, ensure, Context, Result};
+#[cfg(unix)]
+use anyhow::ensure;
+use anyhow::{bail, Context, Result};
 use tokio::io::WriteHalf;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Notify, Semaphore};

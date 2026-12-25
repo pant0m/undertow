@@ -164,7 +164,7 @@ async fn main() -> Result<()> {
     )?;
     let mut config = ControllerConfig::new(mode, fleet_secret.clone());
     config.wire_mode = WireMode::parse(&args.down);
-    config.tls_enable = args.tls_enable;
+    config.tls_enable = args.tls_enable || WireMode::implies_tls(&args.down);
     config.domain = args.domain.clone();
     config.proxy = proxy;
     config.heartbeat = args.heartbeat;

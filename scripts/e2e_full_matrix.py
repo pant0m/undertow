@@ -2,7 +2,8 @@
 """End-to-end real-process server (`undertow-server`) + client (`undertow-node`) verification matrix.
 
 Launches standalone OS processes and exercises every transport wire mode (`raw`, `raw+TLS`, `ws`, `ws+TLS`,
-`http`, `http+TLS`), upstream proxies (`--socks5-proxy` with auth and `--http-proxy` HTTP CONNECT),
+`http`, `http+TLS`, `quic`), mixed-hop QUIC/WSS/RAW zero-trust chains (`--server-pubkey`, `--ws-path`,
+`--file-root`, `--audit-log`), upstream proxies (`--socks5-proxy` with auth and `--http-proxy` HTTP CONNECT),
 active/passive server & node roles, port reuse (`--rehost`/`--report` SO_REUSEPORT + transparent HTTP
 backend fallback), GBK interactive shell transcoding (`-cs gbk`), deep 5-tier dual-branch heterogeneous
 topologies, mid-tier fault isolation & cascade auto-recovery, 16-stream concurrent reverse `backward`
@@ -41,6 +42,12 @@ PROMPT_STOP_CHOICE = "[*] Please choose one to close: "
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def free_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
@@ -948,7 +955,7 @@ def scenario_multihop_raw(node_bin: Path, srv_bin: Path) -> None:
 
 def scenario_all_wire_and_tls_modes(node_bin: Path, srv_bin: Path) -> None:
     print(
-        "[Scenario 2] All remaining wire & TLS modes (`raw+TLS`, `ws`, `ws+TLS`, `http`, `http+TLS`) + file transfer",
+        "[Scenario 2] All remaining wire & TLS modes (`raw+TLS`, `ws`, `ws+TLS`, `http`, `http+TLS`, `quic`) + file transfer",
         flush=True,
     )
     tcp_echo = TcpEchoServer()
@@ -959,12 +966,13 @@ def scenario_all_wire_and_tls_modes(node_bin: Path, srv_bin: Path) -> None:
         ("ws", True),
         ("http", False),
         ("http", True),
+        ("quic", False),
     ]
     try:
         for wire, tls in modes:
             label = f"{wire}_{'tls' if tls else 'plain'}"
             secret = f"s2-{label}-secret"
-            cport = free_port()
+            cport = free_udp_port() if wire == "quic" else free_port()
             srv_args = [
                 str(srv_bin),
                 "-l",
@@ -988,6 +996,9 @@ def scenario_all_wire_and_tls_modes(node_bin: Path, srv_bin: Path) -> None:
             if tls:
                 srv_args += ["--tls-enable", "--domain", "localhost"]
                 node_args += ["--tls-enable", "--domain", "localhost"]
+            elif wire == "quic":
+                srv_args += ["--domain", "localhost"]
+                node_args += ["--domain", "localhost"]
 
             srv = PipeConsole(srv_args, f"s2_{label}")
             node = None
@@ -1752,6 +1763,289 @@ def scenario_active_server_passive_multitier_and_reverse_backward(
         shutil.rmtree(work, ignore_errors=True)
 
 
+def scenario_quic_mixed_multihop_and_zerotrust(node_bin: Path, srv_bin: Path) -> None:
+    print(
+        "[Scenario 7] 3-Hop Mixed `QUIC -> WSS(--ws-path) -> RAW` Zero-Trust Chain (`--server-pubkey`, `--id-file`, `--file-root`, `--audit-log`)",
+        flush=True,
+    )
+    import json
+    import re
+
+    tcp_echo = TcpEchoServer()
+    udp_echo = UdpEchoServer()
+    work = Path(tempfile.mkdtemp(prefix="ut_e2e_s7_quic_zt_"))
+    sandbox_root = work / "sandbox"
+    sandbox_root.mkdir(parents=True, exist_ok=True)
+    audit_path = work / "audit.jsonl"
+    srv_id_path = work / "server.identity"
+    n0_id_path = work / "node0.identity"
+    procs: list[subprocess.Popen] = []
+    srv: PipeConsole | None = None
+    sec = "s7-quic-zt-secret"
+    admin_tok = "s7-independent-admin-token-99"
+    try:
+        # Start server with `--no-wait` and encrypted TCP `--control-addr` requiring `--admin-token`.
+        qport = free_udp_port()
+        ctrl_port = free_port()
+        srv = PipeConsole(
+            [
+                str(srv_bin),
+                "-l",
+                f"127.0.0.1:{qport}",
+                "-s",
+                sec,
+                "--down",
+                "quic",
+                "--domain",
+                "localhost",
+                "--no-wait",
+                "--control-addr",
+                f"127.0.0.1:{ctrl_port}",
+                "--admin-token",
+                admin_tok,
+                "--id-file",
+                str(srv_id_path),
+                "--audit-log",
+                str(audit_path),
+            ],
+            "s7_srv",
+        )
+        srv.expect("Control TCP listening on", 10)
+
+        # Trying to attach over TCP using data-plane `-s` instead of `--admin-token` must fail!
+        bad_attach = subprocess.run(
+            [
+                str(srv_bin),
+                "attach",
+                "--control-addr",
+                f"127.0.0.1:{ctrl_port}",
+                "-s",
+                sec,
+                "-e",
+                "identity",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert bad_attach.returncode != 0, "TCP attach with fleet -s instead of --admin-token must fail"
+
+        # Query server Ed25519 pubkey via `attach --json` using `--admin-token` before any node joins.
+        good_attach = subprocess.run(
+            [
+                str(srv_bin),
+                "attach",
+                "--control-addr",
+                f"127.0.0.1:{ctrl_port}",
+                "--admin-token",
+                admin_tok,
+                "--json",
+                "-e",
+                "identity",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        ndjson_events = [json.loads(line) for line in good_attach.stdout.splitlines() if line.strip()]
+        joined_lines = "\n".join(
+            "\n".join(ev.get("lines", [])) for ev in ndjson_events if ev.get("type") == "command_done"
+        )
+        m = re.search(r"Server Ed25519 public key:\s*([0-9a-fA-F]{64})", joined_lines)
+        assert m, f"failed to extract server Ed25519 pubkey from attach --json:\n{good_attach.stdout}"
+        srv_pubkey = m.group(1)
+
+        # Hop 0: Active QUIC upstream (pinned --server-pubkey) -> downstream WSS with custom --ws-path.
+        n0 = subprocess.Popen(
+            [
+                str(node_bin),
+                "-c",
+                f"127.0.0.1:{qport}",
+                "-s",
+                sec,
+                "-up",
+                "quic",
+                "-down",
+                "wss",
+                "--ws-path",
+                "/ut-zt-hop1",
+                "--domain",
+                "localhost",
+                "--server-pubkey",
+                srv_pubkey,
+                "--id-file",
+                str(n0_id_path),
+                "--memo",
+                "quic-edge-0",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        procs.append(n0)
+        srv.expect("Root node online", 20)
+        srv.run_expect("use 0", "Now using node 0", 10)
+        n0_ws_port = free_port()
+        srv.run_expect(f"listen 127.0.0.1:{n0_ws_port}", "Node is listening on", 15)
+
+        # Hop 1: Active WSS (--ws-path /ut-zt-hop1) -> downstream plain Noise-AEAD RAW (per-hop TLS mixing!).
+        n1 = subprocess.Popen(
+            [
+                str(node_bin),
+                "-c",
+                f"127.0.0.1:{n0_ws_port}",
+                "-s",
+                sec,
+                "-up",
+                "wss",
+                "-down",
+                "raw",
+                "--ws-path",
+                "/ut-zt-hop1",
+                "--domain",
+                "localhost",
+                "--memo",
+                "wss-mid-1",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        procs.append(n1)
+        srv.expect("Node id is 1", 20)
+
+        # Hop 2: Passive RAW leaf locked to `--file-root`.
+        p2 = free_port()
+        n2 = subprocess.Popen(
+            [
+                str(node_bin),
+                "-l",
+                f"127.0.0.1:{p2}",
+                "-s",
+                sec,
+                "-up",
+                "raw",
+                "-down",
+                "raw",
+                "--file-root",
+                str(sandbox_root),
+                "--memo",
+                "raw-sandboxed-2",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        procs.append(n2)
+        assert "node listening on" in n2.stdout.readline()
+        srv.run_expect("use 1", "Now using node 1", 10)
+        srv.run_expect(f"connect 127.0.0.1:{p2}", "Connect command succeeded", 20)
+        srv.run_expect("detail", "Connected nodes: 3", 15)
+        pass_step(
+            "3-hop mixed `QUIC (UDP) -> WSS (--ws-path) -> RAW` chain online with `--server-pubkey` Ed25519 pinning"
+        )
+
+        srv.run_expect("use 2", "Now using node 2", 10)
+        srv.send("shell")
+        srv.expect("Waiting for response", 15)
+        srv.send("echo QUIC_MIXED_LEAF_$((128*8))")
+        srv.expect("QUIC_MIXED_LEAF_1024", 20)
+        srv.send("exit")
+        srv.run_expect("status", "Socks status:", 15)
+
+        socks_port = free_port()
+        srv.run_expect(
+            f"socks 127.0.0.1:{socks_port} qzuser qzSecret99",
+            "Socks start successfully!",
+            20,
+        )
+        sc = socks5_tcp_connect(
+            ("127.0.0.1", socks_port), "127.0.0.1", tcp_echo.addr[1], "qzuser", "qzSecret99"
+        )
+        payload = os.urandom(128 * 1024)
+        sc.sendall(payload)
+        got = b""
+        while len(got) < len(payload):
+            chunk = sc.recv(65536)
+            assert chunk
+            got += chunk
+        assert got == payload
+        sc.close()
+
+        uctrl, urelay = socks5_udp_associate(("127.0.0.1", socks_port), "qzuser", "qzSecret99")
+        us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        us.settimeout(10)
+        us.sendto(udp_encap(udp_echo.addr, b"quic-wss-raw-udp-ok"), urelay)
+        pkt, _ = us.recvfrom(4096)
+        assert udp_decap(pkt) == b"quic-wss-raw-udp-ok"
+        us.close()
+        uctrl.close()
+        srv.run_expect("stopsocks y", "closed successfully", 15)
+
+        fwd_port = free_port()
+        srv.run_expect(
+            f"forward 127.0.0.1:{fwd_port} 127.0.0.1:{tcp_echo.addr[1]}",
+            "Forward start successfully!",
+            20,
+        )
+        verify_tcp_echo(("127.0.0.1", fwd_port), 256 * 1024)
+        srv.run_expect("stopforward 0", "closed successfully", 15)
+
+        rport = free_port()
+        srv.run_expect(
+            f"backward {rport} {tcp_echo.addr[1]}", "Backward start successfully!", 20
+        )
+        verify_tcp_echo(("127.0.0.1", rport), 64 * 1024)
+        srv.run_expect("stopbackward 0", "Backward stop completed", 15)
+
+        # File upload/download inside `--file-root` succeeds; escaping `--file-root` fails closed.
+        src8 = work / "s7_8m_src.bin"
+        data8 = os.urandom(8 * 1024 * 1024 + 313)
+        sha8 = hashlib.sha256(data8).hexdigest()
+        src8.write_bytes(data8)
+        rem_ok = sandbox_root / "allowed_8m.bin"
+        dl_ok = work / "s7_8m_dl.bin"
+        srv.run_expect(f'upload "{src8}" "{rem_ok}"', "Upload completed", 60)
+        wait_sha256(rem_ok, sha8, 20)
+        srv.run_expect(f'download "{rem_ok}" "{dl_ok}"', "Download completed", 60)
+        wait_sha256(dl_ok, sha8, 20)
+
+        outside = work / "escaped_outside.bin"
+        srv.run_expect(f'upload "{src8}" "{outside}"', "Upload failed", 20)
+        assert not outside.exists(), "--file-root escape must not create outside file"
+        pass_step(
+            "3-hop QUIC->WSS->RAW shell + SOCKS5 TCP/UDP + forward + backward + 8MiB sandboxed file roundtrip & escape block"
+        )
+
+        srv.run_expect("exit y", "BYE!", 15)
+        assert srv.wait_exit(15) == 0
+
+        audit_text = audit_path.read_text(encoding="utf-8")
+        assert sec not in audit_text and admin_tok not in audit_text and "qzSecret99" not in audit_text
+        records = [json.loads(line) for line in audit_text.splitlines() if line.strip()]
+        actions = {r["action"] for r in records}
+        assert {
+            "control_access_rejected",
+            "control_access_accepted",
+            "node_online",
+            "tunnel_opened",
+            "tunnel_closed",
+        }.issubset(actions), f"missing expected audit actions, got {actions}"
+        pass_step(f"JSONL `--audit-log` & `attach --json` verified ({len(records)} redacted events, 0 secret leaks)")
+    finally:
+        if srv is not None:
+            srv.kill()
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                try:
+                    p.wait(timeout=3)
+                except Exception:
+                    pass
+        tcp_echo.close()
+        udp_echo.close()
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-build", action="store_true")
@@ -1784,9 +2078,10 @@ def main() -> int:
     scenario_port_reuse_and_gbk_shell(node_bin, srv_bin)
     scenario_deep_5tier_branching_heterogeneous_network(node_bin, srv_bin)
     scenario_active_server_passive_multitier_and_reverse_backward(node_bin, srv_bin)
+    scenario_quic_mixed_multihop_and_zerotrust(node_bin, srv_bin)
 
     print(
-        f"\nALL 6 REAL-PROCESS SERVER+NODE E2E SCENARIOS PASSED in {time.time() - t0:.1f}s",
+        f"\nALL 7 REAL-PROCESS SERVER+NODE E2E SCENARIOS PASSED in {time.time() - t0:.1f}s",
         flush=True,
     )
     return 0

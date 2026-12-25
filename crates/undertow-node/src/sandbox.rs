@@ -265,7 +265,6 @@ mod tests {
 
     #[test]
     fn file_root_blocks_traversal_and_symlink_escape() {
-        use std::os::unix::fs::symlink;
         let base = std::env::temp_dir().join(format!(
             "undertow-sandbox-test-{}-{}",
             std::process::id(),
@@ -280,7 +279,8 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
-        symlink(&outside, root.join("escape")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
 
         let p = NodeSandboxPolicy {
             file_root: Some(root.clone()),
@@ -288,6 +288,7 @@ mod tests {
         };
         assert!(p.check_file_path("../outside/secret.txt", false).is_err());
         assert!(p.check_file_path("/etc/passwd", false).is_err());
+        #[cfg(unix)]
         assert!(p.check_file_path("escape/secret.txt", false).is_err());
         let inside = root.join("ok.txt");
         std::fs::write(&inside, b"ok").unwrap();

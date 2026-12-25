@@ -34,8 +34,15 @@ pub(super) async fn try_handle_security_cmd(
                 return Some(ReplResult::err(vec!["Usage: revoke <id|uuid>".to_string()]));
             }
             let target = args[0].trim();
-            // Resolve numeric node id to stable UUID so we never persist a transient id number.
-            let resolved_uuid = if let Ok(id_num) = target.parse::<usize>() {
+            let is_hex_uuid = target.len() == undertow_protocol::NODE_ID_LEN
+                && target.bytes().all(|b| b.is_ascii_hexdigit());
+            // Resolve numeric node id to stable UUID so we never persist a transient id number,
+            // while preserving 10-hex-char UUIDs even when all 10 hex digits happen to be 0..=9.
+            let resolved_uuid = if is_hex_uuid {
+                target.to_ascii_lowercase()
+            } else if session.controller.node_id_by_uuid(target).is_some() {
+                target.to_string()
+            } else if let Ok(id_num) = target.parse::<usize>() {
                 match session.controller.node_uuid_by_id(id_num) {
                     Some(u) => u,
                     None => {

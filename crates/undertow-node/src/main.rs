@@ -363,7 +363,7 @@ async fn main() -> Result<()> {
 
     let upstream = EndpointConfig {
         wire_mode: WireMode::parse(&args.up),
-        tls_enable: args.tls_enable,
+        tls_enable: args.tls_enable || WireMode::implies_tls(&args.up),
         domain: domain.clone(),
         secret: secret.clone(),
         proxy,
@@ -375,14 +375,14 @@ async fn main() -> Result<()> {
     };
     let downstream = EndpointConfig {
         wire_mode: WireMode::parse(&args.down),
-        tls_enable: args.tls_enable,
+        tls_enable: args.tls_enable || WireMode::implies_tls(&args.down),
         domain,
         secret,
         proxy: UpstreamProxy::Direct,
         ws_path: args.ws_path,
         tls_cert_path: args.tls_cert,
         tls_key_path: args.tls_key,
-        tls_pin_sha256: args.tls_pin_sha256,
+        tls_pin_sha256: None,
         ..Default::default()
     };
 
