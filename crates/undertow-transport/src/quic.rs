@@ -118,9 +118,10 @@ impl QuicListener {
 
     pub async fn accept(&self) -> io::Result<(QuicBiStream, SocketAddr)> {
         loop {
-            let incoming = self.endpoint.accept().await.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "QUIC listener closed")
-            })?;
+            let incoming =
+                self.endpoint.accept().await.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "QUIC listener closed")
+                })?;
             let remote = incoming.remote_address();
             let connecting = match incoming.accept() {
                 Ok(c) => c,
@@ -174,7 +175,11 @@ pub async fn quic_connect(
     let mut endpoint = quinn::Endpoint::client(bind_unspecified)?;
     endpoint.set_default_client_config(client_cfg);
 
-    let sni = if domain.is_empty() { "localhost" } else { domain };
+    let sni = if domain.is_empty() {
+        "localhost"
+    } else {
+        domain
+    };
     let connecting = endpoint
         .connect(remote, sni)
         .map_err(|e| TransportError::TlsConfig(format!("QUIC connect error: {e}")))?;

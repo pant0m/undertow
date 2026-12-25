@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::ReadHalf;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use undertow_core::system_host_and_user;
@@ -14,9 +14,8 @@ use undertow_protocol::{
 use undertow_transport::channel::{FrameReader, FrameSender};
 use undertow_transport::endpoint::EndpointConfig;
 use undertow_transport::listener::{
-    peek_or_proxy_preauth, proxy_stream_with_prefix, PreauthPeekOutcome,
+    peek_or_proxy_preauth, proxy_stream_with_prefix, PreauthPeekOutcome, TransportListener,
 };
-use undertow_transport::preauth::passive_preauth;
 use undertow_transport::{BoxStream, TransportError};
 
 use crate::context::NodeContext;
@@ -33,7 +32,6 @@ fn invalid_handshake(msg: &str) -> TransportError {
     TransportError::WebSocketUpgrade(format!("handshake failed: {msg}"))
 }
 
-/// Actively connects to an upstream controller or relay fake-admin (`NormalActive` / `normalReconnActiveReconn`).
 pub async fn connect_upstream_once(
     endpoint: &EndpointConfig,
     connect_addr: &str,
@@ -76,9 +74,11 @@ async fn connect_upstream_inner(
             ..
         } if greeting == HI_GREETING_PASSIVE => {}
         _ => {
+            writer_task.abort();
+            tx.abort_writer();
             return Err(invalid_handshake(
                 "upstream peer failed controller HI verification",
-            ))
+            ));
         }
     }
 
@@ -90,7 +90,11 @@ async fn connect_upstream_inner(
                 message: Message::Uuid { uuid },
                 ..
             } => uuid,
-            _ => return Err(invalid_handshake("upstream peer did not assign node UUID")),
+            _ => {
+                writer_task.abort();
+                tx.abort_writer();
+                return Err(invalid_handshake("upstream peer did not assign node UUID"));
+            }
         }
     };
 
@@ -98,31 +102,28 @@ async fn connect_upstream_inner(
     Ok(((reader, tx, writer_task), final_uuid))
 }
 
-/// Passively accepts one valid upstream connection from `listener` (`NormalPassive` / `normalPassiveReconn`).
+/// Passively accepts one valid upstream connection from `listener` (TCP, WS/WSS, HTTP, or QUIC).
 pub async fn accept_upstream_from_listener(
-    listener: &TcpListener,
+    listener: &TransportListener,
     endpoint: &EndpointConfig,
     current_uuid: Option<&str>,
 ) -> Result<(FrameChannel, String, SocketAddr), TransportError> {
     loop {
-        let (tcp, _peer_addr) = listener.accept().await?;
-        match timeout(
-            HANDSHAKE_TIMEOUT,
-            try_accept_once(tcp, endpoint, current_uuid),
-        )
-        .await
-        {
+        let conn = listener.accept().await?;
+        let peer_addr = conn.peer_addr();
+        let attempt = timeout(HANDSHAKE_TIMEOUT, async {
+            let (reader, tx, wt) = endpoint.accept_conn(conn, CONTROLLER_UUID, None).await?;
+            let (ch, uuid) = complete_passive_hi(reader, tx, wt, current_uuid).await?;
+            Ok::<_, TransportError>((ch, uuid, peer_addr))
+        })
+        .await;
+        match attempt {
             Ok(Ok(res)) => return Ok(res),
             Ok(Err(_)) | Err(_) => continue,
         }
     }
 }
 
-/// Spawns a persistent acceptor for a port-reuse root listener. It accepts connections for the
-/// entire node lifetime (never leaving kernel SO_REUSEPORT backlog entries unaccepted): valid
-/// controller sessions are delivered over `session_rx` (extra concurrent sessions while one is
-/// already active are closed immediately), while non-protocol connections are transparently proxied
-/// to `fallback_addr` regardless of controller connection state.
 pub fn spawn_root_reuse_acceptor(
     listener: Arc<TcpListener>,
     endpoint: &EndpointConfig,
@@ -156,13 +157,15 @@ pub fn spawn_root_reuse_acceptor(
                     Err(_) => return,
                 };
                 match peek_or_proxy_preauth(stream, &ep.secret).await {
-                    PreauthPeekOutcome::Matched(stream) => {
+                    PreauthPeekOutcome::Matched { stream, m1 } => {
                         let cur = conn_ctx.uuid();
                         let cur_opt = if cur == TEMP_UUID { None } else { Some(cur) };
-                        let hs = timeout(
-                            HANDSHAKE_TIMEOUT,
-                            accept_preauthed_stream(stream, &ep, cur_opt.as_deref()),
-                        )
+                        let hs = timeout(HANDSHAKE_TIMEOUT, async {
+                            let (r, tx, wt) = ep
+                                .accept_after_reuse_peek(stream, m1, CONTROLLER_UUID)
+                                .await?;
+                            complete_passive_hi(r, tx, wt, cur_opt.as_deref()).await
+                        })
                         .await;
                         if let Ok(Ok((ch, uuid))) = hs {
                             use tokio::sync::mpsc::error::TrySendError;
@@ -188,27 +191,12 @@ pub fn spawn_root_reuse_acceptor(
     res_rx
 }
 
-async fn try_accept_once(
-    tcp: TcpStream,
-    endpoint: &EndpointConfig,
-    current_uuid: Option<&str>,
-) -> Result<(FrameChannel, String, SocketAddr), TransportError> {
-    let peer_addr = tcp.peer_addr()?;
-    let mut stream = endpoint.wrap_server_tcp(tcp, None).await?;
-    passive_preauth(&mut stream, &endpoint.secret).await?;
-    let (ch, uuid) = accept_preauthed_stream(stream, endpoint, current_uuid).await?;
-    Ok((ch, uuid, peer_addr))
-}
-
-/// Runs the controller-facing `HI` / `UUID` handshake on a stream whose TLS/WS negotiation and
-/// passive pre-auth token echo have already completed.
-pub async fn accept_preauthed_stream(
-    stream: BoxStream,
-    endpoint: &EndpointConfig,
+async fn complete_passive_hi(
+    mut reader: FrameReader<ReadHalf<BoxStream>>,
+    tx: FrameSender,
+    writer_task: JoinHandle<Result<(), TransportError>>,
     current_uuid: Option<&str>,
 ) -> Result<(FrameChannel, String), TransportError> {
-    let (mut reader, tx, writer_task) = endpoint.spawn_channel(stream, CONTROLLER_UUID);
-
     match reader.read_frame().await? {
         InboundFrame::Local {
             message:
@@ -220,9 +208,11 @@ pub async fn accept_preauthed_stream(
             ..
         } if greeting == HI_GREETING_ACTIVE => {}
         _ => {
+            writer_task.abort();
+            tx.abort_writer();
             return Err(invalid_handshake(
                 "incoming peer did not present valid controller HI",
-            ))
+            ));
         }
     }
 
@@ -246,7 +236,11 @@ pub async fn accept_preauthed_stream(
                 message: Message::Uuid { uuid },
                 ..
             } => uuid,
-            _ => return Err(invalid_handshake("controller did not assign UUID")),
+            _ => {
+                writer_task.abort();
+                tx.abort_writer();
+                return Err(invalid_handshake("controller did not assign UUID"));
+            }
         }
     };
 
@@ -264,7 +258,6 @@ pub fn build_my_info_message(uuid: &str, memo: &str) -> Message {
     }
 }
 
-/// Registers a new child link (already handshaken) in `NodeContext` and spawns its upstream relay reader.
 pub(crate) fn attach_child_peer(
     ctx: &Arc<NodeContext>,
     child_uuid: String,
@@ -289,6 +282,7 @@ pub(crate) fn attach_child_peer(
                     header,
                     opaque_payload,
                 }) => {
+                    child_ctx.touch_inbound_activity();
                     if let Some(up_tx) = child_ctx.upstream() {
                         if up_tx
                             .send_passthrough(&header, &opaque_payload)
@@ -299,7 +293,9 @@ pub(crate) fn attach_child_peer(
                         }
                     }
                 }
-                Ok(InboundFrame::Local { .. }) => {}
+                Ok(InboundFrame::Local { .. }) => {
+                    child_ctx.touch_inbound_activity();
+                }
                 Err(_) => break,
             }
         }
@@ -317,7 +313,6 @@ pub(crate) fn attach_child_peer(
     });
 }
 
-/// Shared child UUID allocation / reconnect reporting when acting as fake admin toward a child.
 pub async fn allocate_or_report_child_uuid(
     ctx: &Arc<NodeContext>,
     reader_tx: &FrameSender,
@@ -370,7 +365,6 @@ pub async fn allocate_or_report_child_uuid(
     }
 }
 
-/// Called by a parent relay that ACCEPTED a child TCP connection (child connected actively to us).
 pub async fn handle_accepted_child_stream(
     ctx: Arc<NodeContext>,
     reader: FrameReader<ReadHalf<BoxStream>>,
@@ -427,7 +421,6 @@ pub async fn handle_accepted_child_stream(
     .map_err(|_| TransportError::Timeout)?
 }
 
-/// Called by a parent relay that DIALED a passive child node (`CONNECTSTART` or `SSHTUNNELREQ`).
 pub(crate) async fn handle_dialed_child_stream(
     ctx: Arc<NodeContext>,
     mut reader: FrameReader<ReadHalf<BoxStream>>,

@@ -133,6 +133,53 @@ impl StreamMux {
         self.streams.read().unwrap().contains_key(&seq)
     }
 
+    /// Verifies that active stream `seq` belongs to `owner_uuid`, preventing a compromised node
+    /// from injecting frames into or tearing down another node's multiplexed tunnel stream.
+    pub fn is_owned_by(&self, seq: u64, owner_uuid: &str) -> bool {
+        self.streams
+            .read()
+            .unwrap()
+            .get(&seq)
+            .is_some_and(|s| s.node_uuid == owner_uuid)
+    }
+
+    pub fn try_deliver_from(&self, seq: u64, sender_uuid: &str, data: Bytes) -> bool {
+        let tx_opt = {
+            let guard = self.streams.read().unwrap();
+            guard
+                .get(&seq)
+                .filter(|s| s.node_uuid == sender_uuid)
+                .map(|s| s.tx.clone())
+        };
+        let Some(tx) = tx_opt else {
+            return false;
+        };
+        match tx.try_send(data) {
+            Ok(()) => true,
+            Err(_) => {
+                self.remove(seq);
+                false
+            }
+        }
+    }
+
+    pub fn remove_if_owned_by(&self, seq: u64, sender_uuid: &str) -> bool {
+        let removed = {
+            let mut guard = self.streams.write().unwrap();
+            if guard.get(&seq).is_some_and(|s| s.node_uuid == sender_uuid) {
+                guard.remove(&seq)
+            } else {
+                None
+            }
+        };
+        if let Some(slot) = removed {
+            slot.close_tx.send_replace(true);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Delivers `data` to stream `seq`. If the stream no longer exists or its receiver closed,
     /// automatically removes the stale entry and returns `false`.
     pub async fn deliver(&self, seq: u64, data: Bytes) -> bool {

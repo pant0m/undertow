@@ -124,9 +124,7 @@ impl IdentityKeyPair {
     }
 
     pub fn from_pkcs8_hex(hex_str: &str) -> Result<Self, CryptoError> {
-        let raw = Zeroizing::new(
-            hex::decode(hex_str.trim()).map_err(|_| CryptoError::InvalidKey)?,
-        );
+        let raw = Zeroizing::new(hex::decode(hex_str.trim()).map_err(|_| CryptoError::InvalidKey)?);
         Self::from_pkcs8_bytes(&raw)
     }
 
@@ -138,9 +136,7 @@ impl IdentityKeyPair {
     /// a new one with strict `0600` permissions on Unix.
     pub fn load_or_generate_file(path: &Path) -> Result<Self, CryptoError> {
         if path.exists() {
-            let text = Zeroizing::new(
-                std::fs::read_to_string(path).map_err(CryptoError::Io)?,
-            );
+            let text = Zeroizing::new(std::fs::read_to_string(path).map_err(CryptoError::Io)?);
             return Self::from_pkcs8_hex(&text);
         }
 
@@ -151,10 +147,8 @@ impl IdentityKeyPair {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        parent,
-                        std::fs::Permissions::from_mode(0o700),
-                    );
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
                 }
             }
         }
@@ -206,7 +200,9 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), CryptoErro
     Ok(())
 }
 
-pub fn parse_ed25519_pubkey_hex(hex_str: &str) -> Result<[u8; ED25519_PUBLIC_KEY_LEN], CryptoError> {
+pub fn parse_ed25519_pubkey_hex(
+    hex_str: &str,
+) -> Result<[u8; ED25519_PUBLIC_KEY_LEN], CryptoError> {
     let bytes = hex::decode(hex_str.trim()).map_err(|_| CryptoError::InvalidKey)?;
     if bytes.len() != ED25519_PUBLIC_KEY_LEN {
         return Err(CryptoError::InvalidKey);

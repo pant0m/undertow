@@ -12,9 +12,21 @@ use crate::context::NodeContext;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_BUF_SIZE: usize = 20_480;
 
+async fn connect_permitted(ctx: &NodeContext, addr: &str) -> Result<TcpStream, String> {
+    let addrs = ctx.config.sandbox.resolve_permitted_target(addr).await?;
+    let mut last_err = String::from("no addresses resolved");
+    for sa in addrs {
+        match TcpStream::connect(sa).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
 pub fn handle_forward_test(ctx: Arc<NodeContext>, addr: String) {
     tokio::spawn(async move {
-        let res = timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await;
+        let res = timeout(CONNECT_TIMEOUT, connect_permitted(&ctx, &addr)).await;
         let ok = match res {
             Ok(Ok(stream)) => {
                 drop(stream);
@@ -40,7 +52,7 @@ async fn run_forward_stream(
     mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
     mut close_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
-    let stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
+    let stream = match timeout(CONNECT_TIMEOUT, connect_permitted(&ctx, &addr)).await {
         Ok(Ok(s)) => s,
         _ => {
             ctx.forward_mux.remove(seq);

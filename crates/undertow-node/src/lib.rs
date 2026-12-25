@@ -1,8 +1,10 @@
 pub mod context;
-pub(crate) mod handlers;
-pub(crate) mod handshake;
+pub mod handlers;
+pub mod handshake;
 pub(crate) mod registries;
-pub(crate) mod router;
+pub mod router;
+pub mod sandbox;
 
 pub use context::{NodeConfig, NodeContext, NodeMode, NodeRuntimeHandle};
 pub use router::spawn_node;
+pub use sandbox::{IpCidr, NodeSandboxPolicy};

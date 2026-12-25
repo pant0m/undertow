@@ -92,10 +92,7 @@ pub async fn wait_port_listening(port: u16, dur: Duration) {
     }
 }
 
-pub async fn listen_free_port_bounded(
-    ctrl: &Controller,
-    node_uuid: &str,
-) -> anyhow::Result<u16> {
+pub async fn listen_free_port_bounded(ctrl: &Controller, node_uuid: &str) -> anyhow::Result<u16> {
     let mut last_err = String::new();
     for _ in 0..15 {
         let p = free_port();
@@ -171,6 +168,7 @@ pub fn make_endpoint(wire: WireMode, tls: bool, secret: &str) -> EndpointConfig 
         domain: "localhost".to_string(),
         secret: secret.to_string(),
         proxy: UpstreamProxy::Direct,
+        ..Default::default()
     }
 }
 
@@ -189,6 +187,10 @@ pub fn make_node_config(
         reuse_host: None,
         report_port: None,
         charset: "utf-8".to_string(),
+        id_file: None,
+        server_pubkey: None,
+        heartbeat_timeout_secs: 0,
+        sandbox: Default::default(),
     }
 }
 

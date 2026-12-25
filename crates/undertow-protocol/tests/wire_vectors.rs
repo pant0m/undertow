@@ -30,7 +30,7 @@ fn compromised_relay_with_fleet_psk_cannot_decrypt_or_downgrade_e2e_leaf_traffic
         ),
     );
 
-    let leaf_keyring = E2eKeyring::new();
+    let leaf_keyring = E2eKeyring::for_node();
     leaf_keyring.install(
         CONTROLLER_UUID,
         Arc::new(
@@ -49,13 +49,11 @@ fn compromised_relay_with_fleet_psk_cannot_decrypt_or_downgrade_e2e_leaf_traffic
     let secret_cmd = Message::ShellCommand {
         command: b"cat /etc/shadow-equivalent-secret\n".to_vec(),
     };
-    let wire =
-        encode_message_frame_with_keyring(hdr, &secret_cmd, Some(&psk), Some(&ctrl_keyring))
-            .unwrap();
+    let wire = encode_message_frame_with_keyring(hdr, &secret_cmd, Some(&psk), Some(&ctrl_keyring))
+        .unwrap();
 
     // 1. Normal relay operation: Relay pops next hop and forwards opaque ciphertext without decrypting.
-    let transit =
-        decode_frame_bytes_with_keyring(&wire, relay_uuid, Some(&psk), None).unwrap();
+    let transit = decode_frame_bytes_with_keyring(&wire, relay_uuid, Some(&psk), None).unwrap();
     let forwarded_wire = match transit {
         InboundFrame::Forward {
             mut header,
@@ -76,7 +74,7 @@ fn compromised_relay_with_fleet_psk_cannot_decrypt_or_downgrade_e2e_leaf_traffic
 
     // 3. Compromised Relay attack #2: Relay establishes its OWN E2E session with Controller and tries
     //    to use its own keyring to open Leaf's `captured_opaque` -> MUST FAIL AEAD authentication!
-    let rogue_keyring = E2eKeyring::new();
+    let rogue_keyring = E2eKeyring::for_node();
     let r1 = EphemeralX25519::generate().unwrap();
     let r2 = EphemeralX25519::generate().unwrap();
     let rp2 = r2.public_key();
@@ -147,7 +145,9 @@ fn header_aad_prevents_sender_accepter_or_msgtype_tampering() {
         is_admin: 1,
         is_reconnect: 0,
     };
-    let mut frame = encode_message_frame(hdr, &msg, Some(&psk)).unwrap().to_vec();
+    let mut frame = encode_message_frame(hdr, &msg, Some(&psk))
+        .unwrap()
+        .to_vec();
 
     // Flipping a single byte in `sender` (byte 0) invalidates ChaCha20-Poly1305 header AAD!
     frame[0] ^= 0x01;

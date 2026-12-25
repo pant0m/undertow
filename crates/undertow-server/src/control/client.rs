@@ -14,9 +14,9 @@ use undertow_transport::{active_preauth, BoxStream};
 
 use crate::repl::{ReplEditor, ReplHelper};
 
-use super::protocol::{read_server_frame, write_client_frame, ClientFrame, ServerFrame};
 #[cfg(unix)]
 use super::default_control_socket_path;
+use super::protocol::{read_server_frame, write_client_frame, ClientFrame, ServerFrame};
 #[cfg(not(unix))]
 use super::DEFAULT_TCP_CONTROL_ADDR;
 
@@ -79,9 +79,11 @@ async fn connect_control_endpoint(opts: &AttachClientOptions) -> Result<BoxStrea
             .map_err(|_| anyhow::anyhow!("timed out connecting to --control-addr {target}"))?
             .with_context(|| format!("failed to connect to --control-addr {target}"))?;
         let _ = tcp.set_nodelay(true);
-        active_preauth(&mut tcp, &opts.secret)
-            .await
-            .map_err(|_| anyhow::anyhow!("control pre-authentication failed against {target} (check -s/--secret)"))?;
+        active_preauth(&mut tcp, &opts.secret).await.map_err(|_| {
+            anyhow::anyhow!(
+                "control pre-authentication failed against {target} (check -s/--secret)"
+            )
+        })?;
         return Ok(Box::new(tcp));
     }
 
@@ -124,9 +126,9 @@ async fn connect_control_endpoint(opts: &AttachClientOptions) -> Result<BoxStrea
         .map_err(|_| anyhow::anyhow!("timed out connecting to {DEFAULT_TCP_CONTROL_ADDR}"))?
         .with_context(|| format!("failed to connect to {DEFAULT_TCP_CONTROL_ADDR}"))?;
         let _ = tcp.set_nodelay(true);
-        active_preauth(&mut tcp, &opts.secret)
-            .await
-            .map_err(|_| anyhow::anyhow!("control pre-authentication failed (check -s/--secret)"))?;
+        active_preauth(&mut tcp, &opts.secret).await.map_err(|_| {
+            anyhow::anyhow!("control pre-authentication failed (check -s/--secret)")
+        })?;
         Ok(Box::new(tcp))
     }
 }

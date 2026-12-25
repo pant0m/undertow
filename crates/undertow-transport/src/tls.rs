@@ -61,7 +61,10 @@ fn load_pem_cert_and_key(
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TransportError> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
         .map_err(|e| {
-            TransportError::TlsConfig(format!("failed to read TLS cert {}: {e}", cert_path.display()))
+            TransportError::TlsConfig(format!(
+                "failed to read TLS cert {}: {e}",
+                cert_path.display()
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| {
@@ -93,8 +96,7 @@ fn generate_self_signed_cert_and_key(
     let cert_key = rcgen::generate_simple_self_signed(vec![san])
         .map_err(|e| TransportError::TlsConfig(e.to_string()))?;
     let cert_der = CertificateDer::from(cert_key.cert.der().to_vec());
-    let key_der =
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert_key.key_pair.serialize_der()));
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert_key.key_pair.serialize_der()));
     Ok((vec![cert_der], key_der))
 }
 

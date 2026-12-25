@@ -1,13 +1,12 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 use undertow_transport::channel::FrameSender;
 
-/// Bounds simultaneous *in-flight handshakes* against half-open connection floods.
-/// Released immediately upon handshake completion; total active connected root devices are unbounded.
 const MAX_CONCURRENT_ROOT_HANDSHAKES: usize = 2048;
 
 #[derive(Clone)]
@@ -17,6 +16,7 @@ pub(crate) struct RootLinkEntry {
     pub tx: FrameSender,
     pub writer_abort: AbortHandle,
     pub reader_abort: Option<AbortHandle>,
+    pub last_rx_ms: Arc<AtomicU64>,
 }
 
 impl RootLinkEntry {
@@ -29,12 +29,8 @@ impl RootLinkEntry {
     }
 }
 
-/// Concurrent, unbounded registry of direct root device connections (`parent_uuid == CONTROLLER_UUID`).
-///
-/// Uses generation `conn_id` values so a NAT-rebind reconnect from the same root `uuid` atomically
-/// preempts any half-open zombie socket without letting the old socket's exit reaper clobber the
-/// newly established session.
 pub(crate) struct RootLinkRegistry {
+    boot: Instant,
     links: RwLock<HashMap<String, RootLinkEntry>>,
     conn_seq: AtomicU64,
     handshake_sem: Arc<Semaphore>,
@@ -43,6 +39,7 @@ pub(crate) struct RootLinkRegistry {
 impl Default for RootLinkRegistry {
     fn default() -> Self {
         Self {
+            boot: Instant::now(),
             links: RwLock::new(HashMap::new()),
             conn_seq: AtomicU64::new(1),
             handshake_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ROOT_HANDSHAKES)),
@@ -51,6 +48,10 @@ impl Default for RootLinkRegistry {
 }
 
 impl RootLinkRegistry {
+    fn now_ms(&self) -> u64 {
+        self.boot.elapsed().as_millis() as u64
+    }
+
     pub fn handshake_semaphore(&self) -> Arc<Semaphore> {
         self.handshake_sem.clone()
     }
@@ -59,8 +60,6 @@ impl RootLinkRegistry {
         self.conn_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Removes and aborts an existing root connection for `root_uuid` prior to installing a
-    /// reconnected session, preventing the stale reader task from matching `remove_if_conn`.
     pub fn preempt(&self, root_uuid: &str) -> Option<RootLinkEntry> {
         let prev = self.links.write().unwrap().remove(root_uuid);
         if let Some(old) = &prev {
@@ -77,6 +76,7 @@ impl RootLinkRegistry {
         writer_abort: AbortHandle,
     ) {
         let order = conn_id;
+        let now = self.now_ms();
         let prev = self.links.write().unwrap().insert(
             root_uuid,
             RootLinkEntry {
@@ -85,11 +85,33 @@ impl RootLinkRegistry {
                 tx,
                 writer_abort,
                 reader_abort: None,
+                last_rx_ms: Arc::new(AtomicU64::new(now)),
             },
         );
         if let Some(old) = prev {
             old.abort_io();
         }
+    }
+
+    pub fn touch_rx(&self, root_uuid: &str) {
+        let now = self.now_ms();
+        if let Some(entry) = self.links.read().unwrap().get(root_uuid) {
+            entry.last_rx_ms.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns all active root UUIDs that have sent zero frames/pongs within `max_idle_ms`.
+    pub fn stale_roots(&self, max_idle_ms: u64) -> Vec<String> {
+        let now = self.now_ms();
+        self.links
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(|(u, e)| {
+                let last = e.last_rx_ms.load(Ordering::Relaxed);
+                (now.saturating_sub(last) > max_idle_ms).then(|| u.clone())
+            })
+            .collect()
     }
 
     pub fn attach_reader_abort(&self, root_uuid: &str, conn_id: u64, reader_abort: AbortHandle) {
@@ -101,8 +123,6 @@ impl RootLinkRegistry {
         }
     }
 
-    /// Removes `root_uuid` ONLY if its active `conn_id` still matches.
-    /// Returns `Some((removed_entry, registry_is_now_empty))`.
     pub fn remove_if_conn(&self, root_uuid: &str, conn_id: u64) -> Option<(RootLinkEntry, bool)> {
         let mut guard = self.links.write().unwrap();
         if guard.get(root_uuid).map(|e| e.conn_id) == Some(conn_id) {
@@ -123,10 +143,8 @@ impl RootLinkRegistry {
 
     pub fn active_root_uuids(&self) -> Vec<String> {
         let guard = self.links.read().unwrap();
-        let mut pairs: Vec<(u64, String)> = guard
-            .iter()
-            .map(|(u, e)| (e.order, u.clone()))
-            .collect();
+        let mut pairs: Vec<(u64, String)> =
+            guard.iter().map(|(u, e)| (e.order, u.clone())).collect();
         pairs.sort_by_key(|(order, _)| *order);
         pairs.into_iter().map(|(_, u)| u).collect()
     }
@@ -154,8 +172,7 @@ impl RootLinkRegistry {
     }
 
     pub fn disconnect_all(&self) {
-        let entries: Vec<RootLinkEntry> =
-            self.links.read().unwrap().values().cloned().collect();
+        let entries: Vec<RootLinkEntry> = self.links.read().unwrap().values().cloned().collect();
         for e in entries {
             e.abort_io();
         }

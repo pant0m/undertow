@@ -20,6 +20,12 @@ pub fn handle_ssh_req(
     password: String,
     certificate: Vec<u8>,
 ) {
+    if ctx.config.sandbox.disable_ssh {
+        tokio::spawn(async move {
+            let _ = ctx.send_to_controller(&Message::SSHRes { ok: 0 }).await;
+        });
+        return;
+    }
     let (id, stdin_rx, cancel_rx) = ctx.sessions.start(NodeSessionKind::Ssh);
 
     tokio::spawn(async move {
@@ -50,12 +56,24 @@ async fn run_ssh(
     mut stdin_rx: mpsc::Receiver<Vec<u8>>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
+    let target_ok = ctx
+        .config
+        .sandbox
+        .resolve_permitted_target(&addr)
+        .await
+        .is_ok();
     let result = tokio::select! {
         _ = cancel_rx.changed() => {
             ctx.sessions.clear_if_current(NodeSessionKind::Ssh, id);
             return;
         }
-        r = establish_ssh_shell(&addr, method, &username, &password, &certificate) => r,
+        r = async {
+            if !target_ok {
+                Err("target prohibited by node sandbox policy".to_string())
+            } else {
+                establish_ssh_shell(&addr, method, &username, &password, &certificate).await
+            }
+        } => r,
     };
 
     if !ctx.sessions.is_current(NodeSessionKind::Ssh, id) {

@@ -1,40 +1,97 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tracing::debug;
+use tracing::{debug, warn};
 use undertow_core::generate_node_uuid;
-use undertow_protocol::{Header, Message, CONTROLLER_UUID, TEMP_UUID};
+use undertow_protocol::{Header, Message, CONTROLLER_UUID};
 
 use crate::app::ControllerInner;
 use crate::config::ControllerEvent;
+use crate::security::MAX_CHILDREN_PER_NODE;
 use crate::services::common::AckKind;
 use crate::services::session::SessionKind;
 use crate::services::{backward, file, session, socks};
 
-pub(crate) async fn handle_inbound(
-    inner: Arc<ControllerInner>,
-    header: Header,
-    message: Message,
-) {
+pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, message: Message) {
     let sender = header.sender.clone();
     match message {
+        Message::E2eKeyAnnounce {
+            node_eph_pub,
+            node_identity_pub,
+            signature,
+        } => {
+            inner.security.clear_node_e2e(&sender);
+            match inner.security.verify_and_prepare_e2e(
+                &sender,
+                &inner.config.secret,
+                node_eph_pub,
+                node_identity_pub,
+                &signature,
+            ) {
+                Ok((cipher, ctrl_eph_pub, server_signature)) => {
+                    let sent = inner
+                        .send_to_node(
+                            &sender,
+                            &Message::E2eKeyEstablish {
+                                ctrl_eph_pub,
+                                server_signature,
+                            },
+                        )
+                        .await
+                        .is_ok();
+                    if sent {
+                        // Flush `E2eKeyEstablish` onto the wire before activating the E2E key so
+                        // every subsequent `0x02` frame follows key installation on the peer.
+                        if let Some((_route, tx)) = inner.route_and_sender(&sender) {
+                            let _ = tx.flush().await;
+                        }
+                        inner.security.install_prepared_e2e(&sender, cipher);
+                    }
+                }
+                Err(reason) => {
+                    warn!(node = %sender, %reason, "rejected node E2E session announcement");
+                    inner.notify_event(ControllerEvent::Warning(format!(
+                        "Rejected node {sender}: {reason}"
+                    )));
+                    if !inner.roots.disconnect_root(&sender) {
+                        let _ = inner
+                            .send_to_node(&sender, &Message::Shutdown { ok: 1 })
+                            .await;
+                        let removed = inner.remove_node_cascade(&sender);
+                        for (id_num, u) in removed {
+                            crate::services::cleanup_node_services(&inner, &u).await;
+                            inner.notify_event(ControllerEvent::NodeOffline { id_num, uuid: u });
+                        }
+                    }
+                }
+            }
+        }
         Message::MyInfo {
-            uuid,
             username,
             hostname,
             memo,
+            ..
         } => {
-            let target = if uuid.len() == 10 && uuid != TEMP_UUID {
-                uuid
-            } else {
-                sender
-            };
-            if inner.update_node_detail(&target, username, hostname, memo) {
+            // Bind strictly to authenticated `header.sender` so a node cannot overwrite another node's metadata.
+            if inner.update_node_detail(&sender, username, hostname, memo) {
                 inner.bump_epoch();
-                inner.notify_event(ControllerEvent::NodeDetailUpdated { uuid: target });
+                inner.notify_event(ControllerEvent::NodeDetailUpdated {
+                    uuid: sender.clone(),
+                });
             }
         }
         Message::ChildUuidReq { parent_uuid, ip } => {
+            if parent_uuid != sender {
+                warn!(%sender, %parent_uuid, "blocked spoofed ChildUuidReq with mismatched parent_uuid");
+                return;
+            }
+            if inner.security.is_revoked(Some(&sender), None) {
+                return;
+            }
+            if inner.topology_child_count(&sender) >= MAX_CHILDREN_PER_NODE {
+                warn!(%sender, "blocked ChildUuidReq exceeding per-node child quota");
+                return;
+            }
             let child_uuid = generate_node_uuid();
             if let Some(id_num) = inner.add_child_node(&child_uuid, &ip, &parent_uuid) {
                 inner.bump_epoch();
@@ -93,34 +150,50 @@ pub(crate) async fn handle_inbound(
             inner.acks.complete(AckKind::BackwardTest, &sender, ok == 1);
         }
         Message::ForwardData { seq, data } => {
-            inner.forward_mux.try_deliver(seq, Bytes::from(data));
+            inner
+                .forward_mux
+                .try_deliver_from(seq, &sender, Bytes::from(data));
         }
         Message::ForwardFin { seq } => {
-            inner.fin_tracker.peer_fin(seq);
-            inner.forward_mux.remove(seq);
+            if inner.forward_mux.remove_if_owned_by(seq, &sender) {
+                inner.fin_tracker.peer_fin(seq);
+            }
         }
         Message::SocksTcpData { seq, data } => {
-            inner.socks_tcp_mux.try_deliver(seq, Bytes::from(data));
+            inner
+                .socks_tcp_mux
+                .try_deliver_from(seq, &sender, Bytes::from(data));
         }
         Message::SocksTcpFin { seq } => {
-            socks::handle_socks_tcp_fin(&inner, seq);
+            if inner.socks.is_seq_owned_by(seq, &sender)
+                || inner.socks_tcp_mux.is_owned_by(seq, &sender)
+            {
+                socks::handle_socks_tcp_fin(&inner, seq);
+            }
         }
         Message::UdpAssStart { seq, source_addr } => {
-            socks::handle_udp_ass_start(inner.clone(), seq, source_addr);
+            if inner.socks.is_seq_owned_by(seq, &sender) {
+                socks::handle_udp_ass_start(inner.clone(), seq, source_addr);
+            }
         }
         Message::SocksUdpData { seq, data } => {
-            socks::handle_socks_udp_data(&inner, seq, data);
+            if inner.socks.is_seq_owned_by(seq, &sender) {
+                socks::handle_socks_udp_data(&inner, seq, data);
+            }
         }
         Message::BackwardStart { uuid, lport, rport } => {
             backward::handle_backward_start(inner.clone(), sender, uuid, lport, rport);
         }
         Message::BackwardData { seq, data } => {
-            inner.backward_mux.try_deliver(seq, Bytes::from(data));
+            inner
+                .backward_mux
+                .try_deliver_from(seq, &sender, Bytes::from(data));
         }
         Message::BackwardFin { seq } => {
-            inner.fin_tracker.peer_fin(seq);
-            inner.backward_mux.remove(seq);
-            inner.backwards.unbind_seq(seq);
+            if inner.backward_mux.remove_if_owned_by(seq, &sender) {
+                inner.fin_tracker.peer_fin(seq);
+                inner.backwards.unbind_seq(seq);
+            }
         }
         Message::BackwardStopDone { all, uuid, rport } => {
             backward::handle_backward_stop_done(&inner, all, &uuid, &sender, &rport);
@@ -146,8 +219,13 @@ pub(crate) async fn handle_inbound(
             file::handle_file_down_res(&inner, &sender, ok);
         }
         Message::NodeOffline { uuid } => {
+            if uuid != sender && !inner.is_descendant_of(&uuid, &sender) {
+                warn!(%sender, %uuid, "blocked cross-branch spoofed NodeOffline");
+                return;
+            }
             let removed = inner.remove_node_cascade(&uuid);
             for (id_num, u) in removed {
+                inner.security.clear_node_e2e(&u);
                 crate::services::cleanup_node_services(&inner, &u).await;
                 inner.notify_event(ControllerEvent::NodeOffline { id_num, uuid: u });
             }
@@ -158,6 +236,10 @@ pub(crate) async fn handle_inbound(
             uuid,
             ip,
         } => {
+            if parent_uuid != sender || inner.security.is_revoked(Some(&uuid), None) {
+                warn!(%sender, %parent_uuid, %uuid, "rejected unauthorized or revoked NodeReonline");
+                return;
+            }
             let is_root = parent_uuid == CONTROLLER_UUID;
             let id_opt = inner.reonline_node(&uuid, &ip, &parent_uuid, is_root);
             inner.bump_epoch();
@@ -165,9 +247,13 @@ pub(crate) async fn handle_inbound(
                 inner.notify_event(ControllerEvent::NodeReonline { id_num, uuid });
             }
         }
+        Message::HeartbeatAck { .. } | Message::Heartbeat { .. } => {
+            if let Some(root_uuid) = inner.root_for_node(&sender) {
+                inner.roots.touch_rx(&root_uuid);
+            }
+        }
         Message::UpstreamOffline { .. }
         | Message::UpstreamReonline { .. }
-        | Message::Heartbeat { .. }
         | Message::Shutdown { .. } => {}
         Message::Unsupported { message_type, .. } => {
             debug!(message_type, "controller ignoring unsupported message type");

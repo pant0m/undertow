@@ -14,8 +14,7 @@ pub const PREAUTH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HANDSHAKE_M1_LEN: usize = X25519_PUBLIC_KEY_LEN + HMAC_TAG_LEN; // 64 bytes
 const HANDSHAKE_M2_LEN: usize =
     X25519_PUBLIC_KEY_LEN + HMAC_TAG_LEN + 1 + ED25519_PUBLIC_KEY_LEN + ED25519_SIGNATURE_LEN; // 161 bytes
-const HANDSHAKE_M3_LEN: usize =
-    HMAC_TAG_LEN + 1 + ED25519_PUBLIC_KEY_LEN + ED25519_SIGNATURE_LEN; // 129 bytes
+const HANDSHAKE_M3_LEN: usize = HMAC_TAG_LEN + 1 + ED25519_PUBLIC_KEY_LEN + ED25519_SIGNATURE_LEN; // 129 bytes
 
 /// Optional asymmetric authentication parameters for a Noise-style transport handshake.
 #[derive(Clone, Default)]
@@ -314,12 +313,12 @@ fn derive_session_keys(
     ikm[..32].copy_from_slice(dh);
     ikm[32..].copy_from_slice(psk);
 
-    let auth = hkdf_sha256(&salt, &ikm, b"ut-v2-hs-auth")
-        .map_err(|_| TransportError::InvalidSecret)?;
-    let i2r = hkdf_sha256(&salt, &ikm, b"ut-v2-hop-i2r")
-        .map_err(|_| TransportError::InvalidSecret)?;
-    let r2i = hkdf_sha256(&salt, &ikm, b"ut-v2-hop-r2i")
-        .map_err(|_| TransportError::InvalidSecret)?;
+    let auth =
+        hkdf_sha256(&salt, &ikm, b"ut-v2-hs-auth").map_err(|_| TransportError::InvalidSecret)?;
+    let i2r =
+        hkdf_sha256(&salt, &ikm, b"ut-v2-hop-i2r").map_err(|_| TransportError::InvalidSecret)?;
+    let r2i =
+        hkdf_sha256(&salt, &ikm, b"ut-v2-hop-r2i").map_err(|_| TransportError::InvalidSecret)?;
     ikm.fill(0);
     Ok((*auth, *i2r, *r2i))
 }

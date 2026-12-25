@@ -192,8 +192,9 @@ async fn bind_secure_unix_socket(path: &Path) -> Result<tokio::net::UnixListener
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create socket directory {}", parent.display()))?;
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create socket directory {}", parent.display())
+            })?;
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
                 .with_context(|| format!("failed to chmod 0700 {}", parent.display()))?;
         }
@@ -205,8 +206,11 @@ async fn bind_secure_unix_socket(path: &Path) -> Result<tokio::net::UnixListener
             "refusing to overwrite non-socket file at {}",
             path.display()
         );
-        if let Ok(Ok(_live)) =
-            timeout(Duration::from_millis(500), tokio::net::UnixStream::connect(path)).await
+        if let Ok(Ok(_live)) = timeout(
+            Duration::from_millis(500),
+            tokio::net::UnixStream::connect(path),
+        )
+        .await
         {
             bail!(
                 "another undertow-server daemon is already listening on {}",
@@ -391,12 +395,7 @@ async fn serve_control_stream(
                     let mut s = shared_session.lock().await;
                     let lines = s.drain_session_output();
                     s.cleanup_finished_session().await;
-                    (
-                        lines,
-                        s.prompt(),
-                        s.selected_node(),
-                        s.is_in_session_mode(),
-                    )
+                    (lines, s.prompt(), s.selected_node(), s.is_in_session_mode())
                 };
                 res.lines.extend(extra);
                 let done = ServerFrame::CommandDone {

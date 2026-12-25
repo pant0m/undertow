@@ -312,12 +312,7 @@ async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
 
     // 2. Start real root client node binary (`undertow-node -c`).
     let mut n0_proc = Command::new(node_bin())
-        .args([
-            "-c",
-            &format!("127.0.0.1:{cport}"),
-            "-s",
-            "bin-ssh-secret",
-        ])
+        .args(["-c", &format!("127.0.0.1:{cport}"), "-s", "bin-ssh-secret"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -398,7 +393,13 @@ async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
     .await;
 
     send_line(&mut cli_stdin, "use 0").await;
-    expect_out(&mut cli_stdout, &mut out_acc, &mut cursor, "Now using node 0").await;
+    expect_out(
+        &mut cli_stdout,
+        &mut out_acc,
+        &mut cursor,
+        "Now using node 0",
+    )
+    .await;
 
     // Interactive SSH with password auth (method 1).
     send_line(&mut cli_stdin, &format!("ssh {ssh_addr}")).await;
@@ -426,7 +427,13 @@ async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
     )
     .await;
     send_line(&mut cli_stdin, "binsshp").await;
-    expect_out(&mut cli_stdout, &mut out_acc, &mut cursor, "Waiting for response").await;
+    expect_out(
+        &mut cli_stdout,
+        &mut out_acc,
+        &mut cursor,
+        "Waiting for response",
+    )
+    .await;
     send_line(&mut cli_stdin, "echo BIN_SSH_PW_$((42*10))").await;
     expect_out(&mut cli_stdout, &mut out_acc, &mut cursor, "BIN_SSH_PW_420").await;
     send_line(&mut cli_stdin, "exit").await;
@@ -457,9 +464,21 @@ async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
     )
     .await;
     send_line(&mut cli_stdin, key_path.to_str().unwrap()).await;
-    expect_out(&mut cli_stdout, &mut out_acc, &mut cursor, "Waiting for response").await;
+    expect_out(
+        &mut cli_stdout,
+        &mut out_acc,
+        &mut cursor,
+        "Waiting for response",
+    )
+    .await;
     send_line(&mut cli_stdin, "echo BIN_SSH_KEY_$((33*11))").await;
-    expect_out(&mut cli_stdout, &mut out_acc, &mut cursor, "BIN_SSH_KEY_363").await;
+    expect_out(
+        &mut cli_stdout,
+        &mut out_acc,
+        &mut cursor,
+        "BIN_SSH_KEY_363",
+    )
+    .await;
     send_line(&mut cli_stdin, "exit").await;
 
     // Interactive `sshtunnel` joining passive node N1 through SSH direct-tcpip.
@@ -498,9 +517,21 @@ async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
 
     // Switch to newly joined node 1 (connected over SSH direct-tcpip tunnel) and transfer 3 MiB file!
     send_line(&mut cli_stdin, "detail").await;
-    expect_out(&mut cli_stdout, &mut out_acc, &mut cursor, "Connected nodes: 2").await;
+    expect_out(
+        &mut cli_stdout,
+        &mut out_acc,
+        &mut cursor,
+        "Connected nodes: 2",
+    )
+    .await;
     send_line(&mut cli_stdin, "use 1").await;
-    expect_out(&mut cli_stdout, &mut out_acc, &mut cursor, "Now using node 1").await;
+    expect_out(
+        &mut cli_stdout,
+        &mut out_acc,
+        &mut cursor,
+        "Now using node 1",
+    )
+    .await;
 
     send_line(
         &mut cli_stdin,
@@ -511,7 +542,13 @@ async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
         ),
     )
     .await;
-    expect_out(&mut cli_stdout, &mut out_acc, &mut cursor, "Upload completed").await;
+    expect_out(
+        &mut cli_stdout,
+        &mut out_acc,
+        &mut cursor,
+        "Upload completed",
+    )
+    .await;
     wait_file_hash(&remote_file, &expected_sha, Duration::from_secs(20)).await;
 
     send_line(
@@ -523,7 +560,13 @@ async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
         ),
     )
     .await;
-    expect_out(&mut cli_stdout, &mut out_acc, &mut cursor, "Download completed").await;
+    expect_out(
+        &mut cli_stdout,
+        &mut out_acc,
+        &mut cursor,
+        "Download completed",
+    )
+    .await;
     wait_file_hash(&dl_file, &expected_sha, Duration::from_secs(20)).await;
 
     send_line(&mut cli_stdin, "exit y").await;

@@ -146,9 +146,7 @@ mod tests {
 
         // Compromised relay modifying target node AAD fails AEAD tag check!
         let pkt3 = ctrl_e2e.seal(aad, b"whoami").unwrap();
-        assert!(node_e2e
-            .open(b"CTRL->9999999999:SHELL_CMD", &pkt3)
-            .is_err());
+        assert!(node_e2e.open(b"CTRL->9999999999:SHELL_CMD", &pkt3).is_err());
     }
 
     #[test]

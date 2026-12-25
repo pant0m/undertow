@@ -404,9 +404,7 @@ async fn standalone_quic_and_ed25519_server_pinning_defeats_leaked_secret_spoofi
 
     let rogue_task = tokio::spawn(async move {
         let conn = rogue_listener.accept().await.unwrap();
-        let _ = rogue_srv_cfg
-            .accept_conn(conn, CONTROLLER_UUID, None)
-            .await;
+        let _ = rogue_srv_cfg.accept_conn(conn, CONTROLLER_UUID, None).await;
     });
 
     assert!(cli_cfg
@@ -432,7 +430,10 @@ async fn rfc6455_ws_returns_silent_404_on_unauthorized_probes() {
     let srv_cfg_probe = srv_cfg.clone();
     let probe_srv = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
-        assert!(srv_cfg_probe.accept(tcp, CONTROLLER_UUID, None).await.is_err());
+        assert!(srv_cfg_probe
+            .accept(tcp, CONTROLLER_UUID, None)
+            .await
+            .is_err());
     });
 
     let mut scanner = TcpStream::connect(addr).await.unwrap();
@@ -521,7 +522,10 @@ async fn real_pem_tls_certificate_loading_and_sha256_pinning() {
         tls_pin_sha256: Some("00".repeat(32)),
         ..good_cli
     };
-    assert!(bad_pin_cli.connect(&addr2, "1234567890", None).await.is_err());
+    assert!(bad_pin_cli
+        .connect(&addr2, "1234567890", None)
+        .await
+        .is_err());
     t2.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -347,8 +347,7 @@ impl ReplSession {
             self.execute_in_session(line).await
         } else {
             self.execute_inner(line).await
-        }
-        ;
+        };
         let extra = std::mem::take(&mut self.pending_lines);
         if !extra.is_empty() {
             let mut all = extra;

@@ -1,31 +1,35 @@
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use undertow_core::StreamMux;
-use undertow_protocol::{Header, Message, CONTROLLER_UUID, TEMP_ROUTE};
+use undertow_protocol::{E2eKeyring, Header, Message, CONTROLLER_UUID, TEMP_ROUTE, TEMP_UUID};
 use undertow_transport::channel::FrameSender;
 use undertow_transport::endpoint::EndpointConfig;
-use undertow_transport::TransportError;
+use undertow_transport::{
+    constant_time_eq, derive_psk, verify_ed25519_signature, write_private_file, E2eSessionCipher,
+    EphemeralX25519, IdentityKeyPair, TransportError, ED25519_PUBLIC_KEY_LEN,
+    ED25519_SIGNATURE_LEN,
+};
 
 pub(crate) use crate::registries::{
     BackwardListenerEntry, BackwardRegistry, NodeFileRegistry, NodeSessionKind,
     NodeSessionRegistry, PeerRegistry, SocksExitRegistry,
 };
+use crate::sandbox::NodeSandboxPolicy;
 
 #[derive(Debug, Clone)]
 pub enum NodeMode {
-    /// Passively listen on `listen_addr` (`ip:port` or `port`) for upstream controller/relay.
-    Passive { listen_addr: String },
-    /// Actively connect to `connect_addr` (`ip:port`); if `reconnect_secs > 0`, automatically
-    /// reconnect on upstream link failure.
+    Passive {
+        listen_addr: String,
+    },
     Active {
         connect_addr: String,
         reconnect_secs: u64,
     },
-    /// Passively bind `listen_addr` with `SO_REUSEADDR`/`SO_REUSEPORT` and transparently proxy
-    /// non-protocol traffic to `127.0.0.1:fallback_port` (`--rehost` + `--report` mode).
     ReusePassive {
         listen_addr: String,
         fallback_port: String,
@@ -38,12 +42,18 @@ pub struct NodeConfig {
     pub upstream: EndpointConfig,
     pub downstream: EndpointConfig,
     pub initial_memo: String,
-    /// Host/IP used by SO_REUSEPORT (`listen` method 2) secondary reuse listeners.
     pub reuse_host: Option<String>,
-    /// Local backend service port used by port-reuse (`method` 1/2 and root reuse) fallback.
     pub report_port: Option<String>,
-    /// Local shell character set (`"utf-8"` or `"gbk"`).
     pub charset: String,
+    /// Optional persistent identity file (`0600`) storing `<uuid>:<ed25519_pkcs8_hex>` across reboots.
+    pub id_file: Option<PathBuf>,
+    /// Optional pinned server Ed25519 public key (`--server-pubkey`) preventing server spoofing
+    /// even if the fleet secret is leaked from another node.
+    pub server_pubkey: Option<[u8; ED25519_PUBLIC_KEY_LEN]>,
+    /// Optional upstream inactivity timeout in seconds (0 = disabled).
+    pub heartbeat_timeout_secs: u64,
+    /// Capability and egress target lockdown rules.
+    pub sandbox: NodeSandboxPolicy,
 }
 
 impl NodeConfig {
@@ -56,6 +66,10 @@ impl NodeConfig {
             reuse_host: None,
             report_port: None,
             charset: "utf-8".to_string(),
+            id_file: None,
+            server_pubkey: None,
+            heartbeat_timeout_secs: 0,
+            sandbox: NodeSandboxPolicy::default(),
         }
     }
 
@@ -64,8 +78,17 @@ impl NodeConfig {
     }
 }
 
+struct PendingE2eState {
+    eph: EphemeralX25519,
+    node_eph_pub: [u8; 32],
+    ready_tx: oneshot::Sender<bool>,
+}
+
 pub struct NodeContext {
     pub config: NodeConfig,
+    identity: IdentityKeyPair,
+    e2e_keyring: E2eKeyring,
+    pending_e2e: Mutex<Option<PendingE2eState>>,
     uuid: RwLock<String>,
     memo: RwLock<String>,
     upstream_tx: RwLock<Option<FrameSender>>,
@@ -77,25 +100,61 @@ pub struct NodeContext {
     pub(crate) socks: SocksExitRegistry,
     pub(crate) files: NodeFileRegistry,
 
-    // Data-plane stream multiplexers
     pub(crate) forward_mux: StreamMux,
     pub(crate) backward_mux: StreamMux,
     pub(crate) socks_tcp_mux: StreamMux,
 
+    boot_instant: Instant,
+    last_inbound_ms: AtomicU64,
     heartbeat_count: AtomicU64,
     bound_listen_addr: Mutex<Option<SocketAddr>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
+fn load_node_identity_state(
+    id_file: Option<&Path>,
+    fallback_uuid: &str,
+) -> (String, IdentityKeyPair) {
+    if let Some(path) = id_file {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if let Some((u, key_hex)) = trimmed.split_once(':') {
+                if let Ok(kp) = IdentityKeyPair::from_pkcs8_hex(key_hex) {
+                    let valid_u = if u.len() == 10 { u } else { fallback_uuid };
+                    return (valid_u.to_string(), kp);
+                }
+            } else if let Ok(kp) = IdentityKeyPair::from_pkcs8_hex(trimmed) {
+                return (fallback_uuid.to_string(), kp);
+            }
+        }
+    }
+    let kp = IdentityKeyPair::generate().expect("CSPRNG Ed25519 key generation");
+    (fallback_uuid.to_string(), kp)
+}
+
 impl NodeContext {
-    pub fn new(config: NodeConfig, initial_uuid: impl Into<String>) -> Arc<Self> {
+    pub fn new(mut config: NodeConfig, initial_uuid: impl Into<String>) -> Arc<Self> {
+        let fallback_uuid = initial_uuid.into();
+        let (resolved_uuid, identity) =
+            load_node_identity_state(config.id_file.as_deref(), &fallback_uuid);
+
+        let e2e_keyring = E2eKeyring::for_node();
+        config.upstream.e2e_keyring = Some(e2e_keyring.clone());
+        config.upstream.handshake_auth.local_identity = Some(identity.clone());
+        config.downstream.handshake_auth.local_identity = Some(identity.clone());
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (upstream_gen_tx, _) = watch::channel(0u64);
         let memo = config.initial_memo.clone();
-        Arc::new(Self {
+        let boot_instant = Instant::now();
+
+        let ctx = Arc::new(Self {
             config,
-            uuid: RwLock::new(initial_uuid.into()),
+            identity,
+            e2e_keyring,
+            pending_e2e: Mutex::new(None),
+            uuid: RwLock::new(resolved_uuid),
             memo: RwLock::new(memo),
             upstream_tx: RwLock::new(None),
             upstream_gen_tx,
@@ -107,11 +166,130 @@ impl NodeContext {
             forward_mux: StreamMux::new(),
             backward_mux: StreamMux::new(),
             socks_tcp_mux: StreamMux::new(),
+            boot_instant,
+            last_inbound_ms: AtomicU64::new(0),
             heartbeat_count: AtomicU64::new(0),
             bound_listen_addr: Mutex::new(None),
             shutdown_tx,
             shutdown_rx,
+        });
+        ctx.persist_identity_best_effort();
+        ctx
+    }
+
+    pub fn identity_pubkey_hex(&self) -> String {
+        self.identity.public_key_hex()
+    }
+
+    pub fn identity_pubkey_bytes(&self) -> [u8; ED25519_PUBLIC_KEY_LEN] {
+        self.identity.public_key_bytes()
+    }
+
+    pub fn e2e_keyring(&self) -> &E2eKeyring {
+        &self.e2e_keyring
+    }
+
+    /// Best-effort atomic persistence of `<uuid>:<ed25519_pkcs8_hex>` to `--id-file` (`0600`).
+    /// Gracefully degrades without error on read-only/container filesystems.
+    pub fn persist_identity_best_effort(&self) {
+        let Some(path) = &self.config.id_file else {
+            return;
+        };
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let cur_uuid = self.uuid();
+        let key_hex = self.identity.to_pkcs8_hex();
+        let content = format!("{cur_uuid}:{}\n", key_hex.as_str());
+        if let Err(e) = write_private_file(path, content.as_bytes()) {
+            tracing::debug!(path = %path.display(), error = %e, "skipping id_file persistence on read-only/restricted path");
+        }
+    }
+
+    /// Initiates an end-to-end `X25519 + Ed25519` session key exchange with `CONTROLLER_UUID`.
+    pub async fn begin_e2e_handshake(&self) -> Result<oneshot::Receiver<bool>, TransportError> {
+        self.e2e_keyring.remove(CONTROLLER_UUID);
+        let eph = EphemeralX25519::generate().map_err(|_| TransportError::InvalidSecret)?;
+        let node_eph_pub = eph.public_key();
+        let my_uuid = self.uuid();
+
+        let mut sig_input = Vec::with_capacity(20 + my_uuid.len() + 32);
+        sig_input.extend_from_slice(b"ut-v2-e2e-node:");
+        sig_input.extend_from_slice(my_uuid.as_bytes());
+        sig_input.extend_from_slice(&node_eph_pub);
+        let sig = self
+            .identity
+            .sign(&sig_input)
+            .map_err(|_| TransportError::InvalidSecret)?;
+
+        let (ready_tx, ready_rx) = oneshot::channel();
+        *self.pending_e2e.lock().unwrap() = Some(PendingE2eState {
+            eph,
+            node_eph_pub,
+            ready_tx,
+        });
+
+        self.send_to_controller(&Message::E2eKeyAnnounce {
+            node_eph_pub,
+            node_identity_pub: self.identity.public_key_bytes(),
+            signature: sig.to_vec(),
         })
+        .await?;
+        Ok(ready_rx)
+    }
+
+    /// Completes the E2E session handshake upon receiving `Message::E2eKeyEstablish` from the
+    /// controller, strictly verifying `--server-pubkey` when configured.
+    pub fn complete_e2e_handshake(&self, ctrl_eph_pub: [u8; 32], server_signature: &[u8]) -> bool {
+        let Some(pending) = self.pending_e2e.lock().unwrap().take() else {
+            return false;
+        };
+
+        if let Some(expected_srv_pub) = &self.config.server_pubkey {
+            if server_signature.len() != ED25519_SIGNATURE_LEN {
+                let _ = pending.ready_tx.send(false);
+                return false;
+            }
+            let mut sig_arr = [0u8; ED25519_SIGNATURE_LEN];
+            sig_arr.copy_from_slice(server_signature);
+            let my_uuid = self.uuid();
+            let mut tr = Vec::with_capacity(20 + my_uuid.len() + 64);
+            tr.extend_from_slice(b"ut-v2-e2e-ctrl:");
+            tr.extend_from_slice(my_uuid.as_bytes());
+            tr.extend_from_slice(&pending.node_eph_pub);
+            tr.extend_from_slice(&ctrl_eph_pub);
+            if verify_ed25519_signature(expected_srv_pub, &tr, &sig_arr).is_err() {
+                tracing::error!(
+                    "controller Ed25519 signature failed --server-pubkey verification!"
+                );
+                let _ = pending.ready_tx.send(false);
+                return false;
+            }
+            // Extra constant-time check against accidental zero pubkey
+            if constant_time_eq(expected_srv_pub, &[0u8; 32]) {
+                let _ = pending.ready_tx.send(false);
+                return false;
+            }
+        }
+
+        let Ok(shared) = pending.eph.diffie_hellman(&ctrl_eph_pub) else {
+            let _ = pending.ready_tx.send(false);
+            return false;
+        };
+        let Ok(psk) = derive_psk(&self.config.upstream.secret) else {
+            let _ = pending.ready_tx.send(false);
+            return false;
+        };
+        let my_uuid = self.uuid();
+        let Ok(cipher) = E2eSessionCipher::from_shared_secret(&shared, &psk, &my_uuid, false)
+        else {
+            let _ = pending.ready_tx.send(false);
+            return false;
+        };
+
+        self.e2e_keyring.install(CONTROLLER_UUID, Arc::new(cipher));
+        let _ = pending.ready_tx.send(true);
+        true
     }
 
     pub fn uuid(&self) -> String {
@@ -119,7 +297,16 @@ impl NodeContext {
     }
 
     pub fn set_uuid(&self, uuid: impl Into<String>) {
-        *self.uuid.write().unwrap() = uuid.into();
+        let u = uuid.into();
+        let changed = {
+            let mut guard = self.uuid.write().unwrap();
+            let diff = *guard != u;
+            *guard = u.clone();
+            diff
+        };
+        if changed && u != TEMP_UUID {
+            self.persist_identity_best_effort();
+        }
     }
 
     pub fn memo(&self) -> String {
@@ -134,7 +321,6 @@ impl NodeContext {
         *self.upstream_tx.write().unwrap() = tx;
     }
 
-    /// Subscribes to forced upstream disconnect notifications, marked seen at the current generation.
     pub fn subscribe_upstream_gen(&self) -> watch::Receiver<u64> {
         self.upstream_gen_tx.subscribe()
     }
@@ -155,7 +341,18 @@ impl NodeContext {
         *self.bound_listen_addr.lock().unwrap() = Some(addr);
     }
 
+    pub fn touch_inbound_activity(&self) {
+        let ms = self.boot_instant.elapsed().as_millis() as u64;
+        self.last_inbound_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn millis_since_last_inbound(&self) -> u64 {
+        let now_ms = self.boot_instant.elapsed().as_millis() as u64;
+        now_ms.saturating_sub(self.last_inbound_ms.load(Ordering::Relaxed))
+    }
+
     pub fn record_heartbeat(&self) {
+        self.touch_inbound_activity();
         self.heartbeat_count.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -167,7 +364,6 @@ impl NodeContext {
         self.sessions.is_active(NodeSessionKind::Shell)
     }
 
-    /// Returns `(socks_streams, forward_streams, backward_streams)` active on this node.
     pub fn active_stream_counts(&self) -> (usize, usize, usize) {
         (
             self.socks_tcp_mux.active_count(),
@@ -176,7 +372,6 @@ impl NodeContext {
         )
     }
 
-    /// Force-aborts the downstream connection to `child_uuid`, if present.
     pub fn disconnect_child(&self, child_uuid: &str) -> bool {
         self.peers.disconnect_child(child_uuid)
     }
@@ -216,8 +411,9 @@ impl NodeContext {
         }
     }
 
-    /// Terminates all active data-plane tunnels on this node (invoked on upstream disconnect or shutdown).
     pub fn reset_active_tunnels(&self) {
+        self.e2e_keyring.remove(CONTROLLER_UUID);
+        *self.pending_e2e.lock().unwrap() = None;
         self.sessions.clear_all();
         self.forward_mux.clear_all();
         self.backward.reset_all(&self.backward_mux);
@@ -226,7 +422,6 @@ impl NodeContext {
         self.files.reset_all();
     }
 
-    /// Simulates or forces an immediate upstream link drop (used by chaos/reconnect tests and shutdown).
     pub fn force_disconnect_upstream(&self) {
         if let Some(tx) = self.upstream() {
             tx.abort_writer();

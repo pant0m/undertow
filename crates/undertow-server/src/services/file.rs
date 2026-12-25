@@ -74,7 +74,11 @@ impl ServerFileRegistry {
         self.upload_inflight.lock().unwrap().clear();
     }
 
-    fn insert_download(&self, node_uuid: &str, session: Arc<DownloadSession>) -> anyhow::Result<()> {
+    fn insert_download(
+        &self,
+        node_uuid: &str,
+        session: Arc<DownloadSession>,
+    ) -> anyhow::Result<()> {
         let mut map = self.downloads.lock().unwrap();
         anyhow::ensure!(
             !map.contains_key(node_uuid),
@@ -94,7 +98,10 @@ impl ServerFileRegistry {
 
     fn remove_download_if_same(&self, node_uuid: &str, session: &Arc<DownloadSession>) {
         let mut map = self.downloads.lock().unwrap();
-        if map.get(node_uuid).is_some_and(|cur| Arc::ptr_eq(cur, session)) {
+        if map
+            .get(node_uuid)
+            .is_some_and(|cur| Arc::ptr_eq(cur, session))
+        {
             map.remove(node_uuid);
         }
     }
@@ -186,7 +193,9 @@ pub(crate) async fn upload_file(
         )
         .await
     {
-        inner.acks.cancel_ticket(AckKind::UploadStat, node_uuid, res_rx);
+        inner
+            .acks
+            .cancel_ticket(AckKind::UploadStat, node_uuid, res_rx);
         report(&cb, FileProgress::Failed);
         return Err(e).context("failed to send FILESTATREQ to node");
     }
@@ -387,8 +396,15 @@ pub(crate) async fn handle_download_stat_req(
     );
 
     tokio::spawn(async move {
+        let mut status_rx_writer = session.status_tx.subscribe();
         let mut writer = SliceWriter::new(file, slice_num, file_size);
         loop {
+            if matches!(
+                *status_rx_writer.borrow(),
+                DownloadStatus::Completed(_) | DownloadStatus::Failed(_)
+            ) {
+                break;
+            }
             if writer.is_complete() {
                 match writer.finish().await {
                     Ok(bytes) => {
@@ -408,7 +424,18 @@ pub(crate) async fn handle_download_stat_req(
                 break;
             }
 
-            match timeout(DOWNLOAD_SLICE_IDLE_TIMEOUT, rx.recv()).await {
+            tokio::select! {
+                biased;
+                _ = status_rx_writer.changed() => {
+                    if matches!(
+                        *status_rx_writer.borrow(),
+                        DownloadStatus::Completed(_) | DownloadStatus::Failed(_)
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
+                next = timeout(DOWNLOAD_SLICE_IDLE_TIMEOUT, rx.recv()) => match next {
                 Ok(Some(data)) => {
                     let delta = data.len() as u64;
                     match writer.write_slice(&data).await {
@@ -446,6 +473,7 @@ pub(crate) async fn handle_download_stat_req(
                     session.set_status(DownloadStatus::Failed("file transfer idle timeout".into()));
                     break;
                 }
+            },
             }
         }
     });
@@ -470,11 +498,7 @@ pub(crate) fn handle_file_stat_res(inner: &Arc<ControllerInner>, node_uuid: &str
     inner.acks.complete(AckKind::UploadStat, node_uuid, ok == 1);
 }
 
-pub(crate) fn fail_download_for_node(
-    inner: &ControllerInner,
-    node_uuid: &str,
-    reason: &str,
-) {
+pub(crate) fn fail_download_for_node(inner: &ControllerInner, node_uuid: &str, reason: &str) {
     if let Some(s) = inner.files.remove_download(node_uuid) {
         report(&s.progress_cb, FileProgress::Failed);
         s.set_status(DownloadStatus::Failed(reason.to_string()));

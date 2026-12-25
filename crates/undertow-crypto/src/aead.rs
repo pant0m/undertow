@@ -46,10 +46,7 @@ impl DirectionalSealer {
 
     pub fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let seq = self.seq;
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or(CryptoError::NonceExhausted)?;
+        self.seq = self.seq.checked_add(1).ok_or(CryptoError::NonceExhausted)?;
         let nonce = counter_nonce(self.domain, seq);
         let mut buf = Vec::with_capacity(plaintext.len() + AEAD_TAG_LEN);
         buf.extend_from_slice(plaintext);
@@ -93,10 +90,7 @@ impl DirectionalOpener {
             .open_in_place(nonce, Aad::from(aad), &mut buf)
             .map_err(|_| CryptoError::DecryptFailed)?
             .len();
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or(CryptoError::NonceExhausted)?;
+        self.seq = self.seq.checked_add(1).ok_or(CryptoError::NonceExhausted)?;
         buf.truncate(plain_len);
         Ok(buf)
     }

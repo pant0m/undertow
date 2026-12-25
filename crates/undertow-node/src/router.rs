@@ -2,12 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::ReadHalf;
-use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 use undertow_core::expand_bind_spec;
-use undertow_protocol::{Header, InboundFrame, Message};
+use undertow_protocol::{InboundFrame, Message, TEMP_UUID};
 use undertow_transport::channel::FrameReader;
-use undertow_transport::listener::bind_reuse_tcp_listener;
+use undertow_transport::listener::TransportListener;
 use undertow_transport::{BoxStream, TransportError};
 
 use crate::context::{NodeConfig, NodeContext, NodeMode, NodeRuntimeHandle};
@@ -20,18 +19,18 @@ use crate::handshake::{
 type Session = FrameChannel;
 
 pub async fn spawn_node(config: NodeConfig) -> Result<NodeRuntimeHandle, TransportError> {
-    let passive_listener: Option<Arc<TcpListener>> = match &config.mode {
+    let passive_listener: Option<TransportListener> = match &config.mode {
         NodeMode::Passive { listen_addr } => {
-            Some(Arc::new(bind_reuse_tcp_listener(listen_addr, false).await?))
+            Some(config.upstream.bind_listener(listen_addr, false).await?)
         }
         NodeMode::ReusePassive { listen_addr, .. } => {
-            Some(Arc::new(bind_reuse_tcp_listener(listen_addr, true).await?))
+            Some(config.upstream.bind_listener(listen_addr, true).await?)
         }
         NodeMode::Active { .. } => None,
     };
 
     let listen_addr = passive_listener.as_ref().and_then(|l| l.local_addr().ok());
-    let ctx = NodeContext::new(config, undertow_protocol::TEMP_UUID);
+    let ctx = NodeContext::new(config, TEMP_UUID);
     if let Some(addr) = listen_addr {
         ctx.set_bound_listen_addr(addr);
         info!(%addr, "node passive upstream listener bound");
@@ -53,9 +52,18 @@ fn root_fallback_addr(config: &NodeConfig, mode: &NodeMode) -> Option<String> {
     }
 }
 
+fn existing_uuid_opt(ctx: &NodeContext) -> Option<String> {
+    let cur = ctx.uuid();
+    if cur != TEMP_UUID && cur.len() == 10 {
+        Some(cur)
+    } else {
+        None
+    }
+}
+
 async fn open_initial_upstream(
     ctx: &Arc<NodeContext>,
-    passive: Option<&Arc<TcpListener>>,
+    passive: Option<&TransportListener>,
     reuse_rx: &mut Option<tokio::sync::mpsc::Receiver<(Session, String)>>,
 ) -> Result<(Session, String), TransportError> {
     let mut shutdown_rx = ctx.subscribe_shutdown();
@@ -63,17 +71,21 @@ async fn open_initial_upstream(
         if ctx.is_shutting_down() {
             return Err(TransportError::ChannelClosed);
         }
+        let persisted = existing_uuid_opt(ctx);
         match &ctx.config.mode {
             NodeMode::Active {
                 connect_addr,
                 reconnect_secs,
             } => {
                 let attempt = tokio::select! {
-                    r = connect_upstream_once(&ctx.config.upstream, connect_addr, None) => r,
+                    r = connect_upstream_once(&ctx.config.upstream, connect_addr, persisted.as_deref()) => r,
                     _ = shutdown_rx.changed() => return Err(TransportError::ChannelClosed),
                 };
                 match attempt {
-                    Ok(v) => return Ok(v),
+                    Ok(v) => {
+                        ctx.set_uuid(&v.1);
+                        return Ok(v);
+                    }
                     Err(e) if *reconnect_secs == 0 => return Err(e),
                     Err(e) => {
                         debug!(error = %e, "initial active connect failed; retrying");
@@ -92,7 +104,10 @@ async fn open_initial_upstream(
                         _ = shutdown_rx.changed() => return Err(TransportError::ChannelClosed),
                     };
                     match attempt {
-                        Ok(ch) => return Ok(ch),
+                        Ok(ch) => {
+                            ctx.set_uuid(&ch.1);
+                            return Ok(ch);
+                        }
                         Err(e) => {
                             tokio::time::sleep(Duration::from_millis(200)).await;
                             if ctx.is_shutting_down() {
@@ -105,11 +120,14 @@ async fn open_initial_upstream(
 
                 let addr = listen_addr.clone();
                 let attempt = tokio::select! {
-                    r = accept_plain_root_once(ctx, passive, &addr, None) => r,
+                    r = accept_plain_root_once(ctx, passive, &addr, persisted.as_deref()) => r,
                     _ = shutdown_rx.changed() => return Err(TransportError::ChannelClosed),
                 };
                 match attempt {
-                    Ok(ch) => return Ok(ch),
+                    Ok(ch) => {
+                        ctx.set_uuid(&ch.1);
+                        return Ok(ch);
+                    }
                     Err(e) => {
                         debug!(error = %e, "initial upstream accept failed, retrying");
                         tokio::select! {
@@ -125,7 +143,7 @@ async fn open_initial_upstream(
 
 async fn accept_plain_root_once(
     ctx: &Arc<NodeContext>,
-    passive: Option<&Arc<TcpListener>>,
+    passive: Option<&TransportListener>,
     listen_addr: &str,
     current_uuid: Option<&str>,
 ) -> Result<(Session, String), TransportError> {
@@ -135,7 +153,9 @@ async fn accept_plain_root_once(
             .await
             .map(|(ch, uuid, _)| (ch, uuid));
     }
-    let listener = bind_reuse_tcp_listener(&expand_bind_spec(listen_addr), false).await?;
+    let listener = ep
+        .bind_listener(&expand_bind_spec(listen_addr), false)
+        .await?;
     accept_upstream_from_listener(&listener, ep, current_uuid)
         .await
         .map(|(ch, uuid, _)| (ch, uuid))
@@ -143,7 +163,7 @@ async fn accept_plain_root_once(
 
 async fn reconnect_upstream(
     ctx: &Arc<NodeContext>,
-    passive: Option<&Arc<TcpListener>>,
+    passive: Option<&TransportListener>,
     reuse_rx: &mut Option<tokio::sync::mpsc::Receiver<(Session, String)>>,
 ) -> Option<(Session, String)> {
     match &ctx.config.mode {
@@ -183,15 +203,46 @@ async fn reconnect_upstream(
     }
 }
 
+/// Negotiates E2E `X25519 + ChaCha20-Poly1305` session keys with `CONTROLLER_UUID` and then
+/// announces `MyInfo` (and re-onlined children) inside the authenticated E2E session.
+pub(crate) fn spawn_e2e_and_initial_announcements(ctx: Arc<NodeContext>, is_reconnect: bool) {
+    tokio::spawn(async move {
+        let ready_rx = match ctx.begin_e2e_handshake().await {
+            Ok(rx) => rx,
+            Err(_) => return,
+        };
+
+        match tokio::time::timeout(Duration::from_secs(10), ready_rx).await {
+            Ok(Ok(true)) => {}
+            _ => {
+                warn!(uuid = %ctx.uuid(), "E2E key establishment or --server-pubkey verification failed; disconnecting upstream");
+                ctx.force_disconnect_upstream();
+                return;
+            }
+        }
+
+        let msg = build_my_info_message(&ctx.uuid(), &ctx.memo());
+        if ctx.send_to_controller(&msg).await.is_err() {
+            debug!("failed to send MYINFO to controller");
+            return;
+        }
+        if is_reconnect {
+            ctx.tell_admin_children_reonline().await;
+            ctx.broadcast_to_children(&Message::UpstreamReonline { ok: 1 })
+                .await;
+        }
+    });
+}
+
 async fn run_node(
     ctx: Arc<NodeContext>,
-    passive_listener: Option<Arc<TcpListener>>,
+    passive_listener: Option<TransportListener>,
 ) -> Result<(), TransportError> {
     let mut shutdown_rx = ctx.subscribe_shutdown();
 
     let mut reuse_rx = match (
         &root_fallback_addr(&ctx.config, &ctx.config.mode),
-        passive_listener.as_ref(),
+        passive_listener.as_ref().and_then(|l| l.as_tcp()),
     ) {
         (Some(fb), Some(l)) => Some(spawn_root_reuse_acceptor(
             l.clone(),
@@ -219,16 +270,14 @@ async fn run_node(
         let ((mut reader, tx, writer_task), link_uuid) =
             pending_link.take().expect("pending session link available");
         ctx.set_uuid(&link_uuid);
+        reader.set_local_uuid(&link_uuid);
+        reader.set_keyring(Some(ctx.e2e_keyring().clone()));
         ctx.set_upstream(Some(tx.clone()));
+        ctx.touch_inbound_activity();
         info!(uuid = %ctx.uuid(), "upstream session established (or restored)");
         let mut gen_rx = ctx.subscribe_upstream_gen();
 
-        send_initial_announcements(&ctx).await;
-        if !is_first_session {
-            ctx.tell_admin_children_reonline().await;
-            ctx.broadcast_to_children(&Message::UpstreamReonline { ok: 1 })
-                .await;
-        }
+        spawn_e2e_and_initial_announcements(ctx.clone(), !is_first_session);
         is_first_session = false;
 
         let link_dropped = run_session_loop(&ctx, &mut reader, &mut shutdown_rx, &mut gen_rx).await;
@@ -274,32 +323,42 @@ async fn run_node(
     Ok(())
 }
 
-async fn send_initial_announcements(ctx: &Arc<NodeContext>) {
-    let msg = build_my_info_message(&ctx.uuid(), &ctx.memo());
-    if ctx.send_to_controller(&msg).await.is_err() {
-        debug!("failed to send MYINFO to controller");
-    }
-}
-
-/// Returns `true` when exiting because the upstream link dropped, `false` on graceful shutdown.
 async fn run_session_loop(
     ctx: &Arc<NodeContext>,
     reader: &mut FrameReader<ReadHalf<BoxStream>>,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
     gen_rx: &mut tokio::sync::watch::Receiver<u64>,
 ) -> bool {
+    let hb_timeout = ctx.config.heartbeat_timeout_secs;
+    let mut watchdog = tokio::time::interval(Duration::from_secs(2));
+    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => return false,
             _ = gen_rx.changed() => return !ctx.is_shutting_down(),
+            _ = watchdog.tick(), if hb_timeout > 0 => {
+                if ctx.millis_since_last_inbound() > hb_timeout.saturating_mul(1000) {
+                    warn!(uuid = %ctx.uuid(), hb_timeout, "upstream heartbeat timeout exceeded; tripping circuit breaker");
+                    return true;
+                }
+            }
             frame = reader.read_frame() => {
                 match frame {
                     Ok(InboundFrame::Local { header, message }) => {
+                        ctx.touch_inbound_activity();
                         dispatch_local(ctx.clone(), header, message).await;
                     }
                     Ok(InboundFrame::Forward { mut header, opaque_payload }) => {
-                        relay_downstream(ctx, &mut header, &opaque_payload).await;
+                        ctx.touch_inbound_activity();
+                        if let Some(next_hop) = header.pop_next_hop() {
+                            if let Some(child_tx) = ctx.peers.sender_for(&next_hop) {
+                                let _ = child_tx.send_passthrough(&header, &opaque_payload).await;
+                            } else {
+                                debug!(%next_hop, "dropping transit frame for unknown child");
+                            }
+                        }
                     }
                     Err(e) => {
                         debug!(error = %e, "upstream reader terminated");
@@ -308,19 +367,8 @@ async fn run_session_loop(
                 }
             }
         }
-    }
-}
-
-async fn relay_downstream(ctx: &Arc<NodeContext>, header: &mut Header, opaque_payload: &[u8]) {
-    let target_tx = match header.pop_next_hop() {
-        Some(next) if !next.is_empty() => ctx.peers.sender_for(&next),
-        _ => None,
-    }
-    .or_else(|| ctx.peers.sender_for(&header.accepter));
-
-    if let Some(tx) = target_tx {
-        if let Err(e) = tx.send_passthrough(header, opaque_payload).await {
-            debug!(error = %e, accepter = %header.accepter, "failed to relay frame to child");
+        if ctx.is_shutting_down() {
+            return false;
         }
     }
 }

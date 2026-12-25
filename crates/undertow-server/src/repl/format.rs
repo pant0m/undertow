@@ -140,6 +140,9 @@ pub fn format_event(ev: &ControllerEvent) -> Option<String> {
         }
         ControllerEvent::NodeDetailUpdated { .. } => None,
         ControllerEvent::MemoUpdated { .. } => None,
+        ControllerEvent::NodeRevoked { uuid, identity } => Some(format!(
+            "[*] Node revoked permanently: uuid={uuid} ({identity})"
+        )),
         ControllerEvent::Info(s) | ControllerEvent::Warning(s) => Some(format!("[*] {s}")),
     }
 }

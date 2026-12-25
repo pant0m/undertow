@@ -1,18 +1,25 @@
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use undertow_core::{normalize_cli_flags, resolve_tls_domain};
-use undertow_node::{spawn_node, NodeConfig, NodeMode};
+use undertow_node::{spawn_node, IpCidr, NodeConfig, NodeMode, NodeSandboxPolicy};
 use undertow_transport::endpoint::{EndpointConfig, UpstreamProxy, WireMode};
+use undertow_transport::parse_ed25519_pubkey_hex;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "undertow-node",
-    about = "Undertow multi-hop network relay node"
+    about = "Undertow multi-hop zero-trust network relay node"
 )]
 struct NodeArgs {
-    /// Shared secret for frame encryption and pre-authentication
+    /// Shared secret passphrase (prefer --secret-file or UNDERTOW_SECRET env var in production)
     #[arg(short = 's', long = "secret", default_value = "")]
     secret: String,
+
+    /// Read shared secret from file (avoids exposing secret in `ps aux`)
+    #[arg(long = "secret-file")]
+    secret_file: Option<PathBuf>,
 
     /// Passive listen port or ip:port
     #[arg(short = 'l', long = "listen")]
@@ -26,21 +33,49 @@ struct NodeArgs {
     #[arg(long = "reconnect", default_value_t = 0)]
     reconnect: u64,
 
-    /// Enable TLS transport on both upstream and downstream links
+    /// Enable TLS 1.3 transport on TCP/WS/HTTP links (`quic` always uses TLS 1.3)
     #[arg(long = "tls-enable", default_value_t = false)]
     tls_enable: bool,
 
-    /// Upstream transport mode: raw, ws or http
+    /// Upstream transport mode: raw, ws, quic or http
     #[arg(long = "up", default_value = "raw")]
     up: String,
 
-    /// Downstream transport mode: raw, ws or http
+    /// Downstream transport mode: raw, ws, quic or http
     #[arg(long = "down", default_value = "raw")]
     down: String,
 
-    /// SNI domain name for TLS
+    /// WebSocket upgrade URI path when using `ws`
+    #[arg(long = "ws-path")]
+    ws_path: Option<String>,
+
+    /// SNI domain name for TLS / QUIC
     #[arg(long = "domain", default_value = "")]
     domain: String,
+
+    /// Optional PEM X.509 certificate chain for passive TLS/WSS/QUIC listeners
+    #[arg(long = "tls-cert")]
+    tls_cert: Option<PathBuf>,
+
+    /// Optional PEM private key for passive TLS/WSS/QUIC listeners
+    #[arg(long = "tls-key")]
+    tls_key: Option<PathBuf>,
+
+    /// Optional expected SHA-256 hex fingerprint of upstream server TLS certificate
+    #[arg(long = "tls-pin-sha256")]
+    tls_pin_sha256: Option<String>,
+
+    /// Expected 64-hex-char Ed25519 public key of the genuine `undertow-server`
+    #[arg(long = "server-pubkey")]
+    server_pubkey: Option<String>,
+
+    /// Persistent node identity file (`0600`) retaining UUID and Ed25519 keypair across reboots
+    #[arg(long = "id-file")]
+    id_file: Option<PathBuf>,
+
+    /// Upstream heartbeat inactivity timeout in seconds (0 = disabled)
+    #[arg(long = "heartbeat-timeout", default_value_t = 0)]
+    heartbeat_timeout: u64,
 
     /// SOCKS5 proxy address for upstream active connections (ip:port)
     #[arg(long = "socks5-proxy", default_value = "")]
@@ -66,13 +101,54 @@ struct NodeArgs {
     #[arg(long = "report", default_value = "")]
     report: String,
 
-    /// Character set compatibility flag (utf-8 or gbk; accepted for parity)
+    /// Character set flag (utf-8 or gbk)
     #[arg(long = "cs", default_value = "utf-8")]
     charset: String,
 
     /// Initial memo to report to the controller
     #[arg(long = "memo", default_value = "")]
     memo: String,
+
+    /// Disable remote interactive shell execution on this node
+    #[arg(long = "disable-shell", default_value_t = false)]
+    disable_shell: bool,
+
+    /// Disable outbound SSH / SSHTunnel capability on this node
+    #[arg(long = "disable-ssh", default_value_t = false)]
+    disable_ssh: bool,
+
+    /// Disable file upload and download capability on this node
+    #[arg(long = "disable-file", default_value_t = false)]
+    disable_file: bool,
+
+    /// Restrict all file uploads and downloads strictly inside this directory sandbox
+    #[arg(long = "file-root")]
+    file_root: Option<PathBuf>,
+
+    /// Block SOCKS5/Forward/SSH access to loopback, RFC1918 private IPs, and cloud IMDS (169.254.169.254)
+    #[arg(long = "deny-private-targets", default_value_t = false)]
+    deny_private_targets: bool,
+
+    /// Explicit destination CIDR allowlist for SOCKS5/Forward/SSH (repeatable, e.g. --allow-cidr 10.20.0.0/16)
+    #[arg(long = "allow-cidr")]
+    allow_cidr: Vec<String>,
+}
+
+fn resolve_secret(cli_secret: &str, secret_file: Option<&PathBuf>) -> Result<String> {
+    if let Some(path) = secret_file {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read --secret-file {}", path.display()))?;
+        return Ok(content.trim_end_matches(['\r', '\n']).to_string());
+    }
+    if !cli_secret.is_empty() {
+        return Ok(cli_secret.to_string());
+    }
+    if let Ok(env_sec) = std::env::var("UNDERTOW_SECRET") {
+        if !env_sec.is_empty() {
+            return Ok(env_sec);
+        }
+    }
+    Ok(String::new())
 }
 
 #[tokio::main]
@@ -91,7 +167,38 @@ async fn main() -> Result<()> {
         anyhow::bail!("charset must be 'utf-8' or 'gbk'");
     }
 
-    let mode = match (&args.listen, &args.connect, args.rehost.is_empty(), args.report.is_empty()) {
+    let secret = resolve_secret(&args.secret, args.secret_file.as_ref())?;
+    let server_pubkey = match args
+        .server_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(hex_str) => Some(
+            parse_ed25519_pubkey_hex(hex_str)
+                .context("invalid --server-pubkey: expected 64 hex characters")?,
+        ),
+        None => match std::env::var("UNDERTOW_SERVER_PUBKEY") {
+            Ok(v) if !v.trim().is_empty() => Some(
+                parse_ed25519_pubkey_hex(v.trim())
+                    .context("invalid UNDERTOW_SERVER_PUBKEY: expected 64 hex characters")?,
+            ),
+            _ => None,
+        },
+    };
+
+    let mut allow_cidrs = Vec::with_capacity(args.allow_cidr.len());
+    for raw_cidr in &args.allow_cidr {
+        let parsed = IpCidr::parse(raw_cidr).map_err(|e| anyhow::anyhow!(e))?;
+        allow_cidrs.push(parsed);
+    }
+
+    let mode = match (
+        &args.listen,
+        &args.connect,
+        args.rehost.is_empty(),
+        args.report.is_empty(),
+    ) {
         (None, None, false, false) => NodeMode::ReusePassive {
             listen_addr: format!("{}:{}", args.rehost, args.report),
             fallback_port: args.report.clone(),
@@ -120,33 +227,42 @@ async fn main() -> Result<()> {
         wire_mode: WireMode::parse(&args.up),
         tls_enable: args.tls_enable,
         domain: domain.clone(),
-        secret: args.secret.clone(),
+        secret: secret.clone(),
         proxy,
+        ws_path: args.ws_path.clone(),
+        tls_cert_path: args.tls_cert.clone(),
+        tls_key_path: args.tls_key.clone(),
+        tls_pin_sha256: args.tls_pin_sha256.clone(),
+        ..Default::default()
     };
     let downstream = EndpointConfig {
         wire_mode: WireMode::parse(&args.down),
         tls_enable: args.tls_enable,
         domain,
-        secret: args.secret,
+        secret,
         proxy: UpstreamProxy::Direct,
+        ws_path: args.ws_path,
+        tls_cert_path: args.tls_cert,
+        tls_key_path: args.tls_key,
+        tls_pin_sha256: args.tls_pin_sha256,
+        ..Default::default()
     };
 
-    let config = NodeConfig {
-        mode,
-        upstream,
-        downstream,
-        initial_memo: args.memo,
-        reuse_host: if args.rehost.is_empty() {
-            None
-        } else {
-            Some(args.rehost.clone())
-        },
-        report_port: if args.report.is_empty() {
-            None
-        } else {
-            Some(args.report.clone())
-        },
-        charset: args.charset.clone(),
+    let mut config = NodeConfig::basic(mode, upstream, downstream);
+    config.initial_memo = args.memo;
+    config.reuse_host = (!args.rehost.is_empty()).then_some(args.rehost);
+    config.report_port = (!args.report.is_empty()).then_some(args.report);
+    config.charset = args.charset;
+    config.id_file = args.id_file;
+    config.server_pubkey = server_pubkey;
+    config.heartbeat_timeout_secs = args.heartbeat_timeout;
+    config.sandbox = NodeSandboxPolicy {
+        disable_shell: args.disable_shell,
+        disable_ssh: args.disable_ssh,
+        disable_file: args.disable_file,
+        file_root: args.file_root,
+        deny_private_targets: args.deny_private_targets,
+        allow_cidrs,
     };
 
     let handle = spawn_node(config).await.context("failed to spawn node")?;

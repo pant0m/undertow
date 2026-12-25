@@ -24,6 +24,12 @@ fn shell_program_and_args() -> (&'static str, Vec<&'static str>) {
 }
 
 pub fn handle_shell_req(ctx: Arc<NodeContext>) {
+    if ctx.config.sandbox.disable_shell {
+        tokio::spawn(async move {
+            let _ = ctx.send_to_controller(&Message::ShellRes { ok: 0 }).await;
+        });
+        return;
+    }
     ctx.sessions.stop(NodeSessionKind::Shell);
 
     let (program, sh_args) = shell_program_and_args();
@@ -169,3 +175,5 @@ pub fn handle_shell_command(ctx: &Arc<NodeContext>, command: Vec<u8>) {
 pub fn handle_shell_exit(ctx: &Arc<NodeContext>) {
     ctx.sessions.stop(NodeSessionKind::Shell);
 }
+
+pub fn handle_shell_resize(_ctx: &Arc<NodeContext>, _cols: u16, _rows: u16) {}

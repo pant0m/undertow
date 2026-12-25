@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
 use undertow_core::parse_listen_addr;
 use undertow_protocol::{Message, CONTROLLER_UUID as CHILDFAKE_UUID};
 use undertow_transport::listener::{
-    bind_reuse_tcp_listener, peek_or_proxy_preauth, proxy_stream_with_prefix, PreauthPeekOutcome,
+    bind_reuse_tcp_listener, peek_or_proxy_preauth, proxy_stream_with_prefix, AcceptedConn,
+    PreauthPeekOutcome, TransportListener,
 };
 
 use crate::context::NodeContext;
@@ -31,7 +31,7 @@ async fn normal_listen(ctx: Arc<NodeContext>, addr: String) {
         }
     };
 
-    let listener = match TcpListener::bind(&bind_addr).await {
+    let listener = match ctx.config.downstream.bind_listener(&bind_addr, false).await {
         Ok(l) => l,
         Err(_) => {
             let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
@@ -61,7 +61,7 @@ async fn iptables_reuse_listen(ctx: Arc<NodeContext>) {
         }
     };
     let listener = match bind_reuse_tcp_listener(&bind_spec, false).await {
-        Ok(l) => l,
+        Ok(l) => TransportListener::Tcp(Arc::new(l)),
         Err(_) => {
             let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
             return;
@@ -81,7 +81,7 @@ async fn so_reuse_listen(ctx: Arc<NodeContext>) {
     };
     let bind_spec = format!("{host}:{report_port}");
     let listener = match bind_reuse_tcp_listener(&bind_spec, true).await {
-        Ok(l) => l,
+        Ok(l) => TransportListener::Tcp(Arc::new(l)),
         Err(_) => {
             let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
             return;
@@ -93,13 +93,13 @@ async fn so_reuse_listen(ctx: Arc<NodeContext>) {
 
 fn spawn_child_accept_loop(
     ctx: Arc<NodeContext>,
-    listener: TcpListener,
+    listener: TransportListener,
     fallback_addr: Option<String>,
 ) {
     let task_ctx = ctx.clone();
     let handle = tokio::spawn(async move {
         loop {
-            let (tcp, peer) = match listener.accept().await {
+            let conn = match listener.accept().await {
                 Ok(v) => v,
                 Err(_) => {
                     if task_ctx.is_shutting_down() {
@@ -112,39 +112,50 @@ fn spawn_child_accept_loop(
             if task_ctx.is_shutting_down() {
                 break;
             }
-            let peer_addr = peer.to_string();
+            let peer_addr = conn.peer_addr().to_string();
             let conn_ctx = task_ctx.clone();
             let fb = fallback_addr.clone();
             tokio::spawn(async move {
-                if let Some(fallback) = fb {
-                    let stream = match conn_ctx.config.downstream.wrap_server_tcp(tcp, None).await {
-                        Ok(s) => s,
-                        Err(_) => return,
-                    };
-                    match peek_or_proxy_preauth(stream, &conn_ctx.config.downstream.secret).await {
-                        PreauthPeekOutcome::Matched(stream) => {
-                            let (reader, tx, wt) = conn_ctx
-                                .config
-                                .downstream
-                                .spawn_channel(stream, CHILDFAKE_UUID);
+                match (fb, conn) {
+                    (Some(fallback), AcceptedConn::Tcp(tcp, _)) => {
+                        let stream =
+                            match conn_ctx.config.downstream.wrap_server_tcp(tcp, None).await {
+                                Ok(s) => s,
+                                Err(_) => return,
+                            };
+                        match peek_or_proxy_preauth(stream, &conn_ctx.config.downstream.secret)
+                            .await
+                        {
+                            PreauthPeekOutcome::Matched { stream, m1 } => {
+                                if let Ok((reader, tx, wt)) = conn_ctx
+                                    .config
+                                    .downstream
+                                    .accept_after_reuse_peek(stream, m1, CHILDFAKE_UUID)
+                                    .await
+                                {
+                                    let _ = handle_accepted_child_stream(
+                                        conn_ctx, reader, tx, wt, peer_addr,
+                                    )
+                                    .await;
+                                }
+                            }
+                            PreauthPeekOutcome::Fallback { stream, prefix } => {
+                                let _ = proxy_stream_with_prefix(stream, &prefix, &fallback).await;
+                            }
+                            PreauthPeekOutcome::Closed => {}
+                        }
+                    }
+                    (_, other_conn) => {
+                        if let Ok((reader, tx, wt)) = conn_ctx
+                            .config
+                            .downstream
+                            .accept_conn(other_conn, CHILDFAKE_UUID, None)
+                            .await
+                        {
                             let _ =
                                 handle_accepted_child_stream(conn_ctx, reader, tx, wt, peer_addr)
                                     .await;
                         }
-                        PreauthPeekOutcome::Fallback { stream, prefix } => {
-                            let _ = proxy_stream_with_prefix(stream, &prefix, &fallback).await;
-                        }
-                        PreauthPeekOutcome::Closed => {}
-                    }
-                } else {
-                    if let Ok((reader, tx, wt)) = conn_ctx
-                        .config
-                        .downstream
-                        .accept(tcp, CHILDFAKE_UUID, None)
-                        .await
-                    {
-                        let _ =
-                            handle_accepted_child_stream(conn_ctx, reader, tx, wt, peer_addr).await;
                     }
                 }
             });

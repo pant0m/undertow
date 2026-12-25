@@ -6,138 +6,23 @@ use std::time::Duration;
 
 use common::*;
 use rand::RngCore;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::AbortHandle;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::time::{timeout, Instant};
 use undertow_core::FileProgress;
 use undertow_node::{spawn_node, NodeMode};
-use undertow_protocol::{MAX_PAYLOAD_LEN, MAX_ROUTE_LEN};
 use undertow_server::ControllerConfig;
 use undertow_transport::endpoint::WireMode;
 
-struct RawTap {
-    addr: std::net::SocketAddr,
-    seen: Arc<Mutex<BTreeSet<u16>>>,
-    conn_aborts: Arc<Mutex<Vec<AbortHandle>>>,
-    accept_abort: AbortHandle,
-}
-
-impl Drop for RawTap {
-    fn drop(&mut self) {
-        self.accept_abort.abort();
-        for h in self.conn_aborts.lock().unwrap().drain(..) {
-            h.abort();
-        }
-    }
-}
-
-async fn pump_one_way<R, W>(
-    mut r: R,
-    mut w: W,
-    seen: Arc<Mutex<BTreeSet<u16>>>,
-) -> std::io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; 65_536];
-    let mut acc: Vec<u8> = Vec::with_capacity(131_072);
-    // Each TCP direction begins with a 16-byte PreAuth token before binary frames begin.
-    let mut preauth_left = 16usize;
-    loop {
-        let n = match r.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        w.write_all(&buf[..n]).await?;
-        let skip = preauth_left.min(n);
-        preauth_left -= skip;
-        acc.extend_from_slice(&buf[skip..n]);
-
-        let mut consumed = 0usize;
-        loop {
-            let rem = &acc[consumed..];
-            if rem.len() < 34 {
-                break;
-            }
-            let route_len = u32::from_be_bytes([rem[22], rem[23], rem[24], rem[25]]) as usize;
-            if route_len > MAX_ROUTE_LEN {
-                break;
-            }
-            let hdr_total = 34 + route_len;
-            if rem.len() < hdr_total {
-                break;
-            }
-            let data_len = u64::from_be_bytes([
-                rem[26 + route_len],
-                rem[27 + route_len],
-                rem[28 + route_len],
-                rem[29 + route_len],
-                rem[30 + route_len],
-                rem[31 + route_len],
-                rem[32 + route_len],
-                rem[33 + route_len],
-            ]);
-            if data_len > MAX_PAYLOAD_LEN as u64 {
-                break;
-            }
-            let total = hdr_total + data_len as usize;
-            if rem.len() < total {
-                break;
-            }
-            let mt = u16::from_be_bytes([rem[20], rem[21]]);
+fn attach_observer(cfg: &mut undertow_node::NodeConfig, seen: &Arc<Mutex<BTreeSet<u16>>>) {
+    let obs: undertow_transport::channel::FrameObserver = {
+        let seen = seen.clone();
+        Arc::new(move |mt| {
             seen.lock().unwrap().insert(mt);
-            consumed += total;
-        }
-        if consumed > 0 {
-            acc.drain(..consumed);
-        }
-        if acc.len() > 4 * 1024 * 1024 {
-            acc.clear();
-        }
-    }
-    let _ = w.shutdown().await;
-    Ok(())
-}
-
-async fn start_raw_tap(target: std::net::SocketAddr) -> RawTap {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let seen = Arc::new(Mutex::new(BTreeSet::new()));
-    let conn_aborts: Arc<Mutex<Vec<AbortHandle>>> = Arc::new(Mutex::new(Vec::new()));
-
-    let seen_srv = seen.clone();
-    let aborts_srv = conn_aborts.clone();
-    let accept_task = tokio::spawn(async move {
-        loop {
-            let Ok((in_c, _)) = listener.accept().await else {
-                break;
-            };
-            let Ok(out_c) = TcpStream::connect(target).await else {
-                continue;
-            };
-            in_c.set_nodelay(true).ok();
-            out_c.set_nodelay(true).ok();
-            let s1 = seen_srv.clone();
-            let s2 = seen_srv.clone();
-            let j = tokio::spawn(async move {
-                let (r1, w1) = in_c.into_split();
-                let (r2, w2) = out_c.into_split();
-                let a = pump_one_way(r1, w2, s1);
-                let b = pump_one_way(r2, w1, s2);
-                let _ = tokio::join!(a, b);
-            });
-            aborts_srv.lock().unwrap().push(j.abort_handle());
-        }
-    });
-
-    RawTap {
-        addr,
-        seen,
-        conn_aborts,
-        accept_abort: accept_task.abort_handle(),
-    }
+        })
+    };
+    cfg.upstream.frame_observer = Some(obs.clone());
+    cfg.downstream.frame_observer = Some(obs);
 }
 
 async fn wait_predicate<F: Fn() -> bool>(dur: Duration, what: &str, pred: F) {
@@ -165,18 +50,16 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
     cfg.heartbeat = true;
     cfg.root_reconnect = true;
     cfg.reconnect_interval_secs = 1;
+    let seen = Arc::new(Mutex::new(BTreeSet::new()));
+    if tap {
+        let s = seen.clone();
+        cfg.frame_observer = Some(Arc::new(move |mt| {
+            s.lock().unwrap().insert(mt);
+        }));
+    }
     let ctrl = undertow_server::Controller::start(cfg).await.unwrap();
     let ctrl_addr = ctrl.local_addr().unwrap();
-
-    let root_tap = if tap {
-        Some(start_raw_tap(ctrl_addr).await)
-    } else {
-        None
-    };
-    let root_connect_target = root_tap
-        .as_ref()
-        .map(|t| t.addr.to_string())
-        .unwrap_or_else(|| ctrl_addr.to_string());
+    let root_connect_target = ctrl_addr.to_string();
 
     // Root node N0 (real server-side active client connecting upstream to controller/tap).
     let n0_cfg = make_node_config(
@@ -189,6 +72,10 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
         tls,
         &secret,
     );
+    let mut n0_cfg = n0_cfg;
+    if tap {
+        attach_observer(&mut n0_cfg, &seen);
+    }
     let n0 = spawn_node(n0_cfg).await.unwrap();
     ctrl.wait_until_ready(Duration::from_secs(20))
         .await
@@ -201,7 +88,7 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
     let n0_uuid = wait_assigned_uuid(&n0).await;
 
     // Passive child N1 behind root N0 (second real node), linked through tap2 when in raw tap mode.
-    let n1 = spawn_node(make_node_config(
+    let mut n1_cfg = make_node_config(
         NodeMode::Passive {
             listen_addr: "127.0.0.1:0".to_string(),
         },
@@ -209,19 +96,12 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
         wire,
         tls,
         &secret,
-    ))
-    .await
-    .unwrap();
-    let n1_real_addr = n1.listen_addr().unwrap();
-    let child_tap = if tap {
-        Some(start_raw_tap(n1_real_addr).await)
-    } else {
-        None
-    };
-    let child_dial_addr = child_tap
-        .as_ref()
-        .map(|t| t.addr.to_string())
-        .unwrap_or_else(|| n1_real_addr.to_string());
+    );
+    if tap {
+        attach_observer(&mut n1_cfg, &seen);
+    }
+    let n1 = spawn_node(n1_cfg).await.unwrap();
+    let child_dial_addr = n1.listen_addr().unwrap().to_string();
     connect_node_retry(&ctrl, &n0_uuid, &child_dial_addr, Duration::from_secs(20))
         .await
         .expect("connect passive child N1 via root N0");
@@ -537,7 +417,7 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
     assert!(ctrl.backward_info(&n1_uuid).is_empty());
 
     // 10. SHUTDOWN (52) to remote node -> node shuts down -> parent sends NODEOFFLINE (48).
-    let sd_child = spawn_node(make_node_config(
+    let mut sd_cfg = make_node_config(
         NodeMode::Passive {
             listen_addr: "127.0.0.1:0".to_string(),
         },
@@ -545,9 +425,11 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
         wire,
         tls,
         &secret,
-    ))
-    .await
-    .unwrap();
+    );
+    if tap {
+        attach_observer(&mut sd_cfg, &seen);
+    }
+    let sd_child = spawn_node(sd_cfg).await.unwrap();
     connect_node_retry(
         &ctrl,
         &n0_uuid,
@@ -601,6 +483,8 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
     collect_session_until(&sh_post, "POST_RECONNECT_128", Duration::from_secs(15))
         .await
         .expect("post-reconnect shell output");
+    let _ = ctrl.shell_resize(&n1_uuid, 120, 40).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     sh_post.send_line("exit").await.unwrap();
     sh_post.close().await;
 
@@ -617,28 +501,24 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
     n0.shutdown();
     drop((ssh_srv, sd_child));
 
-    if let (Some(t1), Some(t2)) = (root_tap, child_tap) {
-        let mut union = t1.seen.lock().unwrap().clone();
-        let s2 = t2.seen.lock().unwrap();
-        for t in s2.iter() {
-            union.insert(*t);
-        }
-        return union;
+    if tap {
+        let result = seen.lock().unwrap().clone();
+        return result;
     }
     BTreeSet::new()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn raw_all_54_message_types_observed_on_real_tcp_sockets_and_all_features() {
+async fn raw_all_58_message_types_observed_via_frame_observer_and_all_features() {
     let seen = run_live_suite(WireMode::Raw, false, true).await;
-    let expected: BTreeSet<u16> = (0u16..=53).collect();
+    let expected: BTreeSet<u16> = (0u16..=57).collect();
     let missing: Vec<u16> = expected.difference(&seen).copied().collect();
     assert!(
         missing.is_empty(),
-        "expected all 54 wire message types 0..=53 on live TCP sockets; missing={missing:?}, observed {} types",
+        "expected all 58 wire message types 0..=57 via frame observer; missing={missing:?}, observed {} types",
         seen.len()
     );
-    assert_eq!(seen.len(), 54);
+    assert_eq!(seen.len(), 58);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]

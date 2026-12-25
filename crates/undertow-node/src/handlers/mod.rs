@@ -16,6 +16,14 @@ use crate::context::NodeContext;
 
 pub async fn dispatch_local(ctx: Arc<NodeContext>, header: Header, message: Message) {
     match message {
+        Message::E2eKeyEstablish {
+            ctrl_eph_pub,
+            server_signature,
+        } => {
+            if !ctx.complete_e2e_handshake(ctrl_eph_pub, &server_signature) {
+                ctx.force_disconnect_upstream();
+            }
+        }
         Message::MyMemo { memo } => {
             ctx.set_memo(memo);
         }
@@ -46,6 +54,7 @@ pub async fn dispatch_local(ctx: Arc<NodeContext>, header: Header, message: Mess
         Message::ShellReq { .. } => shell::handle_shell_req(ctx),
         Message::ShellCommand { command } => shell::handle_shell_command(&ctx, command),
         Message::ShellExit { .. } => shell::handle_shell_exit(&ctx),
+        Message::ShellResize { cols, rows } => shell::handle_shell_resize(&ctx, cols, rows),
         Message::SSHReq {
             method,
             addr,
@@ -108,14 +117,13 @@ pub async fn dispatch_local(ctx: Arc<NodeContext>, header: Header, message: Mess
                 .await;
         }
         Message::UpstreamReonline { .. } => {
-            let my_info = crate::handshake::build_my_info_message(&ctx.uuid(), &ctx.memo());
-            let _ = ctx.send_to_controller(&my_info).await;
-            ctx.tell_admin_children_reonline().await;
-            ctx.broadcast_to_children(&Message::UpstreamReonline { ok: 1 })
-                .await;
+            crate::router::spawn_e2e_and_initial_announcements(ctx, true);
         }
-        Message::Heartbeat { .. } => {
+        Message::Heartbeat { ping } => {
             ctx.record_heartbeat();
+            let _ = ctx
+                .send_to_controller(&Message::HeartbeatAck { pong: ping })
+                .await;
         }
         Message::Shutdown { .. } => {
             ctx.trigger_shutdown();

@@ -257,8 +257,31 @@ async fn run_tcp_connect(
     target: SocksAddr,
     mut reader: StepReader,
 ) {
-    let host = target.host_string();
-    let stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), target.port))).await {
+    let target_str = target.to_host_port_string();
+    let addrs = match ctx
+        .config
+        .sandbox
+        .resolve_permitted_target(&target_str)
+        .await
+    {
+        Ok(v) => v,
+        Err(_) => {
+            send_socks_tcp_bytes(&ctx, seq, SOCKS5_HOST_UNREACHABLE.to_vec()).await;
+            finish_session(&ctx, seq).await;
+            return;
+        }
+    };
+    let connect_fut = async {
+        let mut last_err = std::io::Error::other("no permitted addresses");
+        for sa in addrs {
+            match TcpStream::connect(sa).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    };
+    let stream = match timeout(CONNECT_TIMEOUT, connect_fut).await {
         Ok(Ok(s)) => s,
         _ => {
             send_socks_tcp_bytes(&ctx, seq, SOCKS5_HOST_UNREACHABLE.to_vec()).await;
@@ -355,8 +378,7 @@ async fn run_udp_associate(
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (udp_data_tx, mut udp_data_rx) = mpsc::channel::<Bytes>(256);
-    ctx.socks
-        .register_udp_session(seq, ready_tx, udp_data_tx);
+    ctx.socks.register_udp_session(seq, ready_tx, udp_data_tx);
 
     let source_addr = client_addr.to_host_port_string();
     if ctx
@@ -412,8 +434,14 @@ async fn run_udp_associate(
                 match maybe_dgram {
                     Some(dgram) => {
                         if let Ok((dest, payload)) = socks5::decode_udp_datagram(&dgram) {
-                            let host = dest.host_string();
-                            let _ = udp_sock.send_to(payload, (host.as_str(), dest.port)).await;
+                            let target_str = dest.to_host_port_string();
+                            if let Ok(addrs) =
+                                ctx.config.sandbox.resolve_permitted_target(&target_str).await
+                            {
+                                if let Some(sa) = addrs.first() {
+                                    let _ = udp_sock.send_to(payload, sa).await;
+                                }
+                            }
                         }
                     }
                     None => break,

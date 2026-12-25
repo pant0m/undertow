@@ -4,7 +4,7 @@ use std::time::Duration;
 use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use tokio::time::timeout;
 use undertow_protocol::{Message, CONTROLLER_UUID};
-use undertow_transport::{active_preauth, BoxStream};
+use undertow_transport::{active_handshake, BoxStream};
 
 use crate::context::NodeContext;
 use crate::handshake::handle_dialed_child_stream;
@@ -33,6 +33,14 @@ pub fn handle_ssh_tunnel_req(
     password: String,
     certificate: Vec<u8>,
 ) {
+    if ctx.config.sandbox.disable_ssh {
+        tokio::spawn(async move {
+            let _ = ctx
+                .send_to_controller(&Message::SSHTunnelRes { ok: 0 })
+                .await;
+        });
+        return;
+    }
     tokio::spawn(async move {
         tracing::debug!(method, %addr, %port, %username, "sshtunnel request received");
         let res = start_ssh_tunnel(
@@ -77,6 +85,11 @@ async fn start_ssh_tunnel(
     if target_port == 0 {
         return Err("target port must be non-zero".into());
     }
+    ctx.config
+        .sandbox
+        .resolve_permitted_target(addr)
+        .await
+        .map_err(|_| "target prohibited by node sandbox policy".to_string())?;
 
     let handle = connect_ssh_client(addr, method, username, password, certificate).await?;
     let handle = Arc::new(tokio::sync::Mutex::new(handle));
@@ -95,11 +108,18 @@ async fn start_ssh_tunnel(
     .map_err(|e| format!("direct-tcpip channel failed: {e}"))?;
 
     let mut stream: BoxStream = Box::new(channel.into_stream());
-    active_preauth(&mut stream, &ctx.config.downstream.secret)
-        .await
-        .map_err(|e| format!("sshtunnel preauth to target failed: {e}"))?;
+    let outcome = active_handshake(
+        &mut stream,
+        &ctx.config.downstream.secret,
+        &ctx.config.downstream.handshake_auth,
+    )
+    .await
+    .map_err(|e| format!("sshtunnel handshake to target failed: {e}"))?;
 
-    let (reader, tx, writer_task) = ctx.config.downstream.spawn_channel(stream, CONTROLLER_UUID);
+    let (reader, tx, writer_task) =
+        ctx.config
+            .downstream
+            .spawn_channel_with_outcome(stream, CONTROLLER_UUID, outcome);
     let peer_label = format!("127.0.0.1:{target_port}");
     let child_uuid = handle_dialed_child_stream(
         ctx.clone(),

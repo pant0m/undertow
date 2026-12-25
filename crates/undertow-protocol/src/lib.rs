@@ -993,6 +993,25 @@ pub fn seal_payload_envelope(
 
 /// Opens an authenticated v2 security envelope and enforces anti-downgrade once an E2E session
 /// is active for `(header.sender, header.accepter)`.
+pub fn open_bootstrap_envelope(
+    header: &Header,
+    envelope: &[u8],
+    bootstrap_key: Option<&[u8; AEAD_KEY_LEN]>,
+) -> Result<Vec<u8>, ProtocolError> {
+    let (&tag, body) = envelope.split_first().ok_or(ProtocolError::UnexpectedEof {
+        needed: 1,
+        remaining: 0,
+    })?;
+    if tag != ENVELOPE_BOOTSTRAP_PSK {
+        return Err(ProtocolError::InvalidEnvelopeTag(tag));
+    }
+    Ok(chacha_open_random_nonce(
+        body,
+        &header.aad_bytes(),
+        bootstrap_key,
+    )?)
+}
+
 pub fn open_payload_envelope(
     header: &Header,
     envelope: &[u8],
@@ -1019,7 +1038,7 @@ pub fn open_payload_envelope(
             if has_e2e && !is_bootstrap_envelope_allowed(header.message_type) {
                 return Err(ProtocolError::DowngradeRejected(header.message_type));
             }
-            Ok(chacha_open_random_nonce(body, &aad, bootstrap_key)?)
+            open_bootstrap_envelope(header, envelope, bootstrap_key)
         }
         other => Err(ProtocolError::InvalidEnvelopeTag(other)),
     }
@@ -1075,12 +1094,7 @@ pub fn decode_frame_bytes(
     decode_frame_bytes_with_keyring(frame, local_uuid, bootstrap_key, None)
 }
 
-pub fn decode_frame_bytes_with_keyring(
-    mut frame: &[u8],
-    local_uuid: &str,
-    bootstrap_key: Option<&[u8; AEAD_KEY_LEN]>,
-    keyring: Option<&E2eKeyring>,
-) -> Result<InboundFrame, ProtocolError> {
+pub fn parse_wire_frame_parts(mut frame: &[u8]) -> Result<(Header, Bytes), ProtocolError> {
     ensure_rem(frame, FIXED_HEADER_PREFIX_LEN)?;
     let sender = String::from_utf8(frame[..NODE_ID_LEN].to_vec())?;
     frame.advance(NODE_ID_LEN);
@@ -1106,22 +1120,33 @@ pub fn decode_frame_bytes_with_keyring(
     ensure_rem(frame, data_len_usize)?;
     let data = &frame[..data_len_usize];
 
-    let header = Header {
-        sender,
-        accepter,
-        message_type,
-        route,
-    };
+    Ok((
+        Header {
+            sender,
+            accepter,
+            message_type,
+            route,
+        },
+        Bytes::copy_from_slice(data),
+    ))
+}
 
+pub fn decode_frame_bytes_with_keyring(
+    frame: &[u8],
+    local_uuid: &str,
+    bootstrap_key: Option<&[u8; AEAD_KEY_LEN]>,
+    keyring: Option<&E2eKeyring>,
+) -> Result<InboundFrame, ProtocolError> {
+    let (header, payload) = parse_wire_frame_parts(frame)?;
     if header.should_decrypt_for(local_uuid) {
-        let compressed = open_payload_envelope(&header, data, bootstrap_key, keyring)?;
+        let compressed = open_payload_envelope(&header, &payload, bootstrap_key, keyring)?;
         let plain = decompress_adaptive(&compressed)?;
         let message = Message::decode_payload(header.message_type, &plain)?;
         Ok(InboundFrame::Local { header, message })
     } else {
         Ok(InboundFrame::Forward {
             header,
-            opaque_payload: Bytes::copy_from_slice(data),
+            opaque_payload: payload,
         })
     }
 }
@@ -1244,7 +1269,8 @@ mod tests {
     #[test]
     fn all_supported_messages_roundtrip_and_passthrough() {
         let key = derive_psk("shared-key").unwrap();
-        let samples = vec![
+        let samples =
+            vec![
             Message::Hi {
                 greeting: "hello".into(),
                 uuid: TEMP_UUID.into(),

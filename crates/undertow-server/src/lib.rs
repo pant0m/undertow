@@ -6,6 +6,7 @@ pub(crate) mod heartbeat;
 pub(crate) mod link;
 pub mod repl;
 pub(crate) mod roots;
+pub mod security;
 pub(crate) mod services;
 
 pub use app::Controller;

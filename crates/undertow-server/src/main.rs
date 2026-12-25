@@ -266,45 +266,43 @@ async fn main() -> Result<()> {
         let _ = std::io::stdout().flush();
     }
 
-    let control_server = if args.daemon
-        || args.control_socket.is_some()
-        || args.control_addr.is_some()
-    {
-        let mut ctrl_cfg = ControlEndpointConfig {
-            unix_socket: args.control_socket.clone(),
-            tcp_addr: args.control_addr.clone(),
-            secret: args.secret.clone(),
+    let control_server =
+        if args.daemon || args.control_socket.is_some() || args.control_addr.is_some() {
+            let mut ctrl_cfg = ControlEndpointConfig {
+                unix_socket: args.control_socket.clone(),
+                tcp_addr: args.control_addr.clone(),
+                secret: args.secret.clone(),
+            };
+            if ctrl_cfg.unix_socket.is_none() && ctrl_cfg.tcp_addr.is_none() {
+                #[cfg(unix)]
+                {
+                    ctrl_cfg.unix_socket =
+                        Some(undertow_server::control::default_control_socket_path());
+                }
+                #[cfg(not(unix))]
+                {
+                    ctrl_cfg.tcp_addr =
+                        Some(undertow_server::control::DEFAULT_TCP_CONTROL_ADDR.to_string());
+                }
+            }
+            let srv = match ControlServer::start(controller.clone(), ctrl_cfg).await {
+                Ok(s) => s,
+                Err(e) => {
+                    controller.shutdown();
+                    return Err(e);
+                }
+            };
+            if let Some(p) = srv.unix_socket_path() {
+                println!("[*] Control socket listening on {}", p.display());
+            }
+            if let Some(a) = srv.tcp_local_addr() {
+                println!("[*] Control TCP listening on {a}");
+            }
+            let _ = std::io::stdout().flush();
+            Some(srv)
+        } else {
+            None
         };
-        if ctrl_cfg.unix_socket.is_none() && ctrl_cfg.tcp_addr.is_none() {
-            #[cfg(unix)]
-            {
-                ctrl_cfg.unix_socket =
-                    Some(undertow_server::control::default_control_socket_path());
-            }
-            #[cfg(not(unix))]
-            {
-                ctrl_cfg.tcp_addr =
-                    Some(undertow_server::control::DEFAULT_TCP_CONTROL_ADDR.to_string());
-            }
-        }
-        let srv = match ControlServer::start(controller.clone(), ctrl_cfg).await {
-            Ok(s) => s,
-            Err(e) => {
-                controller.shutdown();
-                return Err(e);
-            }
-        };
-        if let Some(p) = srv.unix_socket_path() {
-            println!("[*] Control socket listening on {}", p.display());
-        }
-        if let Some(a) = srv.tcp_local_addr() {
-            println!("[*] Control TCP listening on {a}");
-        }
-        let _ = std::io::stdout().flush();
-        Some(srv)
-    } else {
-        None
-    };
 
     if args.daemon {
         return run_daemon_resident(controller, control_server).await;

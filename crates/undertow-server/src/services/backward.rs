@@ -42,17 +42,24 @@ impl BackwardRegistry {
             .push(entry);
     }
 
-    fn metrics_for(&self, node_uuid: &str, rport: &str) -> Arc<TunnelMetrics> {
+    /// Looks up the server-authorized local target (`lport`) and metrics for `(node_uuid, rport)`.
+    /// Returns `None` if no `backward` mapping was registered by the operator on `(node_uuid, rport)`,
+    /// preventing a compromised client from forging `BackwardStart` to SSRF into the server's LAN.
+    fn authorized_target(
+        &self,
+        node_uuid: &str,
+        rport: &str,
+    ) -> Option<(String, Arc<TunnelMetrics>)> {
+        let target_key = port_key(rport);
         self.services
             .lock()
             .unwrap()
             .get(node_uuid)
             .and_then(|vec| {
                 vec.iter()
-                    .find(|e| port_key(&e.rport) == port_key(rport))
-                    .map(|e| e.metrics.clone())
+                    .find(|e| port_key(&e.rport) == target_key)
+                    .map(|e| (e.lport.clone(), e.metrics.clone()))
             })
-            .unwrap_or_default()
     }
 
     fn bind_seq(&self, seq: u64, key: String) {
@@ -199,21 +206,31 @@ pub(crate) async fn start_backward(
 pub(crate) fn handle_backward_start(
     inner: Arc<ControllerInner>,
     sender_uuid: String,
-    msg_uuid: String,
-    lport: String,
+    _untrusted_msg_uuid: String,
+    _untrusted_lport: String,
     rport: String,
 ) {
     tokio::spawn(async move {
-        let node_uuid = if msg_uuid.len() == 10 {
-            msg_uuid
-        } else {
-            sender_uuid
+        // Zero-Trust Untrusted-Client Enforcement:
+        // 1. Bind strictly to authenticated `sender_uuid` (never trust client-supplied `msg_uuid`).
+        // 2. Look up the server-registered `lport` for `(sender_uuid, rport)` and completely ignore
+        //    client-supplied `lport` to eliminate reverse-SSRF attacks from compromised clients.
+        let node_uuid = sender_uuid;
+        let Some((authorized_lport, metrics)) =
+            inner.backwards.authorized_target(&node_uuid, &rport)
+        else {
+            tracing::warn!(
+                node = %node_uuid,
+                %rport,
+                "blocked unauthorized BackwardStart request from client"
+            );
+            return;
         };
+
         let Some((route, tx)) = inner.route_and_sender(&node_uuid) else {
             return;
         };
 
-        let metrics = inner.backwards.metrics_for(&node_uuid, &rport);
         let seq = inner.next_global_seq();
         let rx = inner.backward_mux.register_stream(seq, &node_uuid, 256);
         let close_rx = inner.backward_mux.close_watch(seq);
@@ -254,10 +271,10 @@ pub(crate) fn handle_backward_start(
         }
         inner.fin_tracker.mark_remote_started(seq);
 
-        let target = if lport.contains(':') {
-            lport
+        let target = if authorized_lport.contains(':') {
+            authorized_lport
         } else {
-            format!("127.0.0.1:{lport}")
+            format!("127.0.0.1:{authorized_lport}")
         };
         match timeout(Duration::from_secs(10), TcpStream::connect(&target)).await {
             Ok(Ok(local_conn)) => {
@@ -325,7 +342,9 @@ pub(crate) async fn stop_backward(
         )
         .await
     {
-        inner.acks.cancel_ticket(AckKind::BackwardStop, node_uuid, ticket);
+        inner
+            .acks
+            .cancel_ticket(AckKind::BackwardStop, node_uuid, ticket);
         return Err(e).context("failed to send BACKWARDSTOP to node");
     }
 
@@ -358,15 +377,11 @@ pub(crate) async fn stop_backward(
 pub(crate) fn handle_backward_stop_done(
     inner: &Arc<ControllerInner>,
     all: u16,
-    msg_uuid: &str,
+    _untrusted_msg_uuid: &str,
     sender_uuid: &str,
     rport: &str,
 ) {
-    let node_uuid = if msg_uuid.len() == 10 {
-        msg_uuid
-    } else {
-        sender_uuid
-    };
+    let node_uuid = sender_uuid;
 
     if all == 1 {
         inner

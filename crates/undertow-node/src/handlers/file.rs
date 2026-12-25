@@ -20,7 +20,17 @@ pub async fn handle_file_stat_req(
     file_size: u64,
     slice_num: u64,
 ) {
-    let mut file = match create_destination(&filename).await {
+    let resolved_path = match ctx.config.sandbox.check_file_path(&filename, true) {
+        Ok(p) => p,
+        Err(_) => {
+            ctx.files.remove_incoming(&peer);
+            let _ = ctx
+                .send_to_controller(&Message::FileStatRes { ok: 0 })
+                .await;
+            return;
+        }
+    };
+    let mut file = match create_destination(&resolved_path.to_string_lossy()).await {
         Ok(f) => f,
         Err(_) => {
             ctx.files.remove_incoming(&peer);
@@ -127,7 +137,16 @@ pub fn handle_file_down_req(ctx: Arc<NodeContext>, file_path: String, filename: 
 }
 
 async fn send_file_to_controller(ctx: Arc<NodeContext>, file_path: String, filename: String) {
-    let mut src = match open_source(&file_path).await {
+    let resolved_path = match ctx.config.sandbox.check_file_path(&file_path, false) {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = ctx
+                .send_to_controller(&Message::FileDownRes { ok: 0 })
+                .await;
+            return;
+        }
+    };
+    let mut src = match open_source(&resolved_path.to_string_lossy()).await {
         Ok(s) => s,
         Err(_) => {
             let _ = ctx
@@ -152,7 +171,6 @@ async fn send_file_to_controller(ctx: Arc<NodeContext>, file_path: String, filen
         ctx.files.cancel_outgoing(&peer_key);
         return;
     }
-
     let proceed = match timeout(FILE_START_TIMEOUT, ok_rx).await {
         Ok(Ok(v)) => v,
         _ => false,

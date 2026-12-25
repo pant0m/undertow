@@ -90,6 +90,14 @@ impl SocksRegistry {
         Some((owner, ip))
     }
 
+    pub fn is_seq_owned_by(&self, seq: u64, sender_uuid: &str) -> bool {
+        self.seq_owner
+            .lock()
+            .unwrap()
+            .get(&seq)
+            .is_some_and(|owner| owner == sender_uuid)
+    }
+
     fn install_udp_relay(&self, seq: u64, entry: UdpRelayEntry) {
         if let Some(old) = self.udp_relays.lock().unwrap().insert(seq, entry) {
             old.abort.abort();

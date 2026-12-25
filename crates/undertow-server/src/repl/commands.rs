@@ -435,7 +435,9 @@ impl ReplSession {
                     "normal" | "0" | "1" => Ok((0, addr.as_str())),
                     "iptables" => Ok((1, "")),
                     "soreuse" | "3" => Ok((2, "")),
-                    _ => Err("Usage: listen [normal] <port|ip:port> | listen iptables | listen soreuse"),
+                    _ => Err(
+                        "Usage: listen [normal] <port|ip:port> | listen iptables | listen soreuse",
+                    ),
                 },
             };
             match parsed {
@@ -498,9 +500,9 @@ impl ReplSession {
                     return Ok(None);
                 };
                 let Ok(choice) = choice_ans.trim().parse::<usize>() else {
-                    return Err(ReplResult::ok(vec![
-                        "[*] Please input integer!".to_string()
-                    ]));
+                    return Err(ReplResult::ok(
+                        vec!["[*] Please input integer!".to_string()],
+                    ));
                 };
                 if choice > max_choice {
                     return Err(ReplResult::ok(vec![format!(

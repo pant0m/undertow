@@ -10,13 +10,13 @@ use undertow_core::{parse_listen_addr, ProgressCallback, StreamMux, Topology};
 use undertow_protocol::{Header, Message, CONTROLLER_UUID};
 use undertow_transport::channel::FrameSender;
 use undertow_transport::endpoint::EndpointConfig;
-use undertow_transport::listener::bind_reuse_tcp_listener;
 
 use crate::config::{
     BackwardServiceInfo, ControllerConfig, ControllerEvent, ControllerMode, ForwardServiceInfo,
     NodeStatusReport, SocksServiceInfo,
 };
 use crate::roots::RootLinkRegistry;
+use crate::security::NodeSecurityRegistry;
 use crate::services::backward::{self, BackwardRegistry};
 use crate::services::common::{AckKind, AckRegistry, FinTracker};
 use crate::services::file::{self, ServerFileRegistry};
@@ -25,8 +25,11 @@ use crate::services::session::{self, InteractiveSessionHandle, SessionRegistry};
 use crate::services::socks::{self, SocksRegistry};
 use crate::{heartbeat, link, services};
 
+mod security;
+
 pub(crate) struct ControllerInner {
     pub(crate) config: ControllerConfig,
+    pub(crate) security: NodeSecurityRegistry,
     pub(crate) endpoint: EndpointConfig,
     topology: RwLock<Topology>,
     pub(crate) roots: RootLinkRegistry,
@@ -103,6 +106,33 @@ impl ControllerInner {
 
     pub(crate) fn topology_root_uuids(&self) -> Vec<String> {
         self.topology.read().unwrap().root_uuids()
+    }
+
+    pub(crate) fn endpoint_for_target(&self, connect_addr: Option<&str>) -> EndpointConfig {
+        self.config.endpoint_with_security(
+            connect_addr,
+            self.security.server_identity(),
+            self.security.e2e_keyring(),
+        )
+    }
+
+    pub(crate) fn topology_child_count(&self, parent_uuid: &str) -> usize {
+        self.topology.read().unwrap().child_count_for(parent_uuid)
+    }
+
+    pub(crate) fn is_descendant_of(&self, target_uuid: &str, ancestor_uuid: &str) -> bool {
+        self.topology
+            .read()
+            .unwrap()
+            .is_descendant_of(target_uuid, ancestor_uuid)
+    }
+
+    pub(crate) fn root_for_node(&self, node_uuid: &str) -> Option<String> {
+        self.topology
+            .read()
+            .unwrap()
+            .root_for(node_uuid)
+            .map(str::to_string)
     }
 
     pub(crate) fn topology_node_uuids(&self) -> Vec<String> {
@@ -235,6 +265,7 @@ impl ControllerInner {
         }
         let removed = self.remove_node_cascade(root_uuid);
         for (id_num, uuid) in removed {
+            self.security.clear_node_e2e(&uuid);
             services::cleanup_node_services_ref(self, &uuid).await;
             self.notify_event(ControllerEvent::NodeOffline { id_num, uuid });
         }
@@ -276,10 +307,21 @@ pub struct Controller {
 
 impl Controller {
     pub async fn start(config: ControllerConfig) -> anyhow::Result<Self> {
-        let endpoint = config.endpoint();
+        let security = NodeSecurityRegistry::new(config.identity_file.as_deref())?;
+        let connect_hint = match &config.mode {
+            ControllerMode::Active { connect } => Some(connect.as_str()),
+            ControllerMode::ActiveList { connects } => connects.first().map(String::as_str),
+            ControllerMode::Passive { .. } => None,
+        };
+        let endpoint = config.endpoint_with_security(
+            connect_hint,
+            security.server_identity(),
+            security.e2e_keyring(),
+        );
         let (passive_listener, bound_addr) = match &config.mode {
             ControllerMode::Passive { listen } => {
-                let l = bind_reuse_tcp_listener(listen, false)
+                let l = endpoint
+                    .bind_listener(listen, false)
                     .await
                     .with_context(|| {
                         format!("failed to bind controller listen address {listen}")
@@ -299,6 +341,7 @@ impl Controller {
 
         let inner = Arc::new(ControllerInner {
             config,
+            security,
             endpoint,
             topology: RwLock::new(Topology::new()),
             roots: RootLinkRegistry::default(),
@@ -713,12 +756,6 @@ impl Controller {
 
     pub async fn del_memo(&self, node_uuid: &str) -> anyhow::Result<()> {
         self.add_memo(node_uuid, "").await
-    }
-
-    pub async fn shutdown_node(&self, node_uuid: &str) -> anyhow::Result<()> {
-        self.inner
-            .send_to_node(node_uuid, &Message::Shutdown { ok: 1 })
-            .await
     }
 
     pub fn force_disconnect_root(&self) {

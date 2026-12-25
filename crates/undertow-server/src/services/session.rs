@@ -56,7 +56,13 @@ impl SessionRegistry {
             .is_some_and(|e| e.id == id)
     }
 
-    fn insert(&self, kind: SessionKind, node_uuid: &str, id: u64, event_tx: mpsc::Sender<SessionEvent>) {
+    fn insert(
+        &self,
+        kind: SessionKind,
+        node_uuid: &str,
+        id: u64,
+        event_tx: mpsc::Sender<SessionEvent>,
+    ) {
         if let Some(prev) = self
             .slots
             .lock()

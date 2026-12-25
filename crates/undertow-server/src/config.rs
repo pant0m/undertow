@@ -1,7 +1,12 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use undertow_core::{resolve_tls_domain, MetricsSnapshot};
+use undertow_protocol::E2eKeyring;
+use undertow_transport::channel::FrameObserver;
 use undertow_transport::endpoint::{EndpointConfig, UpstreamProxy, WireMode};
+use undertow_transport::preauth::HandshakeAuth;
+use undertow_transport::IdentityKeyPair;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControllerMode {
@@ -10,20 +15,37 @@ pub enum ControllerMode {
     ActiveList { connects: Vec<String> },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ControllerConfig {
     pub mode: ControllerMode,
     pub secret: String,
     pub wire_mode: WireMode,
     pub tls_enable: bool,
     pub domain: String,
+    pub ws_path: Option<String>,
+    pub tls_cert_path: Option<PathBuf>,
+    pub tls_key_path: Option<PathBuf>,
+    pub tls_pin_sha256: Option<String>,
+    pub identity_file: Option<PathBuf>,
     pub proxy: UpstreamProxy,
     pub heartbeat: bool,
-    /// Whether `undertow-server` re-accepts/re-dials the root node after a root link drop with
-    /// `is_reconnect = 1`, reusing topology IDs. Defaults to `true`.
+    pub heartbeat_interval_secs: u64,
+    pub heartbeat_timeout_secs: u64,
     pub root_reconnect: bool,
-    /// Delay between active root reconnect attempts in seconds.
     pub reconnect_interval_secs: u64,
+    pub frame_observer: Option<FrameObserver>,
+}
+
+impl std::fmt::Debug for ControllerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControllerConfig")
+            .field("mode", &self.mode)
+            .field("wire_mode", &self.wire_mode)
+            .field("tls_enable", &self.tls_enable)
+            .field("domain", &self.domain)
+            .field("heartbeat", &self.heartbeat)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ControllerConfig {
@@ -34,23 +56,27 @@ impl ControllerConfig {
             wire_mode: WireMode::Raw,
             tls_enable: false,
             domain: "localhost".to_string(),
+            ws_path: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+            tls_pin_sha256: None,
+            identity_file: None,
             proxy: UpstreamProxy::Direct,
             heartbeat: false,
+            heartbeat_interval_secs: 10,
+            heartbeat_timeout_secs: 0,
             root_reconnect: true,
             reconnect_interval_secs: 2,
+            frame_observer: None,
         }
     }
 
-    pub fn endpoint(&self) -> EndpointConfig {
-        let connect_addr = match &self.mode {
-            ControllerMode::Active { connect } => Some(connect.as_str()),
-            ControllerMode::ActiveList { connects } => connects.first().map(String::as_str),
-            ControllerMode::Passive { .. } => None,
-        };
-        self.endpoint_for_target(connect_addr)
-    }
-
-    pub fn endpoint_for_target(&self, connect_addr: Option<&str>) -> EndpointConfig {
+    pub fn endpoint_with_security(
+        &self,
+        connect_addr: Option<&str>,
+        server_identity: &IdentityKeyPair,
+        keyring: &E2eKeyring,
+    ) -> EndpointConfig {
         let domain = resolve_tls_domain(&self.domain, connect_addr);
         EndpointConfig {
             wire_mode: self.wire_mode,
@@ -58,6 +84,17 @@ impl ControllerConfig {
             domain,
             secret: self.secret.clone(),
             proxy: self.proxy.clone(),
+            ws_path: self.ws_path.clone(),
+            tls_cert_path: self.tls_cert_path.clone(),
+            tls_key_path: self.tls_key_path.clone(),
+            tls_pin_sha256: self.tls_pin_sha256.clone(),
+            handshake_auth: HandshakeAuth {
+                local_identity: Some(server_identity.clone()),
+                expected_peer_pubkey: None,
+            },
+            e2e_keyring: Some(keyring.clone()),
+            frame_observer: self.frame_observer.clone(),
+            ..Default::default()
         }
     }
 }
@@ -91,6 +128,10 @@ pub enum ControllerEvent {
     MemoUpdated {
         uuid: String,
         memo: String,
+    },
+    NodeRevoked {
+        uuid: String,
+        identity: String,
     },
     Info(String),
     Warning(String),

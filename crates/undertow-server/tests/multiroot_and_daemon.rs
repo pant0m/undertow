@@ -19,9 +19,9 @@ use undertow_server::{Controller, ControllerConfig, ControllerMode};
 use undertow_transport::endpoint::WireMode;
 
 use common::{
-    add_child_via_connect, add_child_via_listen, backward_free_port_bounded,
-    ensure_node_bin_built, ensure_server_bin_built, free_port, init_test_tracing, make_endpoint,
-    sha256_hex_bytes, sha256_hex_file, socks5_tcp_connect, spawn_active_node, spawn_passive_node,
+    add_child_via_connect, add_child_via_listen, backward_free_port_bounded, ensure_node_bin_built,
+    ensure_server_bin_built, free_port, init_test_tracing, make_endpoint, sha256_hex_bytes,
+    sha256_hex_file, socks5_tcp_connect, spawn_active_node, spawn_passive_node,
     start_controller_passive, start_tcp_echo_server, wait_assigned_uuid, PtyHarness, SocksTarget,
     TestDir,
 };
@@ -140,7 +140,9 @@ async fn fleet_200_concurrent_roots_with_hybrid_subtrees_and_fault_isolation() {
     // Also run file upload + download concurrently on Root #77 and Root #155.
     let dir = TestDir::new("fleet200_files");
     let src_path = dir.join("payload.bin");
-    let payload: Vec<u8> = (0..131_072u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+    let payload: Vec<u8> = (0..131_072u32)
+        .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+        .collect();
     let expected_sha = sha256_hex_bytes(&payload);
     std::fs::write(&src_path, &payload).unwrap();
 
@@ -215,8 +217,12 @@ async fn fleet_200_concurrent_roots_with_hybrid_subtrees_and_fault_isolation() {
     }
 
     // Both surviving subtrees must complete 100% of in-flight traffic without a single error!
-    pump_fwd.await.expect("Root #0 forward stream uninterrupted");
-    pump_socks.await.expect("Root #50 SOCKS stream uninterrupted");
+    pump_fwd
+        .await
+        .expect("Root #0 forward stream uninterrupted");
+    pump_socks
+        .await
+        .expect("Root #50 SOCKS stream uninterrupted");
 
     // All 15 dropped roots (plus Root #120's 2 descendants) must automatically reconnect and
     // preserve their exact historical numeric IDs!
@@ -262,14 +268,31 @@ async fn active_list_multi_target_controller_dials_multiple_passive_roots() {
     cfg.domain = "localhost".to_string();
     cfg.reconnect_interval_secs = 1;
 
-    let ctrl = Controller::start(cfg).await.expect("start ActiveList controller");
+    let ctrl = Controller::start(cfg)
+        .await
+        .expect("start ActiveList controller");
     ctrl.wait_for_topology(Duration::from_secs(15), |t| t.root_uuids().len() == 4)
         .await
         .expect("all 4 passive roots connected over WSS");
 
     let (echo_addr, _echo) = start_tcp_echo_server().await;
     for node in &passive_roots {
-        let u = node.uuid();
+        let u = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let candidate = node.uuid();
+                if candidate != undertow_protocol::TEMP_UUID
+                    && ctrl.node_id_by_uuid(&candidate).is_some()
+                {
+                    break candidate;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "passive root UUID not assigned"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
         let fwd = ctrl
             .forward_start(&u, "127.0.0.1:0", &echo_addr.to_string())
             .await
@@ -485,9 +508,7 @@ async fn daemon_process_persists_tunnels_across_unix_and_tcp_attach_detach_and_p
     .expect("daemon startup banners");
 
     // Keep draining daemon stdout in background so pipe buffer never blocks event logs.
-    tokio::spawn(async move {
-        while let Ok(Some(_)) = lines.next_line().await {}
-    });
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
     let node_listen_addr = node_listen_addr.unwrap();
     let tcp_control_addr = tcp_control_addr.unwrap();
@@ -600,7 +621,10 @@ async fn daemon_process_persists_tunnels_across_unix_and_tcp_attach_detach_and_p
     let fwd_addr: SocketAddr = format!("127.0.0.1:{fwd_port}").parse().unwrap();
     let socks_addr: SocketAddr = format!("127.0.0.1:{socks_port}").parse().unwrap();
 
-    for payload in [b"headless-daemon-fwd-1".as_slice(), b"headless-daemon-fwd-2"] {
+    for payload in [
+        b"headless-daemon-fwd-1".as_slice(),
+        b"headless-daemon-fwd-2",
+    ] {
         let mut s = TcpStream::connect(fwd_addr).await.unwrap();
         s.write_all(payload).await.unwrap();
         let mut got = vec![0u8; payload.len()];
@@ -683,7 +707,10 @@ async fn daemon_process_persists_tunnels_across_unix_and_tcp_attach_detach_and_p
 
     // Tunnels MUST still pass live traffic after interactive PTY detaches!
     let mut s_post = TcpStream::connect(fwd_addr).await.unwrap();
-    s_post.write_all(b"still-alive-after-pty-detach").await.unwrap();
+    s_post
+        .write_all(b"still-alive-after-pty-detach")
+        .await
+        .unwrap();
     let mut b_post = [0u8; 28];
     timeout(Duration::from_secs(10), s_post.read_exact(&mut b_post))
         .await

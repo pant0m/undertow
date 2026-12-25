@@ -290,7 +290,10 @@ mod tests {
         assert_eq!(extract_host("10.0.0.1:8443"), "10.0.0.1");
         assert_eq!(extract_host("[2001:db8::1]:8443"), "2001:db8::1");
         assert_eq!(resolve_tls_domain("", Some("[::1]:8443")), "::1");
-        assert_eq!(resolve_tls_domain("custom.sni", Some("10.0.0.1:80")), "custom.sni");
+        assert_eq!(
+            resolve_tls_domain("custom.sni", Some("10.0.0.1:80")),
+            "custom.sni"
+        );
         assert_eq!(resolve_tls_domain("", None), "localhost");
 
         assert_eq!(port_key("0.0.0.0:08080"), "8080");

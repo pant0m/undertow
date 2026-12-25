@@ -45,10 +45,7 @@ pub fn decompress_adaptive(src: &[u8]) -> Result<Vec<u8>, CryptoError> {
     decompress_adaptive_with_limit(src, MAX_DECOMPRESSED_FRAME_LEN)
 }
 
-pub fn decompress_adaptive_with_limit(
-    src: &[u8],
-    max_len: usize,
-) -> Result<Vec<u8>, CryptoError> {
+pub fn decompress_adaptive_with_limit(src: &[u8], max_len: usize) -> Result<Vec<u8>, CryptoError> {
     let (&tag, body) = src
         .split_first()
         .ok_or_else(|| CryptoError::DecompressFailed("empty compression frame".to_string()))?;

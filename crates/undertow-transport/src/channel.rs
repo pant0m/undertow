@@ -8,9 +8,10 @@ use undertow_crypto::{
     decompress_adaptive, derive_bootstrap_key, DirectionalOpener, DirectionalSealer, AEAD_KEY_LEN,
 };
 use undertow_protocol::{
-    decode_frame_bytes_with_keyring, encode_message_frame_with_keyring, encode_passthrough_frame,
-    open_payload_envelope, E2eKeyring, Header, InboundFrame, Message, ProtocolError,
-    MAX_PAYLOAD_LEN, MAX_ROUTE_LEN, NODE_ID_LEN,
+    encode_message_frame_with_keyring, encode_passthrough_frame, is_bootstrap_envelope_allowed,
+    open_bootstrap_envelope, open_payload_envelope, parse_wire_frame_parts, E2eKeyring, Header,
+    InboundFrame, Message, ProtocolError, ENVELOPE_BOOTSTRAP_PSK, MAX_PAYLOAD_LEN, MAX_ROUTE_LEN,
+    NODE_ID_LEN,
 };
 use zeroize::Zeroizing;
 
@@ -169,89 +170,150 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         self.bootstrap_key.as_deref().map(|z| &**z)
     }
 
-    pub async fn read_frame(&mut self) -> Result<InboundFrame, TransportError> {
-        if self.http_mode {
-            crate::http::skip_http_header(&mut self.reader).await?;
+    fn droppable_envelope_error(err: &ProtocolError) -> bool {
+        matches!(
+            err,
+            ProtocolError::MissingE2eSession
+                | ProtocolError::DowngradeRejected(_)
+                | ProtocolError::InvalidEnvelopeTag(_)
+                | ProtocolError::Crypto(_)
+        )
+    }
+
+    fn finish_local_decode(
+        header: Header,
+        compressed: Vec<u8>,
+    ) -> Result<InboundFrame, TransportError> {
+        let plain = decompress_adaptive(&compressed).map_err(ProtocolError::from)?;
+        let message = Message::decode_payload(header.message_type, &plain)?;
+        Ok(InboundFrame::Local { header, message })
+    }
+
+    fn open_local_payload(
+        &mut self,
+        header: &Header,
+        data_buf: &[u8],
+        bkey: Option<&[u8; AEAD_KEY_LEN]>,
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        // Per-packet AEAD, downgrade, replay, or key-epoch failures drop only this frame (never
+        // delivered to the application) rather than tearing down the whole transport link.
+        // Stream framing errors (length, UTF-8, header parse) still fail the connection.
+        if data_buf.first().copied() == Some(ENVELOPE_BOOTSTRAP_PSK)
+            && !is_bootstrap_envelope_allowed(header.message_type)
+            && self
+                .keyring
+                .as_ref()
+                .is_some_and(|kr| kr.is_inbound_e2e_locked(&header.sender))
+        {
+            return Ok(None);
         }
-
-        let bkey = self.key_ref().copied();
-
-        let frame = if let Some(opener) = self.hop_opener.as_mut() {
-            let ct_len = self.reader.read_u32().await? as usize;
-            if ct_len == 0 || ct_len > MAX_ENCRYPTED_RECORD_LEN {
-                return Err(ProtocolError::PayloadTooLong(ct_len as u64).into());
-            }
-            let mut ct_buf = vec![0u8; ct_len];
-            self.reader.read_exact(&mut ct_buf).await?;
-            let raw_frame = opener
-                .open(HOP_AAD, &ct_buf)
-                .map_err(ProtocolError::from)?;
-            decode_frame_bytes_with_keyring(
-                &raw_frame,
-                &self.local_uuid,
-                bkey.as_ref(),
-                self.keyring.as_ref(),
-            )?
+        let is_e2e = data_buf.first().copied() != Some(ENVELOPE_BOOTSTRAP_PSK);
+        let opened = if !is_e2e {
+            open_bootstrap_envelope(header, data_buf, bkey)
         } else {
-            let mut sender_buf = [0u8; NODE_ID_LEN];
-            self.reader.read_exact(&mut sender_buf).await?;
-            let sender = String::from_utf8(sender_buf.to_vec()).map_err(ProtocolError::from)?;
-
-            let mut accepter_buf = [0u8; NODE_ID_LEN];
-            self.reader.read_exact(&mut accepter_buf).await?;
-            let accepter = String::from_utf8(accepter_buf.to_vec()).map_err(ProtocolError::from)?;
-
-            let message_type = self.reader.read_u16().await?;
-            let route_len = self.reader.read_u32().await? as usize;
-            if route_len > MAX_ROUTE_LEN {
-                return Err(ProtocolError::RouteTooLong(route_len).into());
-            }
-
-            let mut route_buf = vec![0u8; route_len];
-            self.reader.read_exact(&mut route_buf).await?;
-            let route = String::from_utf8(route_buf).map_err(ProtocolError::from)?;
-
-            let data_len = self.reader.read_u64().await?;
-            if data_len > MAX_PAYLOAD_LEN as u64 {
-                return Err(ProtocolError::PayloadTooLong(data_len).into());
-            }
-            let mut data_buf = vec![0u8; data_len as usize];
-            self.reader.read_exact(&mut data_buf).await?;
-
-            let header = Header {
-                sender,
-                accepter,
-                message_type,
-                route,
-            };
-
-            if header.should_decrypt_for(&self.local_uuid) {
-                let compressed = open_payload_envelope(
-                    &header,
-                    &data_buf,
-                    bkey.as_ref(),
-                    self.keyring.as_ref(),
-                )?;
-                let plain = decompress_adaptive(&compressed).map_err(ProtocolError::from)?;
-                let message = Message::decode_payload(header.message_type, &plain)?;
-                InboundFrame::Local { header, message }
-            } else {
-                InboundFrame::Forward {
-                    header,
-                    opaque_payload: Bytes::from(data_buf),
-                }
-            }
+            open_payload_envelope(header, data_buf, bkey, self.keyring.as_ref())
         };
-
-        if let Some(obs) = &self.observer {
-            let mt = match &frame {
-                InboundFrame::Local { header, .. } | InboundFrame::Forward { header, .. } => {
-                    header.message_type
+        match opened {
+            Ok(v) => {
+                if is_e2e {
+                    if let Some(kr) = &self.keyring {
+                        kr.note_inbound_e2e(&header.sender);
+                    }
                 }
-            };
-            obs(mt);
+                Ok(Some(v))
+            }
+            Err(e) if Self::droppable_envelope_error(&e) => Ok(None),
+            Err(e) => Err(e.into()),
         }
-        Ok(frame)
+    }
+
+    fn decode_local_or_forward(
+        &mut self,
+        header: Header,
+        data_buf: Bytes,
+        bkey: Option<&[u8; AEAD_KEY_LEN]>,
+    ) -> Result<Option<InboundFrame>, TransportError> {
+        if !header.should_decrypt_for(&self.local_uuid) {
+            return Ok(Some(InboundFrame::Forward {
+                header,
+                opaque_payload: data_buf,
+            }));
+        }
+        match self.open_local_payload(&header, &data_buf, bkey)? {
+            Some(compressed) => Self::finish_local_decode(header, compressed).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn read_frame(&mut self) -> Result<InboundFrame, TransportError> {
+        loop {
+            if self.http_mode {
+                crate::http::skip_http_header(&mut self.reader).await?;
+            }
+
+            let bkey = self.key_ref().copied();
+
+            let (header, data_buf) = if let Some(opener) = self.hop_opener.as_mut() {
+                let ct_len = self.reader.read_u32().await? as usize;
+                if ct_len == 0 || ct_len > MAX_ENCRYPTED_RECORD_LEN {
+                    return Err(ProtocolError::PayloadTooLong(ct_len as u64).into());
+                }
+                let mut ct_buf = vec![0u8; ct_len];
+                self.reader.read_exact(&mut ct_buf).await?;
+                let raw_frame = opener.open(HOP_AAD, &ct_buf).map_err(ProtocolError::from)?;
+                parse_wire_frame_parts(&raw_frame)?
+            } else {
+                let mut sender_buf = [0u8; NODE_ID_LEN];
+                self.reader.read_exact(&mut sender_buf).await?;
+                let sender = String::from_utf8(sender_buf.to_vec()).map_err(ProtocolError::from)?;
+
+                let mut accepter_buf = [0u8; NODE_ID_LEN];
+                self.reader.read_exact(&mut accepter_buf).await?;
+                let accepter =
+                    String::from_utf8(accepter_buf.to_vec()).map_err(ProtocolError::from)?;
+
+                let message_type = self.reader.read_u16().await?;
+                let route_len = self.reader.read_u32().await? as usize;
+                if route_len > MAX_ROUTE_LEN {
+                    return Err(ProtocolError::RouteTooLong(route_len).into());
+                }
+
+                let mut route_buf = vec![0u8; route_len];
+                self.reader.read_exact(&mut route_buf).await?;
+                let route = String::from_utf8(route_buf).map_err(ProtocolError::from)?;
+
+                let data_len = self.reader.read_u64().await?;
+                if data_len > MAX_PAYLOAD_LEN as u64 {
+                    return Err(ProtocolError::PayloadTooLong(data_len).into());
+                }
+                let mut data_buf = vec![0u8; data_len as usize];
+                self.reader.read_exact(&mut data_buf).await?;
+
+                (
+                    Header {
+                        sender,
+                        accepter,
+                        message_type,
+                        route,
+                    },
+                    Bytes::from(data_buf),
+                )
+            };
+
+            let Some(frame) = self.decode_local_or_forward(header, data_buf, bkey.as_ref())? else {
+                continue;
+            };
+
+            if let Some(obs) = &self.observer {
+                let mt = match &frame {
+                    InboundFrame::Local { header, .. } | InboundFrame::Forward { header, .. } => {
+                        header.message_type
+                    }
+                };
+                obs(mt);
+            }
+            return Ok(frame);
+        }
     }
 }
 

@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::ReadHalf;
-use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -13,8 +12,8 @@ use undertow_protocol::{
     HI_GREETING_PASSIVE, TEMP_ROUTE, TEMP_UUID,
 };
 use undertow_transport::channel::{FrameReader, FrameSender};
-use undertow_transport::BoxStream;
-use undertow_transport::TransportError;
+use undertow_transport::listener::{AcceptedConn, TransportListener};
+use undertow_transport::{BoxStream, TransportError};
 
 use crate::app::ControllerInner;
 use crate::config::{ControllerEvent, ControllerMode};
@@ -34,7 +33,7 @@ struct RootLink {
 
 pub(crate) async fn run_root_supervisor(
     inner: Arc<ControllerInner>,
-    passive_listener: Option<TcpListener>,
+    passive_listener: Option<TransportListener>,
 ) {
     match inner.config.mode.clone() {
         ControllerMode::Passive { .. } => {
@@ -67,7 +66,7 @@ pub(crate) async fn run_root_supervisor(
     inner.mark_shutdown_complete();
 }
 
-async fn run_passive_multiroot_listener(inner: Arc<ControllerInner>, listener: TcpListener) {
+async fn run_passive_multiroot_listener(inner: Arc<ControllerInner>, listener: TransportListener) {
     let mut shutdown_rx = inner.subscribe_shutdown();
     let sem = inner.roots.handshake_semaphore();
 
@@ -80,7 +79,7 @@ async fn run_passive_multiroot_listener(inner: Arc<ControllerInner>, listener: T
             _ = shutdown_rx.changed() => break,
             res = listener.accept() => res,
         };
-        let (tcp, peer_addr) = match accepted {
+        let conn = match accepted {
             Ok(v) => v,
             Err(e) => {
                 debug!(error = %e, "passive root listener accept error");
@@ -92,13 +91,14 @@ async fn run_passive_multiroot_listener(inner: Arc<ControllerInner>, listener: T
             }
         };
 
+        let peer_addr = conn.peer_addr();
         let permit = match sem.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => break,
         };
         let conn_inner = inner.clone();
         tokio::spawn(async move {
-            let hs = handshake_passive_conn(&conn_inner, tcp, peer_addr).await;
+            let hs = handshake_passive_conn(&conn_inner, conn, peer_addr).await;
             drop(permit);
             match hs {
                 Ok(link) => {
@@ -158,9 +158,6 @@ async fn run_active_target_supervisor(inner: Arc<ControllerInner>, connect_addr:
     }
 }
 
-/// Atomically installs a handshaken root connection (preempting any stale zombie socket for the
-/// same `node_uuid`), pumps inbound frames until disconnect, and isolates teardown strictly to
-/// this root's subtree.
 async fn activate_and_serve_root(
     inner: Arc<ControllerInner>,
     link: RootLink,
@@ -175,17 +172,28 @@ async fn activate_and_serve_root(
         is_reconnect,
     } = link;
 
-    // If a half-open zombie TCP connection still exists for `node_uuid` (e.g. NAT rebind),
-    // preempt it first and tear down only its orphaned subtree services before re-registering.
+    if inner
+        .security
+        .is_revoked(Some(&node_uuid), reader.peer_identity_pub().as_ref())
+    {
+        warn!(uuid = %node_uuid, "rejected revoked root node connection");
+        writer_task.abort();
+        tx.abort_writer();
+        return false;
+    }
+
     let preempted = inner.roots.preempt(&node_uuid).is_some();
     if preempted {
         inner.clear_root_subtree(&node_uuid).await;
     }
 
     let conn_id = inner.roots.next_conn_id();
-    inner
-        .roots
-        .install(node_uuid.clone(), conn_id, tx.clone(), writer_task.abort_handle());
+    inner.roots.install(
+        node_uuid.clone(),
+        conn_id,
+        tx.clone(),
+        writer_task.abort_handle(),
+    );
     let id_num = inner.upsert_root_node(&node_uuid, &node_ip);
     inner.mark_root_online();
 
@@ -217,9 +225,12 @@ async fn activate_and_serve_root(
                 frame = reader.read_frame() => {
                     match frame {
                         Ok(InboundFrame::Local { header, message }) => {
+                            reader_inner.roots.touch_rx(&reader_uuid);
                             dispatcher::handle_inbound(reader_inner.clone(), header, message).await;
                         }
-                        Ok(InboundFrame::Forward { .. }) => {}
+                        Ok(InboundFrame::Forward { .. }) => {
+                            reader_inner.roots.touch_rx(&reader_uuid);
+                        }
                         Err(e) => {
                             debug!(uuid = %reader_uuid, error = %e, "controller root reader terminated");
                             break;
@@ -240,8 +251,6 @@ async fn activate_and_serve_root(
         .attach_reader_abort(&node_uuid, conn_id, reader_task.abort_handle());
     let _ = reader_task.await;
 
-    // Only clean up topology and subtree services if this `conn_id` was NOT superseded by a newer
-    // reconnect of the same `node_uuid`.
     if let Some((_, now_empty)) = inner.roots.remove_if_conn(&node_uuid, conn_id) {
         if now_empty {
             inner.set_root_online_state(false);
@@ -268,9 +277,17 @@ async fn establish_active_link(
     inner: &Arc<ControllerInner>,
     connect_addr: &str,
 ) -> Result<RootLink, TransportError> {
-    let ep = inner.config.endpoint_for_target(Some(connect_addr));
+    let ep = inner.endpoint_for_target(Some(connect_addr));
     timeout(ROOT_HANDSHAKE_TIMEOUT, async {
         let (mut reader, tx, writer_task) = ep.connect(connect_addr, CONTROLLER_UUID, None).await?;
+        if inner
+            .security
+            .is_revoked(None, reader.peer_identity_pub().as_ref())
+        {
+            writer_task.abort();
+            tx.abort_writer();
+            return Err(TransportError::PeerIdentityRejected);
+        }
 
         let hi_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::HI, TEMP_ROUTE)?;
         let hi_msg = Message::Hi {
@@ -318,6 +335,12 @@ async fn establish_active_link(
             hi_sender
         };
 
+        if inner.security.is_revoked(Some(&node_uuid), None) {
+            writer_task.abort();
+            tx.abort_writer();
+            return Err(TransportError::PeerIdentityRejected);
+        }
+
         reader.set_local_uuid(CONTROLLER_UUID);
         Ok(RootLink {
             reader,
@@ -334,12 +357,23 @@ async fn establish_active_link(
 
 async fn handshake_passive_conn(
     inner: &Arc<ControllerInner>,
-    tcp: TcpStream,
+    conn: AcceptedConn,
     peer_addr: SocketAddr,
 ) -> Result<RootLink, TransportError> {
     timeout(ROOT_HANDSHAKE_TIMEOUT, async {
-        let (mut reader, tx, writer_task) =
-            inner.endpoint.accept(tcp, CONTROLLER_UUID, None).await?;
+        let (mut reader, tx, writer_task) = inner
+            .endpoint
+            .accept_conn(conn, CONTROLLER_UUID, None)
+            .await?;
+
+        if inner
+            .security
+            .is_revoked(None, reader.peer_identity_pub().as_ref())
+        {
+            writer_task.abort();
+            tx.abort_writer();
+            return Err(TransportError::PeerIdentityRejected);
+        }
 
         let (is_reconnect, hi_uuid, hi_sender) = match reader.read_frame().await? {
             InboundFrame::Local {
@@ -384,6 +418,12 @@ async fn handshake_passive_conn(
         } else {
             hi_sender
         };
+
+        if inner.security.is_revoked(Some(&node_uuid), None) {
+            writer_task.abort();
+            tx.abort_writer();
+            return Err(TransportError::PeerIdentityRejected);
+        }
 
         reader.set_local_uuid(CONTROLLER_UUID);
         Ok(RootLink {

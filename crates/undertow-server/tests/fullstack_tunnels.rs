@@ -657,9 +657,10 @@ async fn file_err_on_source_truncation_fails_fast_and_recovers() {
 
     // Create a 16MB source file on node side.
     let remote_src = dir.join("remote_volatile.bin");
-    let mut data = vec![0u8; 16 * 1024 * 1024];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut data);
-    std::fs::write(&remote_src, &data).unwrap();
+    {
+        let f = std::fs::File::create(&remote_src).unwrap();
+        f.set_len(1024 * 1024 * 1024).unwrap();
+    }
 
     let dl_target = dir.join("partial_dl.bin");
     let ctrl_for_dl = ctrl.clone();
@@ -674,7 +675,8 @@ async fn file_err_on_source_truncation_fails_fast_and_recovers() {
     });
 
     // Truncate source file shortly after download starts so sender hits premature EOF -> FILEERR.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // (20ms on a 1GiB sparse source hits mid-transfer regardless of fast LZ4 throughput.)
+    tokio::time::sleep(Duration::from_millis(20)).await;
     std::fs::File::create(&remote_src).unwrap(); // truncate to 0 bytes immediately
 
     let res = timeout(Duration::from_secs(12), dl_handle)
@@ -683,7 +685,7 @@ async fn file_err_on_source_truncation_fails_fast_and_recovers() {
         .unwrap();
     assert!(
         res.is_err(),
-        "truncated download should fail with FILEERR error"
+        "truncated download should fail with FILEERR error; got res={res:?}"
     );
 
     // Subsequent valid download after FILEERR succeeds cleanly.

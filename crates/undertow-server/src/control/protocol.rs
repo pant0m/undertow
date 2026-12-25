@@ -179,11 +179,17 @@ impl ServerFrame {
     }
 }
 
-pub async fn write_client_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &ClientFrame) -> Result<()> {
+pub async fn write_client_frame<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    frame: &ClientFrame,
+) -> Result<()> {
     write_raw_frame(w, &frame.encode()).await
 }
 
-pub async fn write_server_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &ServerFrame) -> Result<()> {
+pub async fn write_server_frame<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    frame: &ServerFrame,
+) -> Result<()> {
     write_raw_frame(w, &frame.encode()).await
 }
 

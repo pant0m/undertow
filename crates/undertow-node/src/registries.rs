@@ -85,7 +85,11 @@ impl PeerRegistry {
     }
 
     pub fn sender_for(&self, uuid: &str) -> Option<FrameSender> {
-        self.children.read().unwrap().get(uuid).map(|p| p.tx.clone())
+        self.children
+            .read()
+            .unwrap()
+            .get(uuid)
+            .map(|p| p.tx.clone())
     }
 
     pub fn snapshot(&self) -> Vec<ChildPeer> {

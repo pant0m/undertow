@@ -348,6 +348,39 @@ impl Topology {
         ))
     }
 
+    /// Returns `true` if `target_uuid` is a strict descendant of `ancestor_uuid` in the topology.
+    pub fn is_descendant_of(&self, target_uuid: &str, ancestor_uuid: &str) -> bool {
+        if target_uuid == ancestor_uuid {
+            return false;
+        }
+        let Some(mut cur_id) = self.id_for_uuid(target_uuid) else {
+            return false;
+        };
+        let max_steps = self.nodes.len();
+        for _ in 0..max_steps {
+            let Some(node) = self.nodes.get(&cur_id) else {
+                return false;
+            };
+            if node.parent_uuid == ancestor_uuid {
+                return true;
+            }
+            if node.parent_uuid == CONTROLLER_UUID {
+                return false;
+            }
+            let Some(parent_id) = self.id_for_uuid(&node.parent_uuid) else {
+                return false;
+            };
+            cur_id = parent_id;
+        }
+        false
+    }
+
+    pub fn child_count_for(&self, parent_uuid: &str) -> usize {
+        self.node_by_uuid(parent_uuid)
+            .map(|n| n.children_uuids.len())
+            .unwrap_or(0)
+    }
+
     /// Renders an ASCII/Unicode box-drawing topology tree showing node hierarchy, IP,
     /// `user@hostname`, and optional memo.
     pub fn render_ascii_tree(&self) -> String {
