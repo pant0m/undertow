@@ -56,22 +56,18 @@ async fn run_ssh(
     mut stdin_rx: mpsc::Receiver<Vec<u8>>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let target_ok = ctx
-        .config
-        .sandbox
-        .resolve_permitted_target(&addr)
-        .await
-        .is_ok();
+    let target_addrs = ctx.config.sandbox.resolve_permitted_target(&addr).await;
     let result = tokio::select! {
         _ = cancel_rx.changed() => {
             ctx.sessions.clear_if_current(NodeSessionKind::Ssh, id);
             return;
         }
         r = async {
-            if !target_ok {
-                Err("target prohibited by node sandbox policy".to_string())
-            } else {
-                establish_ssh_shell(&addr, method, &username, &password, &certificate).await
+            match &target_addrs {
+                Ok(addrs) => {
+                    establish_ssh_shell(addrs, method, &username, &password, &certificate).await
+                }
+                Err(_) => Err("target prohibited by node sandbox policy".to_string()),
             }
         } => r,
     };
@@ -150,7 +146,7 @@ async fn run_ssh(
 }
 
 async fn establish_ssh_shell(
-    addr: &str,
+    addrs: &[std::net::SocketAddr],
     method: u16,
     username: &str,
     password: &str,
@@ -162,7 +158,7 @@ async fn establish_ssh_shell(
     ),
     String,
 > {
-    let handle = connect_ssh_client(addr, method, username, password, certificate).await?;
+    let handle = connect_ssh_client(addrs, method, username, password, certificate).await?;
     let mut channel = timeout(SSH_SETUP_TIMEOUT, handle.channel_open_session())
         .await
         .map_err(|_| "ssh channel open timed out".to_string())?

@@ -29,6 +29,7 @@ mod security;
 
 pub(crate) struct ControllerInner {
     pub(crate) config: ControllerConfig,
+    pub(crate) audit: Option<crate::audit::AuditSink>,
     pub(crate) security: NodeSecurityRegistry,
     pub(crate) endpoint: EndpointConfig,
     topology: RwLock<Topology>,
@@ -340,8 +341,13 @@ impl Controller {
         let (events_tx, _) = broadcast::channel(1024);
         let (link_drop_tx, _) = watch::channel(0u64);
 
+        let audit = match &config.audit_log {
+            Some(p) => Some(crate::audit::AuditSink::open(p)?),
+            None => None,
+        };
         let inner = Arc::new(ControllerInner {
             config,
+            audit,
             security,
             endpoint,
             topology: RwLock::new(Topology::new()),

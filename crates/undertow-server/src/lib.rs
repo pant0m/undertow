@@ -1,6 +1,8 @@
 pub mod app;
+pub mod audit;
 pub mod cli;
 pub mod config;
+pub mod config_file;
 pub mod control;
 pub(crate) mod dispatcher;
 pub(crate) mod heartbeat;

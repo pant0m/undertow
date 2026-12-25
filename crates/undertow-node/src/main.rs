@@ -2,10 +2,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use undertow_core::{normalize_cli_flags, resolve_tls_domain};
+use undertow_core::{collect_explicit_flags, normalize_cli_flags, resolve_tls_domain};
+use undertow_node::config_file::load_node_config_file;
 use undertow_node::{spawn_node, IpCidr, NodeConfig, NodeMode, NodeSandboxPolicy};
 use undertow_transport::endpoint::{EndpointConfig, UpstreamProxy, WireMode};
-use undertow_transport::parse_ed25519_pubkey_hex;
+use undertow_transport::{parse_ed25519_pubkey_hex, read_private_secret};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -132,13 +133,21 @@ struct NodeArgs {
     /// Explicit destination CIDR allowlist for SOCKS5/Forward/SSH (repeatable, e.g. --allow-cidr 10.20.0.0/16)
     #[arg(long = "allow-cidr")]
     allow_cidr: Vec<String>,
+
+    /// TOML configuration file (`version = 1`, 0600 permissions on Unix)
+    #[arg(long = "config")]
+    config: Option<PathBuf>,
 }
 
-fn resolve_secret(cli_secret: &str, secret_file: Option<&PathBuf>) -> Result<String> {
+fn resolve_secret(
+    cli_secret: &str,
+    secret_file: Option<&PathBuf>,
+    toml_secret_file: Option<&std::path::Path>,
+) -> Result<String> {
     if let Some(path) = secret_file {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read --secret-file {}", path.display()))?;
-        return Ok(content.trim_end_matches(['\r', '\n']).to_string());
+        return read_private_secret(path)
+            .map_err(anyhow::Error::new)
+            .with_context(|| format!("failed to read --secret-file {}", path.display()));
     }
     if !cli_secret.is_empty() {
         return Ok(cli_secret.to_string());
@@ -147,6 +156,11 @@ fn resolve_secret(cli_secret: &str, secret_file: Option<&PathBuf>) -> Result<Str
         if !env_sec.is_empty() {
             return Ok(env_sec);
         }
+    }
+    if let Some(path) = toml_secret_file {
+        return read_private_secret(path)
+            .map_err(anyhow::Error::new)
+            .with_context(|| format!("failed to read TOML secret file {}", path.display()));
     }
     Ok(String::new())
 }
@@ -161,13 +175,137 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let args = NodeArgs::parse_from(normalize_cli_flags(std::env::args()));
+    let raw_argv = normalize_cli_flags(std::env::args());
+    let explicit = collect_explicit_flags(&raw_argv);
+    let mut args = NodeArgs::parse_from(raw_argv);
+    let toml_cfg = match args.config.as_deref() {
+        Some(p) => Some(load_node_config_file(p)?),
+        None => None,
+    };
+    let has = |k: &str| explicit.contains(k);
+    if let Some(tc) = &toml_cfg {
+        if let Some(sec) = &tc.security {
+            if let Some(p) = &sec.id_file {
+                if !has("id-file") {
+                    args.id_file = Some(p.clone());
+                }
+            }
+            if let Some(pk) = &sec.server_pubkey {
+                if !has("server-pubkey") {
+                    args.server_pubkey = Some(pk.clone());
+                }
+            }
+        }
+        if let Some(net) = &tc.network {
+            if let Some(v) = &net.listen {
+                if !has("listen") {
+                    args.listen = Some(v.clone());
+                }
+            }
+            if let Some(v) = &net.connect {
+                if !has("connect") {
+                    args.connect = Some(v.clone());
+                }
+            }
+            if let Some(v) = net.reconnect {
+                if !has("reconnect") {
+                    args.reconnect = v;
+                }
+            }
+            if let Some(v) = &net.up {
+                if !has("up") {
+                    args.up = v.clone();
+                }
+            }
+            if let Some(v) = &net.down {
+                if !has("down") {
+                    args.down = v.clone();
+                }
+            }
+            if let Some(v) = &net.ws_path {
+                if !has("ws-path") {
+                    args.ws_path = Some(v.clone());
+                }
+            }
+            if let Some(v) = &net.domain {
+                if !has("domain") {
+                    args.domain = v.clone();
+                }
+            }
+            if let Some(v) = net.tls_enable {
+                if !has("tls-enable") {
+                    args.tls_enable = v;
+                }
+            }
+            if let Some(v) = &net.tls_cert {
+                if !has("tls-cert") {
+                    args.tls_cert = Some(v.clone());
+                }
+            }
+            if let Some(v) = &net.tls_key {
+                if !has("tls-key") {
+                    args.tls_key = Some(v.clone());
+                }
+            }
+            if let Some(v) = &net.tls_pin_sha256 {
+                if !has("tls-pin-sha256") {
+                    args.tls_pin_sha256 = Some(v.clone());
+                }
+            }
+            if let Some(v) = &net.rehost {
+                if !has("rehost") {
+                    args.rehost = v.clone();
+                }
+            }
+            if let Some(v) = &net.report {
+                if !has("report") {
+                    args.report = v.clone();
+                }
+            }
+        }
+        if let Some(sb) = &tc.sandbox {
+            if let Some(v) = sb.disable_shell {
+                if !has("disable-shell") {
+                    args.disable_shell = v;
+                }
+            }
+            if let Some(v) = sb.disable_ssh {
+                if !has("disable-ssh") {
+                    args.disable_ssh = v;
+                }
+            }
+            if let Some(v) = sb.disable_file {
+                if !has("disable-file") {
+                    args.disable_file = v;
+                }
+            }
+            if let Some(v) = &sb.file_root {
+                if !has("file-root") {
+                    args.file_root = Some(v.clone());
+                }
+            }
+            if let Some(v) = sb.deny_private_targets {
+                if !has("deny-private-targets") {
+                    args.deny_private_targets = v;
+                }
+            }
+            if let Some(v) = &sb.allow_cidrs {
+                if !has("allow-cidr") {
+                    args.allow_cidr = v.clone();
+                }
+            }
+        }
+    }
 
     if args.charset != "utf-8" && args.charset != "gbk" {
         anyhow::bail!("charset must be 'utf-8' or 'gbk'");
     }
 
-    let secret = resolve_secret(&args.secret, args.secret_file.as_ref())?;
+    let secret = resolve_secret(
+        &args.secret,
+        args.secret_file.as_ref(),
+        toml_cfg.as_ref().and_then(|tc| tc.toml_secret_file()),
+    )?;
     let server_pubkey = match args
         .server_pubkey
         .as_deref()

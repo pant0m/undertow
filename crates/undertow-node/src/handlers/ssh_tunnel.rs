@@ -85,13 +85,14 @@ async fn start_ssh_tunnel(
     if target_port == 0 {
         return Err("target port must be non-zero".into());
     }
-    ctx.config
+    let addrs = ctx
+        .config
         .sandbox
         .resolve_permitted_target(addr)
         .await
         .map_err(|_| "target prohibited by node sandbox policy".to_string())?;
 
-    let handle = connect_ssh_client(addr, method, username, password, certificate).await?;
+    let handle = connect_ssh_client(&addrs, method, username, password, certificate).await?;
     let handle = Arc::new(tokio::sync::Mutex::new(handle));
 
     let channel = timeout(
@@ -136,7 +137,7 @@ async fn start_ssh_tunnel(
 }
 
 pub async fn connect_ssh_client(
-    addr: &str,
+    addrs: &[std::net::SocketAddr],
     method: u16,
     username: &str,
     password: &str,
@@ -163,7 +164,7 @@ pub async fn connect_ssh_client(
 
     let mut handle = timeout(
         SSH_CONNECT_TIMEOUT,
-        russh::client::connect(cfg, addr, SshClientHandler),
+        russh::client::connect(cfg, addrs, SshClientHandler),
     )
     .await
     .map_err(|_| "SSH connect timed out".to_string())?

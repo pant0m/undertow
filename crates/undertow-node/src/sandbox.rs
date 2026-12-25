@@ -143,7 +143,7 @@ impl NodeSandboxPolicy {
                     return Err("symlink escape outside --file-root rejected".to_string());
                 }
             }
-            if lexical.exists() {
+            if std::fs::symlink_metadata(&lexical).is_ok() {
                 let canon_existing = std::fs::canonicalize(&lexical)
                     .map_err(|e| format!("cannot resolve destination file: {e}"))?;
                 if !canon_existing.starts_with(&canon_root) {
@@ -293,5 +293,61 @@ mod tests {
         std::fs::write(&inside, b"ok").unwrap();
         assert!(p.check_file_path("ok.txt", false).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_root_write_rejects_dangling_symlink_and_missing_parent_traversal_without_writes() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "ut-sb-dangling-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside_target = base.join("outside_dangling_target.txt");
+        // Dangling symlink inside jail pointing to non-existent file outside jail.
+        symlink(&outside_target, root.join("dangling_link")).unwrap();
+        // Non-existent subdir escape via ..
+        let escape_via_missing = root.join("nonexistent_subdir/../../escaped.bin");
+
+        let p = NodeSandboxPolicy {
+            file_root: Some(root.clone()),
+            ..Default::default()
+        };
+        assert!(p.check_file_path("dangling_link", true).is_err());
+        assert!(p
+            .check_file_path(&escape_via_missing.to_string_lossy(), true)
+            .is_err());
+        assert!(p
+            .check_file_path(&base.join("direct_abs.txt").to_string_lossy(), true)
+            .is_err());
+        assert!(!outside_target.exists());
+        assert!(!base.join("escaped.bin").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn network_policy_fail_closed_on_dns_failure_and_metadata_ipv6() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let p = NodeSandboxPolicy {
+                deny_private_targets: true,
+                ..Default::default()
+            };
+            assert!(!p.is_ip_permitted("fd00:ec2::254".parse().unwrap()));
+            assert!(p.resolve_permitted_target("127.0.0.1:8080").await.is_err());
+            assert!(p
+                .resolve_permitted_target("invalid:port:99999")
+                .await
+                .is_err());
+        });
     }
 }

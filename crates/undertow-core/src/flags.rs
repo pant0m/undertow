@@ -24,6 +24,28 @@ where
         .collect()
 }
 
+pub fn collect_explicit_flags(normalized_args: &[String]) -> std::collections::BTreeSet<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for tok in normalized_args.iter().skip(1) {
+        if !tok.starts_with('-') {
+            continue;
+        }
+        let name = tok.trim_start_matches('-').split('=').next().unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let canonical = match name {
+            "s" => "secret",
+            "l" => "listen",
+            "c" => "connect",
+            "e" => "exec",
+            other => other,
+        };
+        set.insert(canonical.to_string());
+    }
+    set
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

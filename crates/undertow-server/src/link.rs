@@ -210,6 +210,17 @@ async fn activate_and_serve_root(
         reconnect = reconnect_flag,
         "root link established"
     );
+    inner.audit_event(
+        crate::audit::AuditEvent::new(
+            if reconnect_flag {
+                crate::audit::AuditAction::NodeReonline
+            } else {
+                crate::audit::AuditAction::NodeOnline
+            },
+            crate::audit::AuditOutcome::Success,
+        )
+        .with_subject(node_uuid.clone()),
+    );
 
     let reader_inner = inner.clone();
     let reader_uuid = node_uuid.clone();
@@ -260,6 +271,13 @@ async fn activate_and_serve_root(
             uuid: Some(node_uuid.clone()),
         });
         warn!(uuid = %node_uuid, conn_id, "root link dropped");
+        inner.audit_event(
+            crate::audit::AuditEvent::new(
+                crate::audit::AuditAction::NodeOffline,
+                crate::audit::AuditOutcome::Success,
+            )
+            .with_subject(node_uuid.clone()),
+        );
 
         if now_empty
             && !inner.config.root_reconnect

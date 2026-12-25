@@ -225,6 +225,14 @@ pub(crate) async fn start_forward(
         },
     );
     inner.bump_epoch();
+    inner.audit_event(
+        crate::audit::AuditEvent::new(
+            crate::audit::AuditAction::TunnelOpened,
+            crate::audit::AuditOutcome::Success,
+        )
+        .with_subject(format!("forward:{node_uuid}"))
+        .with_detail(&format!("listen={local_addr}")),
+    );
     Ok(local_addr)
 }
 
@@ -269,5 +277,14 @@ pub(crate) async fn stop_forward_inner(
         inner.forward_mux.remove_by_node(node_uuid);
     }
     inner.bump_epoch();
+    if count > 0 {
+        inner.audit_event(
+            crate::audit::AuditEvent::new(
+                crate::audit::AuditAction::TunnelClosed,
+                crate::audit::AuditOutcome::Success,
+            )
+            .with_subject(format!("forward:{node_uuid}")),
+        );
+    }
     Ok(count)
 }

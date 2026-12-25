@@ -200,6 +200,14 @@ pub(crate) async fn start_backward(
         },
     );
     inner.bump_epoch();
+    inner.audit_event(
+        crate::audit::AuditEvent::new(
+            crate::audit::AuditAction::TunnelOpened,
+            crate::audit::AuditOutcome::Success,
+        )
+        .with_subject(format!("backward:{node_uuid}"))
+        .with_detail(&format!("remote_port={rport}")),
+    );
     Ok(())
 }
 
@@ -395,6 +403,13 @@ pub(crate) fn handle_backward_stop_done(
 
     inner.acks.complete(AckKind::BackwardStop, node_uuid, true);
     inner.bump_epoch();
+    inner.audit_event(
+        crate::audit::AuditEvent::new(
+            crate::audit::AuditAction::TunnelClosed,
+            crate::audit::AuditOutcome::Success,
+        )
+        .with_subject(format!("backward:{node_uuid}")),
+    );
 }
 
 pub(crate) fn cleanup_node_backward(inner: &ControllerInner, node_uuid: &str) {

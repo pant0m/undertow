@@ -10,17 +10,18 @@ use rustyline::{ColorMode, CompletionType, Config, EditMode};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
-use undertow_core::normalize_cli_flags;
+use undertow_core::{collect_explicit_flags, normalize_cli_flags};
 use undertow_transport::endpoint::{UpstreamProxy, WireMode};
 
 use undertow_server::cli::{CliArgs, ServerSubcommand};
+use undertow_server::config_file::{load_server_config_file, ServerFileConfig};
 use undertow_server::control::{
     run_attach_client, AttachClientOptions, ControlEndpointConfig, ControlServer,
 };
 use undertow_server::repl::{
     format_event, PromptRequest, ReplEditor, ReplHelper, ReplResult, ReplSession,
 };
-use undertow_server::secrets::{resolve_admin_token, resolve_secret_from};
+use undertow_server::secrets::{resolve_admin_token_with_toml, resolve_secret_with_toml};
 use undertow_server::{Controller, ControllerConfig, ControllerMode};
 
 fn color_output_enabled() -> bool {
@@ -81,13 +82,25 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let mut args = CliArgs::parse_from(normalize_cli_flags(std::env::args()));
+    let raw_argv = normalize_cli_flags(std::env::args());
+    let explicit_flags = collect_explicit_flags(&raw_argv);
+    let mut args = CliArgs::parse_from(raw_argv.clone());
+    let file_cfg: Option<ServerFileConfig> = match args.config.as_deref() {
+        Some(p) => Some(load_server_config_file(p)?),
+        None => None,
+    };
+    if let Some(fc) = &file_cfg {
+        fc.apply_to_cli(&mut args, &explicit_flags);
+    }
     if let Some(ServerSubcommand::Attach(sub)) = args.command.take() {
-        let admin_token = resolve_admin_token(
+        let admin_token = resolve_admin_token_with_toml(
             sub.admin_token_file
                 .as_deref()
                 .or(args.admin_token_file.as_deref()),
             sub.admin_token.as_deref().or(args.admin_token.as_deref()),
+            file_cfg
+                .as_ref()
+                .and_then(ServerFileConfig::toml_admin_token_file),
         )?;
         let opts = AttachClientOptions {
             unix_socket: sub.control_socket.or(args.control_socket),
@@ -134,11 +147,20 @@ async fn main() -> Result<()> {
         ),
     };
 
-    let fleet_secret =
-        resolve_secret_from(args.secret_file.as_deref(), &args.secret, "UNDERTOW_SECRET")?;
-    let admin_token = resolve_admin_token(
+    let fleet_secret = resolve_secret_with_toml(
+        args.secret_file.as_deref(),
+        &args.secret,
+        "UNDERTOW_SECRET",
+        file_cfg
+            .as_ref()
+            .and_then(ServerFileConfig::toml_secret_file),
+    )?;
+    let admin_token = resolve_admin_token_with_toml(
         args.admin_token_file.as_deref(),
         args.admin_token.as_deref(),
+        file_cfg
+            .as_ref()
+            .and_then(ServerFileConfig::toml_admin_token_file),
     )?;
     let mut config = ControllerConfig::new(mode, fleet_secret.clone());
     config.wire_mode = WireMode::parse(&args.down);
@@ -149,6 +171,7 @@ async fn main() -> Result<()> {
     config.root_reconnect = !args.no_root_reconnect;
     config.reconnect_interval_secs = args.reconnect_interval.max(1);
     config.identity_file = args.id_file.clone();
+    config.audit_log = args.audit_log.clone();
     config.revocation_file = args.revocation_file.clone().or_else(|| {
         args.id_file.as_deref().map(|id| match id.parent() {
             Some(d) if !d.as_os_str().is_empty() => d.join("revocations.json"),

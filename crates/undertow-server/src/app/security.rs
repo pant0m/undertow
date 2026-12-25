@@ -40,6 +40,14 @@ impl Controller {
             uuid: node_uuid.to_string(),
             identity: label.clone(),
         });
+        self.inner.audit_event(
+            crate::audit::AuditEvent::new(
+                crate::audit::AuditAction::NodeRevoked,
+                crate::audit::AuditOutcome::Success,
+            )
+            .with_subject(node_uuid)
+            .with_detail("operator_revoke"),
+        );
         Ok(label)
     }
 

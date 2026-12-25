@@ -5,7 +5,7 @@ pub mod topology;
 pub mod utils;
 
 pub use file_transfer::{FileProgress, ProgressCallback};
-pub use flags::normalize_cli_flags;
+pub use flags::{collect_explicit_flags, normalize_cli_flags};
 pub use mux::{wait_closed, MetricsSnapshot, StreamMux, TunnelMetrics};
 pub use topology::{NodeRecord, Topology};
 pub use utils::{

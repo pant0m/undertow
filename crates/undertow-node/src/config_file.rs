@@ -1,0 +1,139 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context};
+use serde::Deserialize;
+use undertow_transport::{parse_ed25519_pubkey_hex, validate_private_file};
+
+use crate::{IpCidr, NodeSandboxPolicy};
+
+pub const NODE_CONFIG_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeSecuritySection {
+    pub secret_file: Option<PathBuf>,
+    pub id_file: Option<PathBuf>,
+    pub server_pubkey: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeNetworkSection {
+    pub listen: Option<String>,
+    pub connect: Option<String>,
+    pub reconnect: Option<u64>,
+    pub up: Option<String>,
+    pub down: Option<String>,
+    pub ws_path: Option<String>,
+    pub domain: Option<String>,
+    pub tls_enable: Option<bool>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub tls_pin_sha256: Option<String>,
+    pub rehost: Option<String>,
+    pub report: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeSandboxSection {
+    pub disable_shell: Option<bool>,
+    pub disable_ssh: Option<bool>,
+    pub disable_file: Option<bool>,
+    pub file_root: Option<PathBuf>,
+    pub deny_private_targets: Option<bool>,
+    pub allow_cidrs: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeHeartbeatSection {
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeFileConfig {
+    pub version: u32,
+    pub security: Option<NodeSecuritySection>,
+    pub network: Option<NodeNetworkSection>,
+    pub sandbox: Option<NodeSandboxSection>,
+    pub heartbeat: Option<NodeHeartbeatSection>,
+}
+
+pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
+    validate_private_file(path)
+        .map_err(anyhow::Error::new)
+        .with_context(|| format!("invalid node --config file permissions: {}", path.display()))?;
+    let raw = std::fs::read_to_string(path)?;
+    let cfg: NodeFileConfig = toml::from_str(&raw)
+        .with_context(|| format!("invalid node TOML in --config {}", path.display()))?;
+    if cfg.version != NODE_CONFIG_VERSION {
+        bail!(
+            "unsupported node config version {} in {} (expected {})",
+            cfg.version,
+            path.display(),
+            NODE_CONFIG_VERSION
+        );
+    }
+
+    if let Some(sec) = &cfg.security {
+        if let Some(pk) = &sec.server_pubkey {
+            parse_ed25519_pubkey_hex(pk.trim())
+                .map_err(anyhow::Error::new)
+                .context("invalid security.server_pubkey in --config (expected 64 hex chars)")?;
+        }
+    }
+    if let Some(net) = &cfg.network {
+        for mode in [&net.up, &net.down].into_iter().flatten() {
+            if !matches!(mode.as_str(), "raw" | "ws" | "quic" | "http") {
+                bail!("unsupported up/down mode {mode:?} in node --config");
+            }
+        }
+        if net.tls_key.is_some() != net.tls_cert.is_some() {
+            bail!("network.tls_cert and network.tls_key must be provided together in --config");
+        }
+    }
+    if let Some(sb) = &cfg.sandbox {
+        if let Some(cidrs) = &sb.allow_cidrs {
+            for c in cidrs {
+                IpCidr::parse(c).map_err(anyhow::Error::msg)?;
+            }
+        }
+    }
+    Ok(cfg)
+}
+
+impl NodeFileConfig {
+    pub fn toml_secret_file(&self) -> Option<&Path> {
+        self.security.as_ref()?.secret_file.as_deref()
+    }
+
+    pub fn build_sandbox_policy(&self) -> anyhow::Result<Option<NodeSandboxPolicy>> {
+        let Some(sb) = &self.sandbox else {
+            return Ok(None);
+        };
+        let mut policy = NodeSandboxPolicy::default();
+        if let Some(v) = sb.disable_shell {
+            policy.disable_shell = v;
+        }
+        if let Some(v) = sb.disable_ssh {
+            policy.disable_ssh = v;
+        }
+        if let Some(v) = sb.disable_file {
+            policy.disable_file = v;
+        }
+        policy.file_root = sb.file_root.clone();
+        if let Some(v) = sb.deny_private_targets {
+            policy.deny_private_targets = v;
+        }
+        if let Some(cidrs) = &sb.allow_cidrs {
+            for c in cidrs {
+                policy
+                    .allow_cidrs
+                    .push(IpCidr::parse(c).map_err(anyhow::Error::msg)?);
+            }
+        }
+        Ok(Some(policy))
+    }
+}

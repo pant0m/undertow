@@ -269,6 +269,17 @@ pub(crate) async fn start_socks(
         },
     );
     inner.bump_epoch();
+    inner.audit_event(
+        crate::audit::AuditEvent::new(
+            crate::audit::AuditAction::TunnelOpened,
+            crate::audit::AuditOutcome::Success,
+        )
+        .with_subject(format!("socks:{node_uuid}"))
+        .with_detail(&format!(
+            "listen={local_addr} auth={}",
+            !username.is_empty()
+        )),
+    );
     Ok(local_addr)
 }
 
@@ -304,6 +315,13 @@ pub(crate) async fn stop_socks_inner(
     }
     inner.socks_tcp_mux.remove_by_node(node_uuid);
     inner.bump_epoch();
+    inner.audit_event(
+        crate::audit::AuditEvent::new(
+            crate::audit::AuditAction::TunnelClosed,
+            crate::audit::AuditOutcome::Success,
+        )
+        .with_subject(format!("socks:{node_uuid}")),
+    );
     Ok(true)
 }
 

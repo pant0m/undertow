@@ -136,6 +136,13 @@ impl ControlServer {
                                 let _permit = permit;
                                 match passive_preauth(&mut tcp, &token).await {
                                     Ok(outcome) => {
+                                        c.audit_event(
+                                            crate::audit::AuditEvent::new(
+                                                crate::audit::AuditAction::ControlAccessAccepted,
+                                                crate::audit::AuditOutcome::Success,
+                                            )
+                                            .with_subject(peer.to_string()),
+                                        );
                                         let stream = EncryptedControlStream::new(
                                             tcp,
                                             outcome.sealer,
@@ -144,6 +151,14 @@ impl ControlServer {
                                         serve_control_stream(c, Box::new(stream), s_rx).await;
                                     }
                                     Err(e) => {
+                                        c.audit_event(
+                                            crate::audit::AuditEvent::new(
+                                                crate::audit::AuditAction::ControlAccessRejected,
+                                                crate::audit::AuditOutcome::Denied,
+                                            )
+                                            .with_subject(peer.to_string())
+                                            .with_detail("admin_token_handshake_failed"),
+                                        );
                                         warn!(%peer, error = %e, "rejected unauthorized TCP control client");
                                     }
                                 }
