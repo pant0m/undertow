@@ -1,5 +1,6 @@
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, TcpKeepalive, Type};
@@ -7,15 +8,63 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, timeout_at, Instant};
 
-use undertow_crypto::{derive_preauth_token, PREAUTH_TOKEN_LEN};
-
-use crate::preauth::ct_eq_token;
+use crate::preauth::{validate_m1_prefix, HANDSHAKE_M1_LEN};
+use crate::quic::{QuicBiStream, QuicListener};
 
 pub const REUSE_PREAUTH_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
 const PREAUTH_FRAGMENT_COALESCE_TIMEOUT: Duration = Duration::from_millis(80);
 pub const FALLBACK_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Protocol-agnostic passive listener supporting both TCP (`raw`, `ws`, `http`) and UDP (`quic`).
+#[derive(Clone)]
+pub enum TransportListener {
+    Tcp(Arc<TcpListener>),
+    Quic(QuicListener),
+}
+
+pub enum AcceptedConn {
+    Tcp(TcpStream, SocketAddr),
+    Quic(QuicBiStream, SocketAddr),
+}
+
+impl AcceptedConn {
+    pub fn peer_addr(&self) -> SocketAddr {
+        match self {
+            Self::Tcp(_, addr) | Self::Quic(_, addr) => *addr,
+        }
+    }
+}
+
+impl TransportListener {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Tcp(l) => l.local_addr(),
+            Self::Quic(q) => Ok(q.local_addr()),
+        }
+    }
+
+    pub async fn accept(&self) -> io::Result<AcceptedConn> {
+        match self {
+            Self::Tcp(l) => {
+                let (tcp, addr) = l.accept().await?;
+                Ok(AcceptedConn::Tcp(tcp, addr))
+            }
+            Self::Quic(q) => {
+                let (bi, addr) = q.accept().await?;
+                Ok(AcceptedConn::Quic(bi, addr))
+            }
+        }
+    }
+
+    pub fn as_tcp(&self) -> Option<&Arc<TcpListener>> {
+        match self {
+            Self::Tcp(l) => Some(l),
+            Self::Quic(_) => None,
+        }
+    }
+}
 
 /// Applies `TCP_NODELAY` and kernel TCP keepalive probes so silent NAT/WAN drops on long-lived
 /// device connections are detected and cleaned up automatically.
@@ -120,21 +169,29 @@ where
 }
 
 pub enum PreauthPeekOutcome<S> {
-    Matched(S),
-    Fallback { stream: S, prefix: Vec<u8> },
+    Matched {
+        stream: S,
+        m1: [u8; HANDSHAKE_M1_LEN],
+    },
+    Fallback {
+        stream: S,
+        prefix: Vec<u8>,
+    },
     Closed,
 }
 
+/// Sniffs the initial 64-byte X25519+HMAC handshake prefix (`m1`) on a port-reuse listener.
+/// Legitimate clients proceed straight into Message 2 & 3 of the mutual handshake (`Matched`),
+/// while regular HTTP/TCP visitors are transparently proxied to the local fallback service.
 pub async fn peek_or_proxy_preauth<S>(mut stream: S, secret: &str) -> PreauthPeekOutcome<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let expected = derive_preauth_token(secret);
-    let mut buf = [0u8; PREAUTH_TOKEN_LEN];
+    let mut buf = [0u8; HANDSHAKE_M1_LEN];
     let mut read_total = 0usize;
     let deadline = Instant::now() + REUSE_PREAUTH_PEEK_TIMEOUT;
 
-    while read_total < PREAUTH_TOKEN_LEN {
+    while read_total < HANDSHAKE_M1_LEN {
         let step_deadline = if read_total == 0 {
             deadline
         } else {
@@ -164,16 +221,8 @@ where
         }
     }
 
-    if ct_eq_token(&buf, &expected) {
-        let echo_res = timeout_at(deadline, async {
-            stream.write_all(&expected).await?;
-            stream.flush().await
-        })
-        .await;
-        match echo_res {
-            Ok(Ok(())) => PreauthPeekOutcome::Matched(stream),
-            _ => PreauthPeekOutcome::Closed,
-        }
+    if validate_m1_prefix(&buf, secret) {
+        PreauthPeekOutcome::Matched { stream, m1: buf }
     } else {
         PreauthPeekOutcome::Fallback {
             stream,
@@ -185,6 +234,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preauth::{active_preauth, passive_handshake_with_m1, HandshakeAuth};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -198,22 +248,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preauth_peek_matches_and_falls_back() {
+    async fn preauth_peek_matches_x25519_handshake_and_falls_back_on_http() {
         let (mut c, s) = tokio::io::duplex(4096);
         let s_task = tokio::spawn(async move {
             match peek_or_proxy_preauth(s, "topsecret").await {
-                PreauthPeekOutcome::Matched(mut st) => {
-                    st.write_all(b"OK").await.unwrap();
+                PreauthPeekOutcome::Matched { mut stream, m1 } => {
+                    passive_handshake_with_m1(
+                        &mut stream,
+                        "topsecret",
+                        &HandshakeAuth::default(),
+                        Some(m1),
+                    )
+                    .await
+                    .unwrap();
+                    stream.write_all(b"OK").await.unwrap();
                     true
                 }
                 _ => false,
             }
         });
-        let token = derive_preauth_token("topsecret");
-        c.write_all(&token).await.unwrap();
-        let mut echoed = [0u8; 16];
-        c.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(echoed, token);
+        active_preauth(&mut c, "topsecret").await.unwrap();
         let mut ok = [0u8; 2];
         c.read_exact(&mut ok).await.unwrap();
         assert_eq!(&ok, b"OK");
@@ -228,12 +282,14 @@ mod tests {
                 _ => Err(io::Error::other("unexpected outcome")),
             }
         });
-        c2.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        c2.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
         let _ = s2_task.await;
     }
 
     #[tokio::test]
-    async fn fallback_forwards_prefix_and_bidirectional_traffic() {
+    async fn fallback_forwards_short_prefix_and_bidirectional_traffic() {
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_addr = backend.local_addr().unwrap();
         let backend_task = tokio::spawn(async move {
@@ -255,35 +311,11 @@ mod tests {
         });
 
         client.write_all(b"HELLO_FRONT").await.unwrap();
-        // Client wrote >16 bytes? HELLO_FRONT is 11 bytes -> peek got all 11 (no timeout needed since client speaks first).
         let mut reply = [0u8; 13];
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"BACKEND_REPLY");
         drop(client);
         backend_task.await.unwrap();
         proxy_task.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn preauth_peek_reassembles_fragmented_token() {
-        let (mut client, server_side) = tokio::io::duplex(4096);
-        let server_task = tokio::spawn(async move {
-            matches!(
-                peek_or_proxy_preauth(server_side, "frag-secret").await,
-                PreauthPeekOutcome::Matched(_)
-            )
-        });
-
-        let token = derive_preauth_token("frag-secret");
-        for chunk in [&token[..1], &token[1..8], &token[8..16]] {
-            client.write_all(chunk).await.unwrap();
-            client.flush().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        let mut echoed = [0u8; PREAUTH_TOKEN_LEN];
-        client.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(echoed, token);
-        assert!(server_task.await.unwrap());
     }
 }

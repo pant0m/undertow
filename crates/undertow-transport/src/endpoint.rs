@@ -1,19 +1,28 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::ReadHalf;
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
+use undertow_protocol::E2eKeyring;
 
-use crate::channel::{spawn_frame_channel_with_mode, FrameReader, FrameSender};
-use crate::listener::configure_tcp_stream;
-use crate::preauth::{active_preauth, passive_preauth};
-use crate::proxy::{dial_via_http_connect, dial_via_socks5};
-use crate::tls::{
-    build_self_signed_client_config, build_self_signed_server_config, wrap_tls_client,
-    wrap_tls_server,
+use crate::channel::{
+    spawn_frame_channel_with_security, ChannelSecurity, FrameObserver, FrameReader, FrameSender,
 };
-use crate::ws::{ws_client_negotiate, ws_server_negotiate};
+use crate::listener::{
+    bind_reuse_tcp_listener, configure_tcp_stream, AcceptedConn, TransportListener,
+};
+use crate::preauth::{
+    active_handshake, passive_handshake_with_m1, HandshakeAuth, HandshakeOutcome, HANDSHAKE_M1_LEN,
+};
+use crate::proxy::{dial_via_http_connect, dial_via_socks5};
+use crate::quic::{quic_connect, QuicListener};
+use crate::ratelimit::{IpRateLimiter, NonceReplayCache};
+use crate::tls::{
+    build_client_tls_config, build_server_tls_config, wrap_tls_client, wrap_tls_server,
+};
+use crate::ws::{ws_client_upgrade, ws_server_upgrade};
 use crate::{BoxStream, TransportError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,14 +31,17 @@ pub enum WireMode {
     Raw,
     Ws,
     Http,
+    Quic,
 }
 
 impl WireMode {
     pub fn parse(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("ws") {
+        if s.eq_ignore_ascii_case("ws") || s.eq_ignore_ascii_case("wss") {
             Self::Ws
-        } else if s.eq_ignore_ascii_case("http") {
+        } else if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") {
             Self::Http
+        } else if s.eq_ignore_ascii_case("quic") {
+            Self::Quic
         } else {
             Self::Raw
         }
@@ -40,7 +52,12 @@ impl WireMode {
             Self::Raw => "raw",
             Self::Ws => "ws",
             Self::Http => "http",
+            Self::Quic => "quic",
         }
+    }
+
+    pub fn is_quic(self) -> bool {
+        self == Self::Quic
     }
 }
 
@@ -59,7 +76,6 @@ pub enum UpstreamProxy {
 }
 
 impl UpstreamProxy {
-    /// Builds an `UpstreamProxy` from standard CLI flags (`--socks5-proxy*` / `--http-proxy`).
     pub fn from_cli_options(socks: &str, user: &str, pass: &str, http: &str) -> Self {
         if !socks.is_empty() {
             Self::Socks5 {
@@ -77,13 +93,36 @@ impl UpstreamProxy {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EndpointConfig {
     pub wire_mode: WireMode,
     pub tls_enable: bool,
     pub domain: String,
     pub secret: String,
     pub proxy: UpstreamProxy,
+    pub ws_path: Option<String>,
+    pub tls_cert_path: Option<PathBuf>,
+    pub tls_key_path: Option<PathBuf>,
+    pub tls_pin_sha256: Option<String>,
+    pub handshake_auth: HandshakeAuth,
+    pub e2e_keyring: Option<E2eKeyring>,
+    pub rate_limiter: IpRateLimiter,
+    pub ws_replay_cache: NonceReplayCache,
+    pub frame_observer: Option<FrameObserver>,
+}
+
+impl std::fmt::Debug for EndpointConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EndpointConfig")
+            .field("wire_mode", &self.wire_mode)
+            .field("tls_enable", &self.tls_enable)
+            .field("domain", &self.domain)
+            .field("proxy", &self.proxy)
+            .field("ws_path", &self.ws_path)
+            .field("tls_cert_path", &self.tls_cert_path)
+            .field("tls_pin_sha256", &self.tls_pin_sha256)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for EndpointConfig {
@@ -94,18 +133,42 @@ impl Default for EndpointConfig {
             domain: "localhost".into(),
             secret: String::new(),
             proxy: UpstreamProxy::Direct,
+            ws_path: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+            tls_pin_sha256: None,
+            handshake_auth: HandshakeAuth::default(),
+            e2e_keyring: None,
+            rate_limiter: IpRateLimiter::default(),
+            ws_replay_cache: NonceReplayCache::new(),
+            frame_observer: None,
         }
     }
 }
 
 impl EndpointConfig {
-    /// When TLS is active, transport confidentiality/authenticity is handled by TLS,
-    /// so inner frame AES-GCM key is cleared while PreAuth still uses `self.secret`.
-    pub fn effective_frame_secret(&self) -> &str {
-        if self.tls_enable {
-            ""
+    /// Returns `true` when the outer transport already provides TLS 1.3 record confidentiality
+    /// (`--tls-enable` on TCP/WS/HTTP, or native UDP `quic`), avoiding double link-layer AEAD.
+    pub fn outer_has_tls(&self) -> bool {
+        self.tls_enable || self.wire_mode == WireMode::Quic
+    }
+
+    pub async fn bind_listener(
+        &self,
+        spec: &str,
+        reuse_port: bool,
+    ) -> Result<TransportListener, TransportError> {
+        if self.wire_mode == WireMode::Quic {
+            let ql = QuicListener::bind(
+                spec,
+                &self.domain,
+                self.tls_cert_path.as_deref(),
+                self.tls_key_path.as_deref(),
+            )?;
+            Ok(TransportListener::Quic(ql))
         } else {
-            &self.secret
+            let tl = bind_reuse_tcp_listener(spec, reuse_port).await?;
+            Ok(TransportListener::Tcp(Arc::new(tl)))
         }
     }
 
@@ -122,6 +185,15 @@ impl EndpointConfig {
         ),
         TransportError,
     > {
+        let local_uuid: String = local_uuid.into();
+
+        if self.wire_mode == WireMode::Quic {
+            let mut stream =
+                quic_connect(target_addr, &self.domain, self.tls_pin_sha256.as_deref()).await?;
+            let outcome = active_handshake(&mut stream, &self.secret, &self.handshake_auth).await?;
+            return Ok(self.spawn_channel_with_outcome(stream, &local_uuid, outcome));
+        }
+
         let tcp = match &self.proxy {
             UpstreamProxy::Direct => tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -146,10 +218,9 @@ impl EndpointConfig {
             }
         };
 
-        let local_uuid: String = local_uuid.into();
         let mut stream = self.wrap_client_tcp(tcp, client_tls).await?;
-        active_preauth(&mut stream, &self.secret).await?;
-        Ok(self.spawn_channel(stream, &local_uuid))
+        let outcome = active_handshake(&mut stream, &self.secret, &self.handshake_auth).await?;
+        Ok(self.spawn_channel_with_outcome(stream, &local_uuid, outcome))
     }
 
     pub async fn wrap_client_tcp(
@@ -158,10 +229,10 @@ impl EndpointConfig {
         client_tls: Option<Arc<ClientConfig>>,
     ) -> Result<BoxStream, TransportError> {
         configure_tcp_stream(&tcp);
-        let mut stream: BoxStream = if self.tls_enable {
+        let stream: BoxStream = if self.tls_enable {
             let cfg = match client_tls {
                 Some(c) => c,
-                None => build_self_signed_client_config()?,
+                None => build_client_tls_config(self.tls_pin_sha256.as_deref(), &[b"http/1.1"])?,
             };
             wrap_tls_client(tcp, cfg, &self.domain).await?
         } else {
@@ -169,9 +240,10 @@ impl EndpointConfig {
         };
 
         if self.wire_mode == WireMode::Ws {
-            ws_client_negotiate(&mut stream, &self.domain, None).await?;
+            ws_client_upgrade(stream, &self.domain, self.ws_path.as_deref(), &self.secret).await
+        } else {
+            Ok(stream)
         }
-        Ok(stream)
     }
 
     pub async fn wrap_server_tcp(
@@ -180,10 +252,15 @@ impl EndpointConfig {
         server_tls: Option<Arc<ServerConfig>>,
     ) -> Result<BoxStream, TransportError> {
         configure_tcp_stream(&tcp);
-        let mut stream: BoxStream = if self.tls_enable {
+        let stream: BoxStream = if self.tls_enable {
             let cfg = match server_tls {
                 Some(c) => c,
-                None => build_self_signed_server_config(&self.domain)?,
+                None => build_server_tls_config(
+                    &self.domain,
+                    self.tls_cert_path.as_deref(),
+                    self.tls_key_path.as_deref(),
+                    &[b"http/1.1"],
+                )?,
             };
             wrap_tls_server(tcp, cfg).await?
         } else {
@@ -191,27 +268,95 @@ impl EndpointConfig {
         };
 
         if self.wire_mode == WireMode::Ws {
-            ws_server_negotiate(&mut stream).await?;
+            ws_server_upgrade(
+                stream,
+                self.ws_path.as_deref(),
+                &self.secret,
+                &self.ws_replay_cache,
+            )
+            .await
+        } else {
+            Ok(stream)
         }
-        Ok(stream)
     }
 
-    pub fn spawn_channel(
+    pub fn spawn_channel_with_outcome(
         &self,
         stream: BoxStream,
         local_uuid: &str,
+        outcome: HandshakeOutcome,
     ) -> (
         FrameReader<ReadHalf<BoxStream>>,
         FrameSender,
         JoinHandle<Result<(), TransportError>>,
     ) {
-        spawn_frame_channel_with_mode(
-            stream,
-            local_uuid.to_string(),
-            self.effective_frame_secret(),
-            128,
-            self.wire_mode == WireMode::Http,
-        )
+        let encrypt_hop = !self.outer_has_tls();
+        let security = ChannelSecurity {
+            bootstrap_secret: self.secret.clone(),
+            keyring: self.e2e_keyring.clone(),
+            hop_sealer: if encrypt_hop {
+                Some(outcome.sealer)
+            } else {
+                None
+            },
+            hop_opener: if encrypt_hop {
+                Some(outcome.opener)
+            } else {
+                None
+            },
+            peer_identity_pub: outcome.peer_identity_pub,
+            http_mode: self.wire_mode == WireMode::Http,
+            observer: self.frame_observer.clone(),
+        };
+        spawn_frame_channel_with_security(stream, local_uuid.to_string(), 128, security)
+    }
+
+    pub async fn accept_after_reuse_peek(
+        &self,
+        mut stream: BoxStream,
+        m1: [u8; HANDSHAKE_M1_LEN],
+        local_uuid: &str,
+    ) -> Result<
+        (
+            FrameReader<ReadHalf<BoxStream>>,
+            FrameSender,
+            JoinHandle<Result<(), TransportError>>,
+        ),
+        TransportError,
+    > {
+        let outcome =
+            passive_handshake_with_m1(&mut stream, &self.secret, &self.handshake_auth, Some(m1))
+                .await?;
+        Ok(self.spawn_channel_with_outcome(stream, local_uuid, outcome))
+    }
+
+    pub async fn accept_conn(
+        &self,
+        conn: AcceptedConn,
+        local_uuid: impl Into<String>,
+        server_tls: Option<Arc<ServerConfig>>,
+    ) -> Result<
+        (
+            FrameReader<ReadHalf<BoxStream>>,
+            FrameSender,
+            JoinHandle<Result<(), TransportError>>,
+        ),
+        TransportError,
+    > {
+        let peer_ip = conn.peer_addr().ip();
+        if !self.rate_limiter.allow(peer_ip) {
+            return Err(TransportError::RateLimited);
+        }
+
+        let local_uuid: String = local_uuid.into();
+        let mut stream: BoxStream = match conn {
+            AcceptedConn::Tcp(tcp, _) => self.wrap_server_tcp(tcp, server_tls).await?,
+            AcceptedConn::Quic(bi, _) => Box::new(bi),
+        };
+        let outcome =
+            passive_handshake_with_m1(&mut stream, &self.secret, &self.handshake_auth, None)
+                .await?;
+        Ok(self.spawn_channel_with_outcome(stream, &local_uuid, outcome))
     }
 
     pub async fn accept(
@@ -227,9 +372,10 @@ impl EndpointConfig {
         ),
         TransportError,
     > {
-        let local_uuid: String = local_uuid.into();
-        let mut stream = self.wrap_server_tcp(tcp, server_tls).await?;
-        passive_preauth(&mut stream, &self.secret).await?;
-        Ok(self.spawn_channel(stream, &local_uuid))
+        let peer = tcp
+            .peer_addr()
+            .unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap());
+        self.accept_conn(AcceptedConn::Tcp(tcp, peer), local_uuid, server_tls)
+            .await
     }
 }

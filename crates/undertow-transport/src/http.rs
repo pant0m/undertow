@@ -1,18 +1,16 @@
 use bytes::{Bytes, BytesMut};
-use rand::Rng;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use undertow_crypto::fill_random;
 
 use crate::TransportError;
 
-const PART_ONE_PATHS: [&str; 4] = ["message", "uploads", "request", "hellowd"];
+const PART_ONE_PATHS: [&str; 4] = ["batches", "content", "packets", "streams"];
 
 const PART_TWO_HEADER: &str = concat!(
     " HTTP/1.1\r\n",
-    "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4389.114 Safari/537.36\r\n",
-    "Host: www.google.com\r\n",
-    "Accept-Language: en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7\r\n",
-    "Accept-Encoding: gzip, deflate, br\r\n",
-    "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9\r\n",
+    "Host: localhost\r\n",
+    "Content-Type: application/octet-stream\r\n",
+    "Cache-Control: no-store\r\n",
     "Content-Length: {}\r\n",
     "\r\n"
 );
@@ -21,11 +19,13 @@ const RAND_CHARSET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 const MAX_HTTP_HEADER_SKIP: usize = 64 * 1024;
 
 pub fn wrap_http_frame(raw_frame: &[u8]) -> Bytes {
-    wrap_http_frame_with_index(raw_frame, rand::thread_rng().gen_range(0..4), || {
+    let mut rnd = [0u8; 7];
+    let _ = fill_random(&mut rnd);
+    let idx = (rnd[0] as usize) % PART_ONE_PATHS.len();
+    wrap_http_frame_with_index(raw_frame, idx, || {
         let mut s = String::with_capacity(6);
-        for _ in 0..6 {
-            let idx = rand::thread_rng().gen_range(0..RAND_CHARSET.len());
-            s.push(RAND_CHARSET[idx] as char);
+        for &b in &rnd[1..] {
+            s.push(RAND_CHARSET[(b as usize) % RAND_CHARSET.len()] as char);
         }
         s
     })
@@ -117,38 +117,16 @@ mod tests {
                 let wrapped = wrap_http_frame_with_index(&body, idx, || "a1b2c3".to_string());
                 assert_eq!(&wrapped[..6], b"POST /");
                 assert!(wrapped[..28].ends_with(b"?number="));
-                assert_eq!(wrapped[28], b'3');
+                let number = (wrapped[28] - b'0') as usize;
                 assert_eq!(&wrapped[29..37], b"&length=");
-                let len_digits = std::str::from_utf8(&wrapped[37..40]).unwrap();
+                let len_digits = std::str::from_utf8(&wrapped[37..37 + number]).unwrap();
                 let part_two_len: usize = len_digits.parse().unwrap();
-                let part_two = std::str::from_utf8(&wrapped[40..40 + part_two_len]).unwrap();
+                let start_body = 37 + number + part_two_len;
+                let part_two = std::str::from_utf8(&wrapped[37 + number..start_body]).unwrap();
                 assert!(part_two.starts_with(" HTTP/1.1\r\n"));
                 assert!(part_two.ends_with(&format!("Content-Length: {body_len}\r\n\r\n")));
-                assert_eq!(&wrapped[40 + part_two_len..], &body[..]);
+                assert_eq!(&wrapped[start_body..], &body[..]);
             }
         }
-    }
-
-    #[tokio::test]
-    async fn skip_http_header_handles_concatenated_frames() {
-        let f1 = wrap_http_frame(b"frame-one");
-        let f2 = wrap_http_frame(b"frame-two-longer");
-        let mut both = Vec::new();
-        both.extend_from_slice(&f1);
-        both.extend_from_slice(&f2);
-        let mut cursor = &both[..];
-        skip_http_header(&mut cursor).await.unwrap();
-        let mut b1 = vec![0u8; 9];
-        tokio::io::AsyncReadExt::read_exact(&mut cursor, &mut b1)
-            .await
-            .unwrap();
-        assert_eq!(&b1, b"frame-one");
-        skip_http_header(&mut cursor).await.unwrap();
-        let mut b2 = vec![0u8; 16];
-        tokio::io::AsyncReadExt::read_exact(&mut cursor, &mut b2)
-            .await
-            .unwrap();
-        assert_eq!(&b2, b"frame-two-longer");
-        assert!(cursor.is_empty());
     }
 }

@@ -98,6 +98,7 @@ async fn endpoint_matrix_raw_ws_tls_and_wrong_secret_rejection() {
             domain: "localhost".into(),
             secret: "matrix-key".into(),
             proxy: UpstreamProxy::Direct,
+            ..Default::default()
         };
         let client_cfg = server_cfg.clone();
         let node_id = "1234567890";
@@ -213,6 +214,7 @@ async fn upstream_socks5_auth_and_http_connect_proxy_protocols() {
         domain: "localhost".into(),
         secret: "proxied-secret".into(),
         proxy: UpstreamProxy::Direct,
+        ..Default::default()
     };
     let cli_cfg = EndpointConfig {
         proxy: UpstreamProxy::Socks5 {
@@ -309,4 +311,217 @@ async fn upstream_socks5_auth_and_http_connect_proxy_protocols() {
     .unwrap();
     target_srv2.await.unwrap();
     http_proxy_task.abort();
+}
+
+#[tokio::test]
+async fn standalone_quic_and_ed25519_server_pinning_defeats_leaked_secret_spoofing() {
+    use undertow_crypto::IdentityKeyPair;
+    use undertow_transport::preauth::HandshakeAuth;
+
+    let real_srv_id = IdentityKeyPair::generate().unwrap();
+    let srv_pub = real_srv_id.public_key_bytes();
+
+    let srv_cfg = EndpointConfig {
+        wire_mode: WireMode::Quic,
+        domain: "localhost".into(),
+        secret: "leaked-fleet-secret".into(),
+        handshake_auth: HandshakeAuth {
+            local_identity: Some(real_srv_id),
+            expected_peer_pubkey: None,
+        },
+        ..Default::default()
+    };
+    let listener = srv_cfg.bind_listener("127.0.0.1:0", false).await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let listener_srv = listener.clone();
+
+    let srv_task = tokio::spawn(async move {
+        let conn = listener_srv.accept().await.unwrap();
+        let (mut r, tx, w) = srv_cfg
+            .accept_conn(conn, CONTROLLER_UUID, None)
+            .await
+            .unwrap();
+        match r.read_frame().await.unwrap() {
+            InboundFrame::Local { message, .. } => {
+                assert_eq!(message, Message::Heartbeat { ping: 313 });
+            }
+            _ => panic!("expected local"),
+        }
+        tx.send_message(
+            Header::new(CONTROLLER_UUID, "1234567890", msg_type::HEARTBEAT_ACK, "").unwrap(),
+            &Message::HeartbeatAck { pong: 313 },
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        w.await.unwrap().unwrap();
+    });
+
+    let cli_cfg = EndpointConfig {
+        wire_mode: WireMode::Quic,
+        domain: "localhost".into(),
+        secret: "leaked-fleet-secret".into(),
+        handshake_auth: HandshakeAuth {
+            local_identity: None,
+            expected_peer_pubkey: Some(srv_pub),
+        },
+        ..Default::default()
+    };
+
+    let (mut cr, ctx, _cw) = cli_cfg.connect(&addr, "1234567890", None).await.unwrap();
+    ctx.send_message(
+        Header::new("1234567890", CONTROLLER_UUID, msg_type::HEARTBEAT, "").unwrap(),
+        &Message::Heartbeat { ping: 313 },
+    )
+    .await
+    .unwrap();
+    match cr.read_frame().await.unwrap() {
+        InboundFrame::Local { message, .. } => {
+            assert_eq!(message, Message::HeartbeatAck { pong: 313 });
+        }
+        _ => panic!("expected HeartbeatAck"),
+    }
+    srv_task.await.unwrap();
+
+    // Now simulate an attacker who leaked "leaked-fleet-secret" from a client and starts a rogue
+    // QUIC server with their own fake Ed25519 key (or no key): pinned client MUST reject!
+    let rogue_id = IdentityKeyPair::generate().unwrap();
+    let rogue_srv_cfg = EndpointConfig {
+        wire_mode: WireMode::Quic,
+        domain: "localhost".into(),
+        secret: "leaked-fleet-secret".into(),
+        handshake_auth: HandshakeAuth {
+            local_identity: Some(rogue_id),
+            expected_peer_pubkey: None,
+        },
+        ..Default::default()
+    };
+    let rogue_listener = rogue_srv_cfg
+        .bind_listener("127.0.0.1:0", false)
+        .await
+        .unwrap();
+    let rogue_addr = rogue_listener.local_addr().unwrap().to_string();
+
+    let rogue_task = tokio::spawn(async move {
+        let conn = rogue_listener.accept().await.unwrap();
+        let _ = rogue_srv_cfg
+            .accept_conn(conn, CONTROLLER_UUID, None)
+            .await;
+    });
+
+    assert!(cli_cfg
+        .connect(&rogue_addr, "1234567890", None)
+        .await
+        .is_err());
+    rogue_task.abort();
+}
+
+#[tokio::test]
+async fn rfc6455_ws_returns_silent_404_on_unauthorized_probes() {
+    let srv_cfg = EndpointConfig {
+        wire_mode: WireMode::Ws,
+        tls_enable: false,
+        domain: "localhost".into(),
+        secret: "ws-secret".into(),
+        ws_path: Some("/custom/tunnel".into()),
+        ..Default::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv_cfg_probe = srv_cfg.clone();
+    let probe_srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        assert!(srv_cfg_probe.accept(tcp, CONTROLLER_UUID, None).await.is_err());
+    });
+
+    let mut scanner = TcpStream::connect(addr).await.unwrap();
+    scanner
+        .write_all(
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut resp = vec![0u8; 512];
+    let n = scanner.read(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp[..n]);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 404 Not Found"),
+        "expected silent HTTP 404 Not Found for unauthorized WS scanner, got: {resp_str}"
+    );
+    probe_srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn real_pem_tls_certificate_loading_and_sha256_pinning() {
+    use undertow_transport::tls::cert_der_sha256_hex;
+
+    let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_pem = cert_key.cert.pem();
+    let key_pem = cert_key.key_pair.serialize_pem();
+    let fingerprint = cert_der_sha256_hex(cert_key.cert.der());
+
+    let dir = std::env::temp_dir().join(format!("ut_tls_pin_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_path = dir.join("server.crt");
+    let key_path = dir.join("server.key");
+    std::fs::write(&cert_path, cert_pem).unwrap();
+    std::fs::write(&key_path, key_pem).unwrap();
+
+    let srv_cfg = EndpointConfig {
+        wire_mode: WireMode::Ws,
+        tls_enable: true,
+        domain: "localhost".into(),
+        secret: "pin-secret".into(),
+        tls_cert_path: Some(cert_path.clone()),
+        tls_key_path: Some(key_path.clone()),
+        ..Default::default()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let srv_ok = srv_cfg.clone();
+    let t1 = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let (mut r, _tx, _w) = srv_ok.accept(tcp, CONTROLLER_UUID, None).await.unwrap();
+        match r.read_frame().await.unwrap() {
+            InboundFrame::Local { message, .. } => {
+                assert_eq!(message, Message::Heartbeat { ping: 1 });
+            }
+            _ => panic!("expected local"),
+        }
+    });
+
+    let good_cli = EndpointConfig {
+        wire_mode: WireMode::Ws,
+        tls_enable: true,
+        domain: "localhost".into(),
+        secret: "pin-secret".into(),
+        tls_pin_sha256: Some(fingerprint),
+        ..Default::default()
+    };
+    let (_cr, ctx, _cw) = good_cli.connect(&addr, "1234567890", None).await.unwrap();
+    ctx.send_message(
+        Header::new("1234567890", CONTROLLER_UUID, msg_type::HEARTBEAT, "").unwrap(),
+        &Message::Heartbeat { ping: 1 },
+    )
+    .await
+    .unwrap();
+    t1.await.unwrap();
+
+    // Mismatched SHA-256 certificate pin must reject MITM cert!
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap().to_string();
+    let t2 = tokio::spawn(async move {
+        let (tcp, _) = listener2.accept().await.unwrap();
+        let _ = srv_cfg.accept(tcp, CONTROLLER_UUID, None).await;
+    });
+    let bad_pin_cli = EndpointConfig {
+        tls_pin_sha256: Some("00".repeat(32)),
+        ..good_cli
+    };
+    assert!(bad_pin_cli.connect(&addr2, "1234567890", None).await.is_err());
+    t2.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

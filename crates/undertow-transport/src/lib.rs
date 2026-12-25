@@ -4,6 +4,8 @@ pub mod http;
 pub mod listener;
 pub mod preauth;
 pub mod proxy;
+pub mod quic;
+pub mod ratelimit;
 pub mod tls;
 pub mod ws;
 
@@ -11,7 +13,15 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use undertow_protocol::ProtocolError;
 
-pub use preauth::{active_preauth, passive_preauth};
+pub use preauth::{
+    active_handshake, active_preauth, passive_handshake_with_m1, passive_preauth, HandshakeAuth,
+    HandshakeOutcome,
+};
+pub use undertow_crypto::{
+    constant_time_eq, derive_psk, parse_ed25519_pubkey_hex, verify_ed25519_signature,
+    write_private_file, DirectionalOpener, DirectionalSealer, E2eSessionCipher, EphemeralX25519,
+    IdentityKeyPair, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN,
+};
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
@@ -26,8 +36,12 @@ pub enum TransportError {
     Protocol(#[from] ProtocolError),
     #[error("operation timed out")]
     Timeout,
-    #[error("pre-authentication token mismatch")]
+    #[error("handshake authentication failed")]
     InvalidSecret,
+    #[error("peer Ed25519 identity rejected or mismatched")]
+    PeerIdentityRejected,
+    #[error("per-IP handshake rate limit exceeded")]
+    RateLimited,
     #[error("frame writer channel closed")]
     ChannelClosed,
     #[error("TLS configuration error: {0}")]

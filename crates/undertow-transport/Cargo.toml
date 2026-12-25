@@ -11,18 +11,21 @@ workspace = true
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
-rand.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+quinn.workspace = true
 rcgen.workspace = true
+ring.workspace = true
 rsa.workspace = true
 rustls.workspace = true
-sha1.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 undertow-crypto.workspace = true
 undertow-protocol.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
-hex.workspace = true
 rand10.workspace = true

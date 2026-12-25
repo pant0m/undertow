@@ -1,149 +1,265 @@
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
-use rand::RngCore;
-use sha1::{Digest, Sha1};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use bytes::{Bytes, BytesMut};
+use futures_util::{Sink, Stream};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::{Response as HttpResponse, StatusCode};
+use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+use tokio_tungstenite::WebSocketStream;
+use undertow_crypto::{derive_psk, fill_random, hmac_sha256, verify_hmac_sha256};
 
-use crate::TransportError;
+use crate::ratelimit::NonceReplayCache;
+use crate::{BoxStream, TransportError};
 
-const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-pub const WS_DEFAULT_PATH: &str = "/deadbeef";
+pub const WS_DEFAULT_PATH: &str = "/api/v1/stream";
+const WS_AUTH_HEADER: &str = "x-ut-ticket";
 const WS_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_HTTP_HEADER_BYTES: usize = 8192;
 
-pub fn compute_ws_accept(sec_ws_key: &str) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(sec_ws_key.trim().as_bytes());
-    hasher.update(WS_GUID.as_bytes());
-    BASE64.encode(hasher.finalize())
+fn normalize_ws_path(path: Option<&str>) -> String {
+    match path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) if p.starts_with('/') => p.to_string(),
+        Some(p) => format!("/{p}"),
+        None => WS_DEFAULT_PATH.to_string(),
+    }
 }
 
-/// Reads an HTTP/1.1 header block byte-by-byte up to `\r\n\r\n` so zero trailing protocol
-/// bytes (such as the subsequent PreAuth token) are accidentally consumed into a read buffer.
-async fn read_http_headers<S>(stream: &mut S) -> Result<String, TransportError>
-where
-    S: AsyncRead + Unpin,
-{
-    let mut buf = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    loop {
-        let n = stream.read(&mut byte).await?;
-        if n == 0 {
-            return Err(TransportError::WebSocketUpgrade(
-                "peer closed connection during HTTP upgrade".into(),
-            ));
-        }
-        buf.push(byte[0]);
-        if buf.len() > MAX_HTTP_HEADER_BYTES {
-            return Err(TransportError::WebSocketUpgrade(
-                "HTTP upgrade header exceeded 8KB".into(),
-            ));
-        }
-        if buf.ends_with(b"\r\n\r\n") {
-            return Ok(String::from_utf8_lossy(&buf).into_owned());
+fn build_ws_ticket(secret: &str, path: &str) -> Result<String, TransportError> {
+    let psk = derive_psk(secret).map_err(|_| TransportError::InvalidSecret)?;
+    let mut nonce = [0u8; 16];
+    fill_random(&mut nonce).map_err(|_| TransportError::InvalidSecret)?;
+    let mac = compute_ws_ticket_mac(&psk, path, &nonce);
+    Ok(format!("{}.{}", hex::encode(nonce), hex::encode(mac)))
+}
+
+fn compute_ws_ticket_mac(psk: &[u8; 32], path: &str, nonce: &[u8; 16]) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(16 + path.len() + 16);
+    msg.extend_from_slice(b"ut-v2-ws-ticket:");
+    msg.extend_from_slice(path.as_bytes());
+    msg.extend_from_slice(nonce);
+    hmac_sha256(psk, &msg)
+}
+
+fn verify_ws_ticket(
+    secret: &str,
+    path: &str,
+    ticket: &str,
+    replay_cache: &NonceReplayCache,
+) -> bool {
+    let Ok(psk) = derive_psk(secret) else {
+        return false;
+    };
+    let Some((nonce_hex, mac_hex)) = ticket.split_once('.') else {
+        return false;
+    };
+    let (Ok(nonce_vec), Ok(mac_vec)) = (hex::decode(nonce_hex), hex::decode(mac_hex)) else {
+        return false;
+    };
+    if nonce_vec.len() != 16 || mac_vec.len() != 32 {
+        return false;
+    }
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&nonce_vec);
+
+    let mut msg = Vec::with_capacity(16 + path.len() + 16);
+    msg.extend_from_slice(b"ut-v2-ws-ticket:");
+    msg.extend_from_slice(path.as_bytes());
+    msg.extend_from_slice(&nonce);
+
+    if !verify_hmac_sha256(&*psk, &msg, &mac_vec) {
+        return false;
+    }
+    replay_cache.check_and_record(nonce)
+}
+
+fn not_found_response() -> ErrorResponse {
+    HttpResponse::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header("Connection", "close")
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .body(Some("404 Not Found\n".to_string()))
+        .unwrap_or_else(|_| HttpResponse::new(Some("404 Not Found".to_string())))
+}
+
+/// Adapts a full RFC 6455 `WebSocketStream<S>` (`Message::Binary` frames with compliant masking,
+/// fragmentation, and Ping/Pong handling) into an `AsyncRead + AsyncWrite` byte stream.
+pub struct WsByteStream<S> {
+    ws: WebSocketStream<S>,
+    read_buf: BytesMut,
+    eof: bool,
+}
+
+impl<S> WsByteStream<S> {
+    pub fn new(ws: WebSocketStream<S>) -> Self {
+        Self {
+            ws,
+            read_buf: BytesMut::with_capacity(32 * 1024),
+            eof: false,
         }
     }
 }
 
-pub async fn ws_client_negotiate<S>(
-    stream: &mut S,
-    host: &str,
-    path: Option<&str>,
-) -> Result<(), TransportError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut raw_nonce = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut raw_nonce);
-    let nonce = BASE64.encode(raw_nonce);
-    let expected_accept = compute_ws_accept(&nonce);
-    let host_hdr = if host.is_empty() { "localhost" } else { host };
-    let uri_path = path.unwrap_or(WS_DEFAULT_PATH);
-
-    let req = format!(
-        "GET {uri_path} HTTP/1.1\r\n\
-         Host: {host_hdr}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: {nonce}\r\n\
-         Origin: https://google.com\r\n\
-         Sec-WebSocket-Version: 13\r\n\r\n"
-    );
-
-    timeout(WS_TIMEOUT, async {
-        stream.write_all(req.as_bytes()).await?;
-        stream.flush().await?;
-
-        let resp = read_http_headers(stream).await?;
-        let mut status_ok = false;
-        let mut has_upgrade = false;
-        let mut accept_ok = false;
-
-        for (idx, line) in resp.lines().enumerate() {
-            let line = line.trim();
-            if idx == 0 && line.contains("101") {
-                status_ok = true;
-                continue;
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsByteStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if !self.read_buf.is_empty() {
+                let to_copy = self.read_buf.len().min(buf.remaining());
+                let chunk = self.read_buf.split_to(to_copy);
+                buf.put_slice(&chunk);
+                return Poll::Ready(Ok(()));
             }
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim();
-                let val = v.trim();
-                if key.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
-                    has_upgrade = true;
-                } else if key.eq_ignore_ascii_case("sec-websocket-accept") && val == expected_accept
-                {
-                    accept_ok = true;
+            if self.eof {
+                return Poll::Ready(Ok(()));
+            }
+
+            match Pin::new(&mut self.ws).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Ok(WsMessage::Binary(data)))) => {
+                    if !data.is_empty() {
+                        self.read_buf.extend_from_slice(&data);
+                    }
+                }
+                Poll::Ready(Some(Ok(WsMessage::Text(text)))) => {
+                    let b = text.as_bytes();
+                    if !b.is_empty() {
+                        self.read_buf.extend_from_slice(b);
+                    }
+                }
+                Poll::Ready(Some(Ok(WsMessage::Close(_)))) => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Ok(
+                    WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Frame(_),
+                ))) => continue,
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
                 }
             }
         }
-
-        if status_ok && has_upgrade && accept_ok {
-            Ok(())
-        } else {
-            Err(TransportError::WebSocketUpgrade(
-                "invalid 101 Switching Protocols response".into(),
-            ))
-        }
-    })
-    .await
-    .map_err(|_| TransportError::Timeout)?
+    }
 }
 
-pub async fn ws_server_negotiate<S>(stream: &mut S) -> Result<(), TransportError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    timeout(WS_TIMEOUT, async {
-        let req = read_http_headers(stream).await?;
-        let mut client_key = None;
-        for line in req.lines() {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
-                    client_key = Some(v.trim().to_string());
-                    break;
-                }
-            }
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsByteStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
+        match Pin::new(&mut self.ws).poll_ready(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        let msg = WsMessage::Binary(Bytes::copy_from_slice(buf));
+        if let Err(e) = Pin::new(&mut self.ws).start_send(msg) {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
+        }
+        // Eagerly drive underlying flush so standalone request-response handshakes never stall.
+        let _ = Pin::new(&mut self.ws).poll_flush(cx);
+        Poll::Ready(Ok(buf.len()))
+    }
 
-        let Some(key) = client_key else {
-            return Err(TransportError::WebSocketUpgrade(
-                "missing Sec-WebSocket-Key header".into(),
-            ));
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.ws)
+            .poll_flush(cx)
+            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.ws)
+            .poll_close(cx)
+            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))
+    }
+}
+
+/// Performs a full RFC 6455 client WebSocket upgrade over `stream` (compatible with Nginx, Caddy,
+/// Cloudflare, and enterprise WebSocket proxies) with a one-time HMAC anti-probe ticket.
+pub async fn ws_client_upgrade(
+    stream: BoxStream,
+    host: &str,
+    path: Option<&str>,
+    secret: &str,
+) -> Result<BoxStream, TransportError> {
+    let uri_path = normalize_ws_path(path);
+    let host_hdr = if host.is_empty() { "localhost" } else { host };
+    let ticket = build_ws_ticket(secret, &uri_path)?;
+
+    let req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .method("GET")
+        .uri(format!("ws://{host_hdr}{uri_path}"))
+        .header("Host", host_hdr)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", generate_key())
+        .header(WS_AUTH_HEADER, ticket)
+        .body(())
+        .map_err(|e| TransportError::WebSocketUpgrade(e.to_string()))?;
+
+    let (ws_stream, _) = timeout(WS_TIMEOUT, tokio_tungstenite::client_async(req, stream))
+        .await
+        .map_err(|_| TransportError::Timeout)?
+        .map_err(|e| TransportError::WebSocketUpgrade(e.to_string()))?;
+
+    Ok(Box::new(WsByteStream::new(ws_stream)))
+}
+
+/// Accepts an RFC 6455 WebSocket connection. Unauthorized scanners or wrong paths receive a
+/// silent standard `HTTP/1.1 404 Not Found` response with zero private protocol leakage.
+pub async fn ws_server_upgrade(
+    stream: BoxStream,
+    expected_path: Option<&str>,
+    secret: &str,
+    replay_cache: &NonceReplayCache,
+) -> Result<BoxStream, TransportError> {
+    let want_path = normalize_ws_path(expected_path);
+    let sec_owned = secret.to_string();
+    let cache = replay_cache.clone();
+
+    let callback = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        let actual_path = req.uri().path();
+        if actual_path != want_path {
+            return Err(not_found_response());
+        }
+        let Some(ticket_val) = req
+            .headers()
+            .get(WS_AUTH_HEADER)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return Err(not_found_response());
         };
-        let accept = compute_ws_accept(&key);
-        let resp = format!(
-            "HTTP/1.1 101 Switching Protocols\r\n\
-             Connection: Upgrade\r\n\
-             Upgrade: websocket\r\n\
-             Sec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        stream.write_all(resp.as_bytes()).await?;
-        stream.flush().await?;
-        Ok(())
-    })
+        if !verify_ws_ticket(&sec_owned, actual_path, ticket_val, &cache) {
+            return Err(not_found_response());
+        }
+        Ok(resp)
+    };
+
+    let ws_stream = timeout(
+        WS_TIMEOUT,
+        tokio_tungstenite::accept_hdr_async(stream, callback),
+    )
     .await
     .map_err(|_| TransportError::Timeout)?
+    .map_err(|e| TransportError::WebSocketUpgrade(e.to_string()))?;
+
+    Ok(Box::new(WsByteStream::new(ws_stream)))
 }
