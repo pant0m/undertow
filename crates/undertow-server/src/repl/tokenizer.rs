@@ -2,6 +2,19 @@ pub(crate) const MAIN_COMMANDS: &[&str] = &[
     "use", "detail", "topo", "tunnels", "status", "help", "exit", "back",
 ];
 
+pub(crate) const ATTACHED_MAIN_COMMANDS: &[&str] = &[
+    "use",
+    "detail",
+    "topo",
+    "tunnels",
+    "status",
+    "help",
+    "detach",
+    "exit",
+    "shutdown-server",
+    "back",
+];
+
 pub(crate) const NODE_COMMANDS: &[&str] = &[
     "help",
     "status",
@@ -28,7 +41,39 @@ pub(crate) const NODE_COMMANDS: &[&str] = &[
     "exit",
 ];
 
+pub(crate) const ATTACHED_NODE_COMMANDS: &[&str] = &[
+    "help",
+    "status",
+    "shell",
+    "ssh",
+    "listen",
+    "connect",
+    "socks",
+    "stopsocks",
+    "forward",
+    "stopforward",
+    "backward",
+    "stopbackward",
+    "upload",
+    "download",
+    "sshtunnel",
+    "addmemo",
+    "delmemo",
+    "shutdown",
+    "topo",
+    "detail",
+    "back",
+    "use",
+    "detach",
+    "exit",
+    "shutdown-server",
+];
+
 pub const PROMPT_EXIT: &str = "[*] Do you really want to exit undertow?(y/n): ";
+pub const PROMPT_DETACH: &str =
+    "[*] Detach from undertow-server console? (daemon keeps running) (y/n): ";
+pub const PROMPT_SHUTDOWN_SERVER: &str =
+    "[*] Do you really want to SHUTDOWN the resident undertow-server daemon?(y/n): ";
 pub const PROMPT_STOP_SOCKS: &str = "[*] Do you really want to shutdown socks?(y/n): ";
 pub const PROMPT_STOP_FORWARD: &str = "[*] Do you really want to shutdown forward?(y/n): ";
 pub const PROMPT_STOP_BACKWARD: &str = "[*] Do you really want to shutdown backward?(y/n): ";
@@ -49,6 +94,12 @@ pub const MAIN_HELP: &str = r#"Main panel commands:
   tunnels / status            Show all active tunnels and traffic statistics
   help                        Show this help
   exit / quit                 Confirm (y/n) before exiting undertow-server (or 'exit y')"#;
+
+pub const ATTACHED_HELP_FOOTER: &str = r#"
+Attached daemon console commands:
+  detach                      Detach this console immediately (daemon and all tunnels keep running)
+  exit / quit [y]             Detach this console (daemon and all tunnels keep running)
+  shutdown-server [y]         Stop the resident undertow-server daemon and close all links"#;
 
 pub const NODE_HELP: &str = r#"Node panel commands:
   status                                   Show socks / forward / backward status on this node

@@ -734,6 +734,19 @@ impl Controller {
         self.inner.request_shutdown();
     }
 
+    pub fn is_shutdown(&self) -> bool {
+        self.inner.is_shutdown()
+    }
+
+    pub async fn wait_until_shutdown(&self) {
+        let mut rx = self.inner.subscribe_shutdown();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     pub async fn wait_stopped(&self, timeout_dur: Duration) -> bool {
         timeout(timeout_dur, async {
             while !self.supervisor.is_finished() {

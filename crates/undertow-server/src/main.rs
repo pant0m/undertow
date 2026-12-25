@@ -1,9 +1,10 @@
 use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use rustyline::error::ReadlineError;
 use rustyline::{ColorMode, CompletionType, Config, EditMode};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
@@ -12,6 +13,9 @@ use tokio::task::JoinHandle;
 use undertow_core::normalize_cli_flags;
 use undertow_transport::endpoint::{UpstreamProxy, WireMode};
 
+use undertow_server::control::{
+    run_attach_client, AttachClientOptions, ControlEndpointConfig, ControlServer,
+};
 use undertow_server::repl::{
     format_event, PromptRequest, ReplEditor, ReplHelper, ReplResult, ReplSession,
 };
@@ -94,6 +98,54 @@ struct CliArgs {
     /// Timeout in seconds to wait for initial root connection before REPL/batch execution
     #[arg(long = "ready-timeout", default_value_t = 30)]
     ready_timeout: u64,
+
+    /// Run continuously as a background/service daemon (never exits on stdin EOF; attach via `undertow-server attach`)
+    #[arg(long = "daemon", default_value_t = false)]
+    daemon: bool,
+
+    /// Local Unix domain socket path for `undertow-server attach` (0600 permissions)
+    #[arg(long = "control-socket")]
+    control_socket: Option<PathBuf>,
+
+    /// Optional TCP control endpoint (ip:port) authenticated with `-s/--secret` for `undertow-server attach`
+    #[arg(long = "control-addr")]
+    control_addr: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<ServerSubcommand>,
+}
+
+#[derive(Debug, Subcommand)]
+enum ServerSubcommand {
+    /// Attach an interactive or batch console to a running resident undertow-server daemon
+    Attach(AttachCliArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct AttachCliArgs {
+    /// Unix domain control socket path of the resident daemon
+    #[arg(long = "control-socket")]
+    control_socket: Option<PathBuf>,
+
+    /// TCP control address (ip:port) of the resident daemon
+    #[arg(long = "control-addr")]
+    control_addr: Option<String>,
+
+    /// Shared secret used when authenticating over --control-addr
+    #[arg(short = 's', long = "secret")]
+    secret: Option<String>,
+
+    /// Command(s) to execute sequentially against the daemon before detaching
+    #[arg(short = 'e', long = "exec")]
+    exec: Vec<String>,
+
+    /// Keep executing `--exec` commands even if one fails
+    #[arg(long = "continue-on-error", default_value_t = false)]
+    continue_on_error: bool,
+
+    /// Exit with non-zero status code if a command fails
+    #[arg(long = "strict", default_value_t = false)]
+    strict: bool,
 }
 
 fn color_output_enabled() -> bool {
@@ -154,7 +206,29 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let args = CliArgs::parse_from(normalize_cli_flags(std::env::args()));
+    let mut args = CliArgs::parse_from(normalize_cli_flags(std::env::args()));
+    if let Some(ServerSubcommand::Attach(sub)) = args.command.take() {
+        let opts = AttachClientOptions {
+            unix_socket: sub.control_socket.or(args.control_socket),
+            tcp_addr: sub.control_addr.or(args.control_addr),
+            secret: sub.secret.unwrap_or(args.secret),
+            exec: if sub.exec.is_empty() {
+                args.exec
+            } else {
+                sub.exec
+            },
+            continue_on_error: sub.continue_on_error || args.continue_on_error,
+            strict: sub.strict || args.strict,
+        };
+        return run_attach_client(opts).await;
+    }
+
+    if args.daemon && !args.exec.is_empty() {
+        anyhow::bail!(
+            "cannot combine --daemon with -e/--exec; start the daemon first, then run `undertow-server attach -e ...`"
+        );
+    }
+
     let proxy = UpstreamProxy::from_cli_options(
         &args.socks5_proxy,
         &args.socks5_proxyu,
@@ -192,11 +266,58 @@ async fn main() -> Result<()> {
         let _ = std::io::stdout().flush();
     }
 
+    let control_server = if args.daemon
+        || args.control_socket.is_some()
+        || args.control_addr.is_some()
+    {
+        let mut ctrl_cfg = ControlEndpointConfig {
+            unix_socket: args.control_socket.clone(),
+            tcp_addr: args.control_addr.clone(),
+            secret: args.secret.clone(),
+        };
+        if ctrl_cfg.unix_socket.is_none() && ctrl_cfg.tcp_addr.is_none() {
+            #[cfg(unix)]
+            {
+                ctrl_cfg.unix_socket =
+                    Some(undertow_server::control::default_control_socket_path());
+            }
+            #[cfg(not(unix))]
+            {
+                ctrl_cfg.tcp_addr =
+                    Some(undertow_server::control::DEFAULT_TCP_CONTROL_ADDR.to_string());
+            }
+        }
+        let srv = match ControlServer::start(controller.clone(), ctrl_cfg).await {
+            Ok(s) => s,
+            Err(e) => {
+                controller.shutdown();
+                return Err(e);
+            }
+        };
+        if let Some(p) = srv.unix_socket_path() {
+            println!("[*] Control socket listening on {}", p.display());
+        }
+        if let Some(a) = srv.tcp_local_addr() {
+            println!("[*] Control TCP listening on {a}");
+        }
+        let _ = std::io::stdout().flush();
+        Some(srv)
+    } else {
+        None
+    };
+
+    if args.daemon {
+        return run_daemon_resident(controller, control_server).await;
+    }
+
     if !args.no_wait {
         if let Err(e) = controller
             .wait_until_ready(Duration::from_secs(args.ready_timeout.max(1)))
             .await
         {
+            if let Some(srv) = control_server {
+                srv.shutdown().await;
+            }
             controller.shutdown();
             return Err(e);
         }
@@ -206,17 +327,66 @@ async fn main() -> Result<()> {
 
     let stdin_is_tty = std::io::stdin().is_terminal();
 
-    if !args.exec.is_empty() {
-        run_exec_commands(&controller, &args).await?;
-        return Ok(());
+    let res = if !args.exec.is_empty() {
+        run_exec_commands(&controller, &args).await
+    } else if !stdin_is_tty {
+        run_stdin_batch(&controller, args.strict).await
+    } else {
+        run_interactive_tty(controller.clone()).await
+    };
+    if let Some(srv) = control_server {
+        srv.shutdown().await;
+    }
+    res
+}
+
+async fn wait_for_termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn run_daemon_resident(
+    controller: Controller,
+    control_server: Option<ControlServer>,
+) -> Result<()> {
+    println!("[*] undertow-server running in resident daemon mode (attach via `undertow-server attach`).");
+    let _ = std::io::stdout().flush();
+
+    let out_lock = Arc::new(AsyncMutex::new(()));
+    let stop_ev = Arc::new(Notify::new());
+    let ev_task = spawn_batch_event_printer(&controller, out_lock, stop_ev.clone());
+
+    tokio::select! {
+        _ = wait_for_termination_signal() => {}
+        _ = controller.wait_until_shutdown() => {}
     }
 
-    if !stdin_is_tty {
-        run_stdin_batch(&controller, args.strict).await?;
-        return Ok(());
+    stop_ev.notify_waiters();
+    ev_task.abort();
+    if let Some(srv) = control_server {
+        srv.shutdown().await;
     }
-
-    run_interactive_tty(controller).await
+    controller.shutdown();
+    let _ = controller.wait_stopped(Duration::from_secs(5)).await;
+    println!("[*] undertow-server daemon stopped.");
+    let _ = std::io::stdout().flush();
+    Ok(())
 }
 
 async fn execute_with_stdin_prompts(
@@ -239,11 +409,7 @@ async fn execute_with_stdin_prompts(
             joined = &mut task => {
                 break match joined {
                     Ok(r) => r,
-                    Err(_) => ReplResult {
-                        lines: vec!["[*] Command task failed".to_string()],
-                        exit: false,
-                        ok: false,
-                    },
+                    Err(_) => ReplResult::failed_task(),
                 };
             }
             maybe_req = prompt_rx.recv(), if prompt_open => {
@@ -524,11 +690,7 @@ async fn run_interactive_tty(controller: Controller) -> Result<()> {
                 let result = loop {
                     tokio::select! {
                         r = &mut cmd_task => {
-                            break r.unwrap_or_else(|_| ReplResult {
-                                lines: vec!["[*] Command task failed".to_string()],
-                                exit: false,
-                                ok: false,
-                            });
+                            break r.unwrap_or_else(|_| ReplResult::failed_task());
                         }
                         maybe_req = prompt_rx.recv(), if prompt_open => {
                             match maybe_req {

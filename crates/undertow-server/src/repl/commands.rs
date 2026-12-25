@@ -7,10 +7,11 @@ use crate::services::session::SessionKind;
 
 use super::format::{format_detail, format_global_tunnels, format_node_status};
 use super::tokenizer::{
-    parse_sshtunnel_auth, parse_stop_choice, sshtunnel_usage, tokenize, MAIN_HELP, NODE_HELP,
-    PROMPT_EXIT, PROMPT_LISTEN_ADDR, PROMPT_LISTEN_MODE, PROMPT_SSH_METHOD, PROMPT_SSH_PASSWORD,
-    PROMPT_SSH_PRIVKEY, PROMPT_SSH_USERNAME, PROMPT_STOP_BACKWARD, PROMPT_STOP_CHOICE,
-    PROMPT_STOP_FORWARD, PROMPT_STOP_SOCKS,
+    parse_sshtunnel_auth, parse_stop_choice, sshtunnel_usage, tokenize, ATTACHED_HELP_FOOTER,
+    MAIN_HELP, NODE_HELP, PROMPT_DETACH, PROMPT_EXIT, PROMPT_LISTEN_ADDR, PROMPT_LISTEN_MODE,
+    PROMPT_SHUTDOWN_SERVER, PROMPT_SSH_METHOD, PROMPT_SSH_PASSWORD, PROMPT_SSH_PRIVKEY,
+    PROMPT_SSH_USERNAME, PROMPT_STOP_BACKWARD, PROMPT_STOP_CHOICE, PROMPT_STOP_FORWARD,
+    PROMPT_STOP_SOCKS,
 };
 use super::{ReplResult, ReplSession};
 
@@ -109,20 +110,59 @@ impl ReplSession {
         let cmd = tokens[0].as_str();
         let args = &tokens[1..];
 
-        if matches!(cmd, "exit" | "quit") {
+        if cmd == "detach" {
+            if !self.is_attached_mode() {
+                return ReplResult::err(vec![
+                    "[*] 'detach' is only available when attached to a resident undertow-server daemon"
+                        .to_string(),
+                ]);
+            }
+            return ReplResult::detach();
+        }
+        if cmd == "shutdown-server" {
             if !args.is_empty() {
                 if args.len() == 1 && matches!(args[0].as_str(), "y" | "-y" | "--yes") {
-                    return ReplResult::exit();
+                    self.controller.shutdown();
+                    return ReplResult::shutdown_server();
                 }
-                return ReplResult::err(vec!["Usage: exit [y]".to_string()]);
+                return ReplResult::err(vec!["Usage: shutdown-server [y]".to_string()]);
             }
-            if let Some(answer) = self.ask(PROMPT_EXIT).await {
+            if let Some(answer) = self.ask(PROMPT_SHUTDOWN_SERVER).await {
                 if answer.trim() == "y" {
-                    return ReplResult::exit();
+                    self.controller.shutdown();
+                    return ReplResult::shutdown_server();
                 }
                 return ReplResult::ok(Vec::new());
             }
-            return ReplResult::exit();
+            return ReplResult::err(vec![
+                "[*] Refusing unconfirmed daemon shutdown; pass 'shutdown-server y' in non-interactive mode"
+                    .to_string(),
+            ]);
+        }
+        if matches!(cmd, "exit" | "quit") {
+            let finish = if self.is_attached_mode() {
+                ReplResult::detach
+            } else {
+                ReplResult::exit
+            };
+            if !args.is_empty() {
+                if args.len() == 1 && matches!(args[0].as_str(), "y" | "-y" | "--yes") {
+                    return finish();
+                }
+                return ReplResult::err(vec!["Usage: exit [y]".to_string()]);
+            }
+            let prompt = if self.is_attached_mode() {
+                PROMPT_DETACH
+            } else {
+                PROMPT_EXIT
+            };
+            if let Some(answer) = self.ask(prompt).await {
+                if answer.trim() == "y" {
+                    return finish();
+                }
+                return ReplResult::ok(Vec::new());
+            }
+            return finish();
         }
         if cmd == "back" {
             if self.selected_node().is_some() {
@@ -154,7 +194,7 @@ impl ReplSession {
             let Some(node_uuid) = self.controller.node_uuid_by_id(id_num) else {
                 self.set_selected_node(None);
                 if cmd == "help" {
-                    return ReplResult::ok(vec![MAIN_HELP.to_string()]);
+                    return ReplResult::ok(vec![self.help_text(false)]);
                 }
                 return ReplResult::err(vec![
                     "[*] Current node went offline; returned to (admin) panel".to_string(),
@@ -162,7 +202,7 @@ impl ReplSession {
             };
 
             if cmd == "help" {
-                return ReplResult::ok(vec![NODE_HELP.to_string()]);
+                return ReplResult::ok(vec![self.help_text(true)]);
             }
             return self
                 .execute_node_cmd(id_num, &node_uuid, cmd, args, line)
@@ -170,11 +210,20 @@ impl ReplSession {
         }
 
         match cmd {
-            "help" => ReplResult::ok(vec![MAIN_HELP.to_string()]),
+            "help" => ReplResult::ok(vec![self.help_text(false)]),
             "status" => ReplResult::ok(format_global_tunnels(&self.controller)),
             _ => ReplResult::err(vec![format!(
                 "[*] Unknown Command in main panel: {cmd} (type 'help' or 'use <id>' to enter a node panel)"
             )]),
+        }
+    }
+
+    fn help_text(&self, in_node: bool) -> String {
+        let base = if in_node { NODE_HELP } else { MAIN_HELP };
+        if self.is_attached_mode() {
+            format!("{base}{ATTACHED_HELP_FOOTER}")
+        } else {
+            base.to_string()
         }
     }
 

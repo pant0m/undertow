@@ -1,5 +1,6 @@
 pub mod app;
 pub mod config;
+pub mod control;
 pub(crate) mod dispatcher;
 pub(crate) mod heartbeat;
 pub(crate) mod link;

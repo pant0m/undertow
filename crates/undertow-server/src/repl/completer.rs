@@ -8,12 +8,15 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{Context, Editor, Helper};
 
-use super::tokenizer::{MAIN_COMMANDS, NODE_COMMANDS};
+use super::tokenizer::{
+    ATTACHED_MAIN_COMMANDS, ATTACHED_NODE_COMMANDS, MAIN_COMMANDS, NODE_COMMANDS,
+};
 
 pub struct ReplHelper {
     selected_node_id: Arc<Mutex<Option<usize>>>,
     node_ids_provider: Arc<dyn Fn() -> Vec<usize> + Send + Sync>,
     file_completer: FilenameCompleter,
+    attached_mode: bool,
 }
 
 impl ReplHelper {
@@ -25,7 +28,13 @@ impl ReplHelper {
             selected_node_id: selected,
             node_ids_provider: Arc::new(provider),
             file_completer: FilenameCompleter::new(),
+            attached_mode: false,
         }
+    }
+
+    pub fn with_attached_mode(mut self, attached: bool) -> Self {
+        self.attached_mode = attached;
+        self
     }
 }
 
@@ -54,10 +63,11 @@ impl Completer for ReplHelper {
 
         let candidates: Vec<String> = if before.is_empty() {
             let in_node = self.selected_node_id.lock().unwrap().is_some();
-            let cmds = if in_node {
-                NODE_COMMANDS
-            } else {
-                MAIN_COMMANDS
+            let cmds = match (self.attached_mode, in_node) {
+                (false, false) => MAIN_COMMANDS,
+                (false, true) => NODE_COMMANDS,
+                (true, false) => ATTACHED_MAIN_COMMANDS,
+                (true, true) => ATTACHED_NODE_COMMANDS,
             };
             let mut v: Vec<String> = cmds
                 .iter()

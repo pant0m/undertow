@@ -14,9 +14,10 @@ use crate::services::session::{InteractiveSessionHandle, SessionEvent, SessionKi
 pub use completer::{ReplEditor, ReplHelper};
 pub use format::{format_detail, format_event, format_node_status};
 pub use tokenizer::{
-    tokenize, MAIN_HELP, NODE_HELP, PROMPT_EXIT, PROMPT_LISTEN_ADDR, PROMPT_LISTEN_MODE,
-    PROMPT_SSH_METHOD, PROMPT_SSH_PASSWORD, PROMPT_SSH_PRIVKEY, PROMPT_SSH_USERNAME,
-    PROMPT_STOP_BACKWARD, PROMPT_STOP_CHOICE, PROMPT_STOP_FORWARD, PROMPT_STOP_SOCKS,
+    tokenize, ATTACHED_HELP_FOOTER, MAIN_HELP, NODE_HELP, PROMPT_DETACH, PROMPT_EXIT,
+    PROMPT_LISTEN_ADDR, PROMPT_LISTEN_MODE, PROMPT_SHUTDOWN_SERVER, PROMPT_SSH_METHOD,
+    PROMPT_SSH_PASSWORD, PROMPT_SSH_PRIVKEY, PROMPT_SSH_USERNAME, PROMPT_STOP_BACKWARD,
+    PROMPT_STOP_CHOICE, PROMPT_STOP_FORWARD, PROMPT_STOP_SOCKS,
 };
 
 use format::colorize_line;
@@ -25,6 +26,7 @@ pub struct ReplResult {
     pub lines: Vec<String>,
     pub exit: bool,
     pub ok: bool,
+    pub server_shutdown: bool,
 }
 
 impl ReplResult {
@@ -33,6 +35,7 @@ impl ReplResult {
             lines,
             exit: false,
             ok: true,
+            server_shutdown: false,
         }
     }
 
@@ -41,6 +44,7 @@ impl ReplResult {
             lines,
             exit: false,
             ok: false,
+            server_shutdown: false,
         }
     }
 
@@ -49,6 +53,36 @@ impl ReplResult {
             lines: vec!["[*] BYE!".to_string()],
             exit: true,
             ok: true,
+            server_shutdown: false,
+        }
+    }
+
+    pub(super) fn detach() -> Self {
+        Self {
+            lines: vec![
+                "[*] Detached from undertow-server (daemon continues running).".to_string(),
+            ],
+            exit: true,
+            ok: true,
+            server_shutdown: false,
+        }
+    }
+
+    pub(super) fn shutdown_server() -> Self {
+        Self {
+            lines: vec!["[*] Resident undertow-server shutting down... BYE!".to_string()],
+            exit: true,
+            ok: true,
+            server_shutdown: true,
+        }
+    }
+
+    pub fn failed_task() -> Self {
+        Self {
+            lines: vec!["[*] Command task failed".to_string()],
+            exit: false,
+            ok: false,
+            server_shutdown: false,
         }
     }
 }
@@ -81,6 +115,7 @@ pub struct ReplSession {
     current_node_id: Arc<Mutex<Option<usize>>>,
     show_progress: bool,
     show_color: bool,
+    attached_mode: bool,
     prompt_tx: Option<mpsc::Sender<PromptRequest>>,
     pending_lines: Vec<String>,
     active_session: Option<ActiveReplSession>,
@@ -93,10 +128,19 @@ impl ReplSession {
             current_node_id: Arc::new(Mutex::new(None)),
             show_progress: false,
             show_color: false,
+            attached_mode: false,
             prompt_tx: None,
             pending_lines: Vec::new(),
             active_session: None,
         }
+    }
+
+    pub fn set_attached_mode(&mut self, attached: bool) {
+        self.attached_mode = attached;
+    }
+
+    pub fn is_attached_mode(&self) -> bool {
+        self.attached_mode
     }
 
     pub fn selected_handle(&self) -> Arc<Mutex<Option<usize>>> {
