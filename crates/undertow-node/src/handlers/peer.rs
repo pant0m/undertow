@@ -1,0 +1,188 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use undertow_core::parse_listen_addr;
+use undertow_protocol::{Message, CONTROLLER_UUID as CHILDFAKE_UUID};
+use undertow_transport::listener::{
+    bind_reuse_tcp_listener, peek_or_proxy_preauth, proxy_stream_with_prefix, PreauthPeekOutcome,
+};
+
+use crate::context::NodeContext;
+use crate::handshake::{handle_accepted_child_stream, handle_dialed_child_stream};
+
+pub async fn handle_listen_req(ctx: Arc<NodeContext>, method: u16, addr: String) {
+    match method {
+        0 => normal_listen(ctx, addr).await,
+        1 => iptables_reuse_listen(ctx).await,
+        2 => so_reuse_listen(ctx).await,
+        _ => {
+            let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
+        }
+    }
+}
+
+async fn normal_listen(ctx: Arc<NodeContext>, addr: String) {
+    let bind_addr = match parse_listen_addr(&addr) {
+        Ok((normal, _)) => normal,
+        Err(_) => {
+            let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
+            return;
+        }
+    };
+
+    let listener = match TcpListener::bind(&bind_addr).await {
+        Ok(l) => l,
+        Err(_) => {
+            let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
+            return;
+        }
+    };
+
+    let _ = ctx.send_to_controller(&Message::ListenRes { ok: 1 }).await;
+    spawn_child_accept_loop(ctx, listener, None);
+}
+
+async fn iptables_reuse_listen(ctx: Arc<NodeContext>) {
+    let Some(report_port) = ctx.config.report_port.clone() else {
+        let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
+        return;
+    };
+    let root_listen = match &ctx.config.mode {
+        crate::context::NodeMode::Passive { listen_addr }
+        | crate::context::NodeMode::ReusePassive { listen_addr, .. } => listen_addr.clone(),
+        crate::context::NodeMode::Active { .. } => String::new(),
+    };
+    let port_part = root_listen
+        .rsplit_once(':')
+        .map(|(_, p)| p.to_string())
+        .unwrap_or(root_listen);
+    let Ok(port) = port_part.parse::<u16>() else {
+        let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
+        return;
+    };
+    if port == 0 {
+        let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
+        return;
+    }
+    let bind_spec = format!("0.0.0.0:{port}");
+    let listener = match bind_reuse_tcp_listener(&bind_spec, false).await {
+        Ok(l) => l,
+        Err(_) => {
+            let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
+            return;
+        }
+    };
+    let _ = ctx.send_to_controller(&Message::ListenRes { ok: 1 }).await;
+    spawn_child_accept_loop(ctx, listener, Some(format!("127.0.0.1:{report_port}")));
+}
+
+async fn so_reuse_listen(ctx: Arc<NodeContext>) {
+    let (Some(host), Some(report_port)) = (
+        ctx.config.reuse_host.clone(),
+        ctx.config.report_port.clone(),
+    ) else {
+        let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
+        return;
+    };
+    let bind_spec = format!("{host}:{report_port}");
+    let listener = match bind_reuse_tcp_listener(&bind_spec, true).await {
+        Ok(l) => l,
+        Err(_) => {
+            let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
+            return;
+        }
+    };
+    let _ = ctx.send_to_controller(&Message::ListenRes { ok: 1 }).await;
+    spawn_child_accept_loop(ctx, listener, Some(format!("127.0.0.1:{report_port}")));
+}
+
+fn spawn_child_accept_loop(
+    ctx: Arc<NodeContext>,
+    listener: TcpListener,
+    fallback_addr: Option<String>,
+) {
+    let task_ctx = ctx.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let (tcp, peer) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => {
+                    if task_ctx.is_shutting_down() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            if task_ctx.is_shutting_down() {
+                break;
+            }
+            let peer_addr = peer.to_string();
+            let conn_ctx = task_ctx.clone();
+            let fb = fallback_addr.clone();
+            tokio::spawn(async move {
+                if let Some(fallback) = fb {
+                    let stream = match conn_ctx.config.downstream.wrap_server_tcp(tcp, None).await {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    };
+                    match peek_or_proxy_preauth(stream, &conn_ctx.config.downstream.secret).await {
+                        PreauthPeekOutcome::Matched(stream) => {
+                            let (reader, tx, wt) = conn_ctx
+                                .config
+                                .downstream
+                                .spawn_channel(stream, CHILDFAKE_UUID);
+                            let _ =
+                                handle_accepted_child_stream(conn_ctx, reader, tx, wt, peer_addr)
+                                    .await;
+                        }
+                        PreauthPeekOutcome::Fallback { stream, prefix } => {
+                            let _ = proxy_stream_with_prefix(stream, &prefix, &fallback).await;
+                        }
+                        PreauthPeekOutcome::Closed => {}
+                    }
+                } else {
+                    if let Ok((reader, tx, wt)) = conn_ctx
+                        .config
+                        .downstream
+                        .accept(tcp, CHILDFAKE_UUID, None)
+                        .await
+                    {
+                        let _ =
+                            handle_accepted_child_stream(conn_ctx, reader, tx, wt, peer_addr).await;
+                    }
+                }
+            });
+        }
+    });
+
+    ctx.downstream_listeners
+        .lock()
+        .unwrap()
+        .push(handle.abort_handle());
+}
+
+pub fn handle_connect_start(ctx: Arc<NodeContext>, addr: String) {
+    tokio::spawn(async move {
+        let dial_cfg = ctx.config.downstream.clone();
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let (reader, tx, wt) = dial_cfg.connect(&addr, CHILDFAKE_UUID, None).await?;
+            handle_dialed_child_stream(ctx.clone(), reader, tx, wt, addr.clone()).await
+        })
+        .await;
+
+        match result {
+            Ok(Ok(_child_uuid)) => {
+                let _ = ctx
+                    .send_to_controller(&Message::ConnectDone { ok: 1 })
+                    .await;
+            }
+            _ => {
+                let _ = ctx
+                    .send_to_controller(&Message::ConnectDone { ok: 0 })
+                    .await;
+            }
+        }
+    });
+}

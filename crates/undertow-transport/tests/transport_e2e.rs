@@ -1,0 +1,312 @@
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use undertow_protocol::{msg_type, Header, InboundFrame, Message, CONTROLLER_UUID, TEMP_ROUTE};
+use undertow_transport::channel::spawn_frame_channel;
+use undertow_transport::endpoint::{EndpointConfig, UpstreamProxy, WireMode};
+use undertow_transport::preauth::{active_preauth, passive_preauth};
+use undertow_transport::tls::{
+    build_self_signed_client_config, build_self_signed_server_config, wrap_tls_client,
+    wrap_tls_server,
+};
+
+#[tokio::test]
+async fn tls_preauth_and_concurrent_framed_channel_roundtrip() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let secret = "undertow-test-secret";
+    let node_uuid = "a1b2c3d4e5";
+
+    let server_tls = build_self_signed_server_config("localhost").unwrap();
+    let client_tls = build_self_signed_client_config().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls_stream = wrap_tls_server(tcp, server_tls).await.unwrap();
+        passive_preauth(&mut tls_stream, secret).await.unwrap();
+
+        let (mut reader, sender, _writer) = spawn_frame_channel(tls_stream, node_uuid, secret, 64);
+
+        let mut received = Vec::new();
+        for _ in 0..10 {
+            match reader.read_frame().await.unwrap() {
+                InboundFrame::Local { header, message } => {
+                    assert_eq!(header.sender, CONTROLLER_UUID);
+                    assert_eq!(header.accepter, node_uuid);
+                    received.push(message);
+                }
+                InboundFrame::Forward { .. } => panic!("unexpected transit frame"),
+            }
+        }
+
+        let reply_hdr =
+            Header::new(node_uuid, CONTROLLER_UUID, msg_type::HEARTBEAT, TEMP_ROUTE).unwrap();
+        sender
+            .send_message(reply_hdr, &Message::Heartbeat { ping: 1 })
+            .await
+            .unwrap();
+        received.len()
+    });
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls_stream = wrap_tls_client(tcp, client_tls, "localhost").await.unwrap();
+    active_preauth(&mut tls_stream, secret).await.unwrap();
+
+    let (mut reader, sender, _writer) =
+        spawn_frame_channel(tls_stream, CONTROLLER_UUID, secret, 64);
+
+    let mut tasks = Vec::new();
+    for seq in 0..10u64 {
+        let tx = sender.clone();
+        tasks.push(tokio::spawn(async move {
+            let hdr = Header::new(CONTROLLER_UUID, node_uuid, msg_type::FORWARD_DATA, "").unwrap();
+            let msg = Message::ForwardData {
+                seq,
+                data: vec![seq as u8; 512],
+            };
+            tx.send_message(hdr, &msg).await.unwrap();
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+
+    match reader.read_frame().await.unwrap() {
+        InboundFrame::Local { message, .. } => {
+            assert_eq!(message, Message::Heartbeat { ping: 1 });
+        }
+        InboundFrame::Forward { .. } => panic!("expected local heartbeat"),
+    }
+
+    assert_eq!(server_task.await.unwrap(), 10);
+}
+
+#[tokio::test]
+async fn endpoint_matrix_raw_ws_tls_and_wrong_secret_rejection() {
+    for (mode, tls) in [
+        (WireMode::Raw, false),
+        (WireMode::Ws, false),
+        (WireMode::Raw, true),
+        (WireMode::Ws, true),
+        (WireMode::Http, false),
+        (WireMode::Http, true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server_cfg = EndpointConfig {
+            wire_mode: mode,
+            tls_enable: tls,
+            domain: "localhost".into(),
+            secret: "matrix-key".into(),
+            proxy: UpstreamProxy::Direct,
+        };
+        let client_cfg = server_cfg.clone();
+        let node_id = "1234567890";
+
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (mut r, tx, _w) = server_cfg.accept(tcp, node_id, None).await.unwrap();
+            match r.read_frame().await.unwrap() {
+                InboundFrame::Local { message, .. } => {
+                    assert_eq!(message, Message::Heartbeat { ping: 7 });
+                }
+                _ => panic!("expected local frame"),
+            }
+            let hdr =
+                Header::new(node_id, CONTROLLER_UUID, msg_type::HEARTBEAT, TEMP_ROUTE).unwrap();
+            tx.send_message(hdr, &Message::Heartbeat { ping: 8 })
+                .await
+                .unwrap();
+        });
+
+        let (mut cr, ctx, _cw) = client_cfg
+            .connect(&addr, CONTROLLER_UUID, None)
+            .await
+            .unwrap();
+        let hdr = Header::new(CONTROLLER_UUID, node_id, msg_type::HEARTBEAT, "").unwrap();
+        ctx.send_message(hdr, &Message::Heartbeat { ping: 7 })
+            .await
+            .unwrap();
+        match cr.read_frame().await.unwrap() {
+            InboundFrame::Local { message, .. } => {
+                assert_eq!(message, Message::Heartbeat { ping: 8 });
+            }
+            _ => panic!("expected local frame"),
+        }
+        srv.await.unwrap();
+    }
+
+    // Wrong secret must fail pre-auth
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let cfg = EndpointConfig {
+            secret: "correct-secret".into(),
+            ..Default::default()
+        };
+        assert!(cfg.accept(tcp, "1234567890", None).await.is_err());
+    });
+
+    let bad_client = EndpointConfig {
+        secret: "wrong-secret".into(),
+        ..Default::default()
+    };
+    assert!(bad_client
+        .connect(&addr, CONTROLLER_UUID, None)
+        .await
+        .is_err());
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn upstream_socks5_auth_and_http_connect_proxy_protocols() {
+    // 1. Test SOCKS5 upstream proxy with Username/Password auth + TLS + WS endpoint
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+
+    let socks_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_proxy_addr = socks_proxy_listener.local_addr().unwrap().to_string();
+
+    // Minimal inline RFC 1928 SOCKS5 server verifying user/pass auth & bridging traffic
+    let proxy_task = tokio::spawn(async move {
+        let (mut client, _) = socks_proxy_listener.accept().await.unwrap();
+        let mut greeting = [0u8; 3];
+        client.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [0x05, 0x01, 0x02]);
+        client.write_all(&[0x05, 0x02]).await.unwrap();
+
+        let ver = client.read_u8().await.unwrap();
+        assert_eq!(ver, 0x01);
+        let ulen = client.read_u8().await.unwrap() as usize;
+        let mut user = vec![0u8; ulen];
+        client.read_exact(&mut user).await.unwrap();
+        let plen = client.read_u8().await.unwrap() as usize;
+        let mut pass = vec![0u8; plen];
+        client.read_exact(&mut pass).await.unwrap();
+        assert_eq!(user, b"proxyuser");
+        assert_eq!(pass, b"proxypass");
+        client.write_all(&[0x01, 0x00]).await.unwrap();
+
+        let mut req_head = [0u8; 4];
+        client.read_exact(&mut req_head).await.unwrap();
+        assert_eq!(&req_head[..2], &[0x05, 0x01]);
+        let dst_addr = match req_head[3] {
+            0x01 => {
+                let mut ip = [0u8; 4];
+                client.read_exact(&mut ip).await.unwrap();
+                let port = client.read_u16().await.unwrap();
+                format!("{}.{}.{}.{}:{port}", ip[0], ip[1], ip[2], ip[3])
+            }
+            other => panic!("unexpected atyp {other}"),
+        };
+        let mut upstream = TcpStream::connect(&dst_addr).await.unwrap();
+        client
+            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            .await
+            .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    });
+
+    let srv_cfg = EndpointConfig {
+        wire_mode: WireMode::Ws,
+        tls_enable: true,
+        domain: "localhost".into(),
+        secret: "proxied-secret".into(),
+        proxy: UpstreamProxy::Direct,
+    };
+    let cli_cfg = EndpointConfig {
+        proxy: UpstreamProxy::Socks5 {
+            proxy_addr: socks_proxy_addr,
+            username: "proxyuser".into(),
+            password: "proxypass".into(),
+        },
+        ..srv_cfg.clone()
+    };
+
+    let target_srv = tokio::spawn(async move {
+        let (tcp, _) = target_listener.accept().await.unwrap();
+        let (mut r, _tx, _w) = srv_cfg.accept(tcp, "aaaaaaaaaa", None).await.unwrap();
+        match r.read_frame().await.unwrap() {
+            InboundFrame::Local { message, .. } => {
+                assert_eq!(message, Message::Heartbeat { ping: 99 });
+            }
+            _ => panic!("expected local"),
+        }
+    });
+
+    let (_cr, ctx, _cw) = cli_cfg
+        .connect(&target_addr.to_string(), CONTROLLER_UUID, None)
+        .await
+        .unwrap();
+    ctx.send_message(
+        Header::new(CONTROLLER_UUID, "aaaaaaaaaa", msg_type::HEARTBEAT, "").unwrap(),
+        &Message::Heartbeat { ping: 99 },
+    )
+    .await
+    .unwrap();
+    target_srv.await.unwrap();
+    proxy_task.abort();
+
+    // 2. Test HTTP CONNECT upstream proxy
+    let target_listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr2 = target_listener2.local_addr().unwrap();
+    let http_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_proxy_addr = http_proxy_listener.local_addr().unwrap().to_string();
+
+    let http_proxy_task = tokio::spawn(async move {
+        let (mut client, _) = http_proxy_listener.accept().await.unwrap();
+        let mut req_buf = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            client.read_exact(&mut b).await.unwrap();
+            req_buf.push(b[0]);
+            if req_buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let req_str = String::from_utf8_lossy(&req_buf);
+        let first_line = req_str.lines().next().unwrap();
+        let connect_target = first_line.split_whitespace().nth(1).unwrap();
+        let mut upstream = TcpStream::connect(connect_target).await.unwrap();
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    });
+
+    let srv_cfg2 = EndpointConfig {
+        secret: "http-proxy-key".into(),
+        ..Default::default()
+    };
+    let cli_cfg2 = EndpointConfig {
+        proxy: UpstreamProxy::HttpConnect {
+            proxy_addr: http_proxy_addr,
+        },
+        ..srv_cfg2.clone()
+    };
+
+    let target_srv2 = tokio::spawn(async move {
+        let (tcp, _) = target_listener2.accept().await.unwrap();
+        let (mut r, _tx, _w) = srv_cfg2.accept(tcp, "bbbbbbbbbb", None).await.unwrap();
+        match r.read_frame().await.unwrap() {
+            InboundFrame::Local { message, .. } => {
+                assert_eq!(message, Message::Heartbeat { ping: 42 });
+            }
+            _ => panic!("expected local"),
+        }
+    });
+
+    let (_cr2, ctx2, _cw2) = cli_cfg2
+        .connect(&target_addr2.to_string(), CONTROLLER_UUID, None)
+        .await
+        .unwrap();
+    ctx2.send_message(
+        Header::new(CONTROLLER_UUID, "bbbbbbbbbb", msg_type::HEARTBEAT, "").unwrap(),
+        &Message::Heartbeat { ping: 42 },
+    )
+    .await
+    .unwrap();
+    target_srv2.await.unwrap();
+    http_proxy_task.abort();
+}

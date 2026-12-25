@@ -1,0 +1,215 @@
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::time::Duration;
+
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+use undertow_crypto::{derive_preauth_token, PREAUTH_TOKEN_LEN};
+
+pub const REUSE_PREAUTH_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
+pub const FALLBACK_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn resolve_socket_addr(spec: &str) -> io::Result<SocketAddr> {
+    if let Ok(sa) = spec.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    let full = if spec.contains(':') {
+        spec.to_string()
+    } else {
+        format!("0.0.0.0:{spec}")
+    };
+    full.to_socket_addrs()?.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot resolve address {spec}"),
+        )
+    })
+}
+
+pub fn build_tcp_socket(
+    addr: SocketAddr,
+    reuse_addr: bool,
+    reuse_port: bool,
+) -> io::Result<TcpListener> {
+    let domain = Domain::for_address(addr);
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if reuse_addr {
+        socket.set_reuse_address(true)?;
+    }
+    if reuse_port {
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "solaris",
+                target_os = "illumos",
+                target_os = "cygwin",
+                target_os = "nuttx",
+                target_os = "wasi"
+            ))
+        ))]
+        socket.set_reuse_port(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&SockAddr::from(addr))?;
+    socket.listen(1024)?;
+    let std_listener: std::net::TcpListener = socket.into();
+    std_listener.set_nonblocking(true)?;
+    TcpListener::from_std(std_listener)
+}
+
+pub async fn bind_reuse_tcp_listener(spec: &str, reuse_port: bool) -> io::Result<TcpListener> {
+    let addr = resolve_socket_addr(spec)?;
+    build_tcp_socket(addr, true, reuse_port)
+}
+
+pub async fn proxy_stream_with_prefix<S>(
+    inbound: S,
+    prefix: &[u8],
+    fallback_addr: &str,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    proxy_stream_with_prefix_timeout(inbound, prefix, fallback_addr, FALLBACK_DIAL_TIMEOUT).await
+}
+
+pub async fn proxy_stream_with_prefix_timeout<S>(
+    mut inbound: S,
+    prefix: &[u8],
+    fallback_addr: &str,
+    dial_timeout: Duration,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut backend = timeout(dial_timeout, TcpStream::connect(fallback_addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "fallback dial timed out"))??;
+    let _ = backend.set_nodelay(true);
+    if !prefix.is_empty() {
+        backend.write_all(prefix).await?;
+    }
+    tokio::io::copy_bidirectional(&mut inbound, &mut backend).await?;
+    Ok(())
+}
+
+pub enum PreauthPeekOutcome<S> {
+    Matched(S),
+    Fallback { stream: S, prefix: Vec<u8> },
+    Closed,
+}
+
+pub async fn peek_or_proxy_preauth<S>(mut stream: S, secret: &str) -> PreauthPeekOutcome<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let expected = derive_preauth_token(secret);
+    let mut buf = vec![0u8; PREAUTH_TOKEN_LEN];
+    match timeout(REUSE_PREAUTH_PEEK_TIMEOUT, stream.read(&mut buf)).await {
+        Ok(Ok(0)) => PreauthPeekOutcome::Closed,
+        Err(_) => PreauthPeekOutcome::Fallback {
+            stream,
+            prefix: Vec::new(),
+        },
+        Ok(Ok(n)) => {
+            if n == PREAUTH_TOKEN_LEN && buf[..PREAUTH_TOKEN_LEN] == expected {
+                if stream.write_all(&expected).await.is_err() {
+                    return PreauthPeekOutcome::Closed;
+                }
+                PreauthPeekOutcome::Matched(stream)
+            } else {
+                PreauthPeekOutcome::Fallback {
+                    stream,
+                    prefix: buf[..n].to_vec(),
+                }
+            }
+        }
+        Ok(Err(_)) => PreauthPeekOutcome::Closed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn reuse_listener_two_sockets_bind_same_port() {
+        let l1 = bind_reuse_tcp_listener("127.0.0.1:0", true).await.unwrap();
+        let addr = l1.local_addr().unwrap();
+        let l2 = bind_reuse_tcp_listener(&addr.to_string(), true)
+            .await
+            .unwrap();
+        assert_eq!(l2.local_addr().unwrap(), addr);
+    }
+
+    #[tokio::test]
+    async fn preauth_peek_matches_and_falls_back() {
+        let (mut c, s) = tokio::io::duplex(4096);
+        let s_task = tokio::spawn(async move {
+            match peek_or_proxy_preauth(s, "topsecret").await {
+                PreauthPeekOutcome::Matched(mut st) => {
+                    st.write_all(b"OK").await.unwrap();
+                    true
+                }
+                _ => false,
+            }
+        });
+        let token = derive_preauth_token("topsecret");
+        c.write_all(&token).await.unwrap();
+        let mut echoed = [0u8; 16];
+        c.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, token);
+        let mut ok = [0u8; 2];
+        c.read_exact(&mut ok).await.unwrap();
+        assert_eq!(&ok, b"OK");
+        assert!(s_task.await.unwrap());
+
+        let (mut c2, s2) = tokio::io::duplex(4096);
+        let s2_task = tokio::spawn(async move {
+            match peek_or_proxy_preauth(s2, "topsecret").await {
+                PreauthPeekOutcome::Fallback { stream, prefix } => {
+                    proxy_stream_with_prefix(stream, &prefix, "127.0.0.1:1").await
+                }
+                _ => Err(io::Error::other("unexpected outcome")),
+            }
+        });
+        c2.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        let _ = s2_task.await;
+    }
+
+    #[tokio::test]
+    async fn fallback_forwards_prefix_and_bidirectional_traffic() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            let (mut sock, _) = backend.accept().await.unwrap();
+            let mut buf = vec![0u8; 64];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"HELLO_FRONT");
+            sock.write_all(b"BACKEND_REPLY").await.unwrap();
+        });
+
+        let (mut client, server_side) = tokio::io::duplex(4096);
+        let proxy_task = tokio::spawn(async move {
+            match peek_or_proxy_preauth(server_side, "topsecret").await {
+                PreauthPeekOutcome::Fallback { stream, prefix } => {
+                    proxy_stream_with_prefix(stream, &prefix, &backend_addr.to_string()).await
+                }
+                _ => Err(io::Error::other("expected fallback")),
+            }
+        });
+
+        client.write_all(b"HELLO_FRONT").await.unwrap();
+        // Client wrote >16 bytes? HELLO_FRONT is 11 bytes -> peek got all 11 (no timeout needed since client speaks first).
+        let mut reply = [0u8; 13];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"BACKEND_REPLY");
+        drop(client);
+        backend_task.await.unwrap();
+        proxy_task.await.unwrap().unwrap();
+    }
+}

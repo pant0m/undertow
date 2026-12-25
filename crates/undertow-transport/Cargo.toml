@@ -1,0 +1,24 @@
+[package]
+name = "undertow-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rsa.workspace = true
+rustls.workspace = true
+sha1.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+undertow-crypto.workspace = true
+undertow-protocol.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+rand10 = { package = "rand", version = "0.10", features = ["thread_rng"] }

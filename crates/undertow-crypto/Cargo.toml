@@ -1,0 +1,13 @@
+[package]
+name = "undertow-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+flate2.workspace = true
+hex.workspace = true
+md-5.workspace = true
+rand.workspace = true
+thiserror.workspace = true

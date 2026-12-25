@@ -1,0 +1,355 @@
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::timeout;
+use undertow_core::{wait_closed, StreamMux, TunnelMetrics};
+use undertow_protocol::{Header, Message, CONTROLLER_UUID};
+use undertow_transport::channel::FrameSender;
+
+#[derive(Default)]
+struct FinState {
+    remote_started: bool,
+    local_fin_sent: bool,
+    peer_fin_received: bool,
+}
+
+/// Tracks per-seq FIN lifecycle so the controller never sends duplicate FINs, never echoes a FIN
+/// back to a peer that already closed its side, and never sends a FIN for a stream the remote peer
+/// never created.
+#[derive(Default)]
+pub struct FinTracker {
+    states: Mutex<HashMap<u64, FinState>>,
+}
+
+impl FinTracker {
+    pub fn register(&self, seq: u64) {
+        self.states.lock().unwrap().insert(
+            seq,
+            FinState {
+                remote_started: false,
+                local_fin_sent: false,
+                peer_fin_received: false,
+            },
+        );
+    }
+
+    pub fn mark_remote_started(&self, seq: u64) {
+        if let Some(s) = self.states.lock().unwrap().get_mut(&seq) {
+            s.remote_started = true;
+        }
+    }
+
+    /// Called when a FIN is received from the peer. Must be paired with closing local mux stream.
+    pub fn peer_fin(&self, seq: u64) {
+        if let Some(s) = self.states.lock().unwrap().get_mut(&seq) {
+            s.peer_fin_received = true;
+        }
+    }
+
+    /// Controller-initiated close (e.g. stopsocks/stopforward): claims right to send FIN.
+    pub fn claim_fin(&self, seq: u64) -> bool {
+        let mut guard = self.states.lock().unwrap();
+        if let Some(s) = guard.get_mut(&seq) {
+            if s.remote_started && !s.local_fin_sent && !s.peer_fin_received {
+                s.local_fin_sent = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Bridge exit point: removes entry and returns whether bridge should emit FIN now.
+    pub fn bridge_exit_claim_fin(&self, seq: u64) -> bool {
+        let entry = self.states.lock().unwrap().remove(&seq);
+        if let Some(s) = entry {
+            s.remote_started && !s.local_fin_sent && !s.peer_fin_received
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&self) {
+        self.states.lock().unwrap().clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamKind {
+    SocksTcp,
+    Forward,
+    Backward,
+}
+
+impl StreamKind {
+    fn data_type(self) -> u16 {
+        match self {
+            Self::SocksTcp => undertow_protocol::msg_type::SOCKS_TCP_DATA,
+            Self::Forward => undertow_protocol::msg_type::FORWARD_DATA,
+            Self::Backward => undertow_protocol::msg_type::BACKWARD_DATA,
+        }
+    }
+
+    fn fin_type(self) -> u16 {
+        match self {
+            Self::SocksTcp => undertow_protocol::msg_type::SOCKS_TCP_FIN,
+            Self::Forward => undertow_protocol::msg_type::FORWARD_FIN,
+            Self::Backward => undertow_protocol::msg_type::BACKWARD_FIN,
+        }
+    }
+
+    fn data_msg(self, seq: u64, data: Vec<u8>) -> Message {
+        match self {
+            Self::SocksTcp => Message::SocksTcpData { seq, data },
+            Self::Forward => Message::ForwardData { seq, data },
+            Self::Backward => Message::BackwardData { seq, data },
+        }
+    }
+
+    fn fin_msg(self, seq: u64) -> Message {
+        match self {
+            Self::SocksTcp => Message::SocksTcpFin { seq },
+            Self::Forward => Message::ForwardFin { seq },
+            Self::Backward => Message::BackwardFin { seq },
+        }
+    }
+}
+
+/// Bidirectional bridge between a local TCP socket and a multiplexed tunnel stream.
+/// Exits promptly on local EOF, remote stream removal (`mux.remove`/`clear_all`), or remote FIN.
+pub struct BridgeParams {
+    pub seq: u64,
+    pub node_uuid: String,
+    pub route: String,
+    pub kind: StreamKind,
+    pub tx: FrameSender,
+    pub mux: Arc<StreamMux>,
+    pub metrics: Arc<TunnelMetrics>,
+    pub fin_tracker: Arc<FinTracker>,
+}
+
+pub async fn bridge_local_tcp(
+    stream: TcpStream,
+    mut rx: mpsc::Receiver<Bytes>,
+    mut close_rx: Option<watch::Receiver<bool>>,
+    params: BridgeParams,
+) {
+    let BridgeParams {
+        seq,
+        node_uuid,
+        route,
+        kind,
+        tx,
+        mux,
+        metrics,
+        fin_tracker,
+    } = params;
+    let _ = stream.set_nodelay(true);
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let mut buf = vec![0u8; 20_480];
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = async {
+                if let Some(w) = close_rx.as_mut() {
+                    wait_closed(w).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => break,
+            maybe = rx.recv() => {
+                match maybe {
+                    Some(data) => {
+                        if wr.write_all(&data).await.is_err() {
+                            break;
+                        }
+                        metrics.record_rx(data.len());
+                    }
+                    None => break,
+                }
+            }
+            res = rd.read(&mut buf) => {
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        metrics.record_tx(n);
+                        let hdr = match Header::new(
+                            CONTROLLER_UUID,
+                            &node_uuid,
+                            kind.data_type(),
+                            route.clone(),
+                        ) {
+                            Ok(h) => h,
+                            Err(_) => break,
+                        };
+                        if tx
+                            .send_message(hdr, &kind.data_msg(seq, buf[..n].to_vec()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        fin_tracker.mark_remote_started(seq);
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = wr.shutdown().await;
+    mux.remove(seq);
+    if fin_tracker.bridge_exit_claim_fin(seq) {
+        if let Ok(hdr) = Header::new(CONTROLLER_UUID, &node_uuid, kind.fin_type(), route) {
+            let _ = tx.send_message(hdr, &kind.fin_msg(seq)).await;
+        }
+    }
+    metrics.on_close();
+}
+
+#[derive(Default)]
+pub struct AckMap {
+    inner: Mutex<HashMap<String, VecDeque<oneshot::Sender<bool>>>>,
+}
+
+impl AckMap {
+    pub fn register(&self, key: &str) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default()
+            .push_back(tx);
+        rx
+    }
+
+    pub fn complete(&self, key: &str, ok: bool) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(queue) = guard.get_mut(key) {
+            while let Some(tx) = queue.pop_front() {
+                if tx.send(ok).is_ok() {
+                    if queue.is_empty() {
+                        guard.remove(key);
+                    }
+                    return true;
+                }
+            }
+        }
+        guard.remove(key);
+        false
+    }
+
+    pub fn cancel(&self, key: &str) {
+        if let Some(queue) = self.inner.lock().unwrap().remove(key) {
+            drop(queue);
+        }
+    }
+
+    pub fn clear(&self) {
+        self.inner.lock().unwrap().clear();
+    }
+}
+
+pub struct ServiceStopper {
+    stop_tx: Option<oneshot::Sender<()>>,
+    done_rx: oneshot::Receiver<()>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl ServiceStopper {
+    pub async fn stop(mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if timeout(Duration::from_secs(2), &mut self.done_rx)
+            .await
+            .is_err()
+        {
+            self.abort.abort();
+        }
+    }
+}
+
+/// Spawns a listener accept loop that drops the `TcpListener` before acknowledging `stop()`.
+pub fn spawn_managed_listener(
+    listener: TcpListener,
+    on_conn: Arc<dyn Fn(TcpStream) + Send + Sync>,
+) -> (SocketAddr, ServiceStopper) {
+    let local_addr = listener
+        .local_addr()
+        .expect("bound TcpListener must have local_addr");
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((conn, _)) => on_conn(conn),
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+        }
+        drop(listener);
+        let _ = done_tx.send(());
+    });
+
+    let stopper = ServiceStopper {
+        stop_tx: Some(stop_tx),
+        done_rx,
+        abort: handle.abort_handle(),
+    };
+    (local_addr, stopper)
+}
+
+/// Normalizes a local listener spec like `"8080"` or `"127.0.0.1:8080"` (port 0 allowed for ephemeral binds).
+pub fn normalize_local_bind(spec: &str) -> anyhow::Result<String> {
+    let spec = spec.trim();
+    anyhow::ensure!(!spec.is_empty(), "listen address cannot be empty");
+    if let Some(rest) = spec.strip_prefix('[') {
+        if let Some((host, port)) = rest.split_once(']') {
+            let p = port.trim_start_matches(':').parse::<u16>()?;
+            return Ok(format!("[{host}]:{p}"));
+        }
+    }
+    if let Some((host, port_str)) = spec.rsplit_once(':') {
+        if host.contains(':') {
+            // Bare IPv6 without brackets -> wrap
+            let p: u16 = port_str.parse()?;
+            return Ok(format!("[{host}]:{p}"));
+        }
+        let p: u16 = port_str.parse()?;
+        anyhow::ensure!(!host.is_empty(), "bind host cannot be empty");
+        Ok(format!("{host}:{p}"))
+    } else {
+        let p: u16 = spec.parse()?;
+        Ok(format!("0.0.0.0:{p}"))
+    }
+}
+
+/// Normalizes target `ip:port` (or bare port).
+pub fn normalize_target_addr(spec: &str) -> anyhow::Result<String> {
+    let (bind, _) = undertow_core::parse_listen_addr(spec.trim()).map_err(|_| {
+        anyhow::anyhow!("invalid target address {spec:?}: expected [ip:]port (1-65535)")
+    })?;
+    Ok(bind)
+}
+
+pub fn local_ip_of(stream: &TcpStream) -> IpAddr {
+    stream
+        .local_addr()
+        .map(|a| a.ip())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+}

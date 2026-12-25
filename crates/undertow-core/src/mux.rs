@@ -1,0 +1,257 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+
+use bytes::Bytes;
+use tokio::sync::{mpsc, watch};
+
+/// Atomic traffic and connection statistics for an active tunnel service.
+#[derive(Debug, Default)]
+pub struct TunnelMetrics {
+    pub tx_bytes: AtomicU64,
+    pub rx_bytes: AtomicU64,
+    pub active_conns: AtomicUsize,
+    pub total_conns: AtomicU64,
+}
+
+impl TunnelMetrics {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn record_tx(&self, n: usize) {
+        self.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_rx(&self, n: usize) {
+        self.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    pub fn on_open(&self) {
+        self.active_conns.fetch_add(1, Ordering::Relaxed);
+        self.total_conns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn on_close(&self) {
+        let _ = self
+            .active_conns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+
+    pub fn snapshot(&self) -> MetricsSnapshot {
+        MetricsSnapshot {
+            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
+            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+            active_conns: self.active_conns.load(Ordering::Relaxed),
+            total_conns: self.total_conns.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MetricsSnapshot {
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub active_conns: usize,
+    pub total_conns: u64,
+}
+
+#[derive(Clone)]
+struct StreamSlot {
+    node_uuid: String,
+    tx: mpsc::Sender<Bytes>,
+    close_tx: watch::Sender<bool>,
+}
+
+/// Concurrent sequence-indexed stream multiplexer without head-of-line blocking.
+#[derive(Default)]
+pub struct StreamMux {
+    next_seq: AtomicU64,
+    streams: RwLock<HashMap<u64, StreamSlot>>,
+}
+
+impl StreamMux {
+    pub fn new() -> Self {
+        Self {
+            next_seq: AtomicU64::new(1),
+            streams: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Allocates a new `seq` ID and registers a bounded data channel for it.
+    pub fn alloc_stream(
+        &self,
+        node_uuid: impl Into<String>,
+        buffer_cap: usize,
+    ) -> (u64, mpsc::Receiver<Bytes>) {
+        let seq = self.next_seq();
+        let rx = self.register_stream(seq, node_uuid, buffer_cap);
+        (seq, rx)
+    }
+
+    /// Registers an explicit `seq` ID (used on the remote peer receiving a `Start` frame).
+    pub fn register_stream(
+        &self,
+        seq: u64,
+        node_uuid: impl Into<String>,
+        buffer_cap: usize,
+    ) -> mpsc::Receiver<Bytes> {
+        let (tx, rx) = mpsc::channel(buffer_cap.max(16));
+        let (close_tx, _) = watch::channel(false);
+        let slot = StreamSlot {
+            node_uuid: node_uuid.into(),
+            tx,
+            close_tx,
+        };
+        if let Some(prev) = self.streams.write().unwrap().insert(seq, slot) {
+            prev.close_tx.send_replace(true);
+        }
+        rx
+    }
+
+    /// Clones the sender for `seq` without holding the lock across `.await`.
+    pub fn sender_for(&self, seq: u64) -> Option<mpsc::Sender<Bytes>> {
+        self.streams.read().unwrap().get(&seq).map(|s| s.tx.clone())
+    }
+
+    /// Returns a watch receiver that becomes `true` when `seq` is closed or removed.
+    pub fn close_watch(&self, seq: u64) -> Option<watch::Receiver<bool>> {
+        self.streams
+            .read()
+            .unwrap()
+            .get(&seq)
+            .map(|s| s.close_tx.subscribe())
+    }
+
+    pub fn contains(&self, seq: u64) -> bool {
+        self.streams.read().unwrap().contains_key(&seq)
+    }
+
+    /// Delivers `data` to stream `seq`. If the stream no longer exists or its receiver closed,
+    /// automatically removes the stale entry and returns `false`.
+    pub async fn deliver(&self, seq: u64, data: Bytes) -> bool {
+        let Some(tx) = self.sender_for(seq) else {
+            return false;
+        };
+        if tx.send(data).await.is_err() {
+            self.remove(seq);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Non-blocking delivery intended for the main frame routing loop: never blocks on a
+    /// slow consumer. Drops and removes the stream if its bounded buffer is full or closed.
+    pub fn try_deliver(&self, seq: u64, data: Bytes) -> bool {
+        let Some(tx) = self.sender_for(seq) else {
+            return false;
+        };
+        match tx.try_send(data) {
+            Ok(()) => true,
+            Err(_) => {
+                self.remove(seq);
+                false
+            }
+        }
+    }
+
+    pub fn remove(&self, seq: u64) -> bool {
+        if let Some(slot) = self.streams.write().unwrap().remove(&seq) {
+            slot.close_tx.send_replace(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Closes and drops all active streams associated with `node_uuid`.
+    pub fn remove_by_node(&self, node_uuid: &str) -> usize {
+        let mut guard = self.streams.write().unwrap();
+        let keys: Vec<u64> = guard
+            .iter()
+            .filter(|(_, slot)| slot.node_uuid == node_uuid)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in &keys {
+            if let Some(slot) = guard.remove(k) {
+                slot.close_tx.send_replace(true);
+            }
+        }
+        keys.len()
+    }
+
+    /// Closes and drops all active streams (used on upstream link disconnect).
+    pub fn clear_all(&self) -> usize {
+        let mut guard = self.streams.write().unwrap();
+        let count = guard.len();
+        for (_, slot) in guard.drain() {
+            slot.close_tx.send_replace(true);
+        }
+        count
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.streams.read().unwrap().len()
+    }
+}
+
+/// Resolves as soon as the stream close flag is set (immediately if already closed).
+pub async fn wait_closed(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stream_mux_alloc_deliver_and_node_cleanup() {
+        let mux = StreamMux::new();
+        let (s1, mut rx1) = mux.alloc_stream("node_aaaa0", 8);
+        let (s2, mut rx2) = mux.alloc_stream("node_bbbb1", 8);
+
+        assert!(mux.deliver(s1, Bytes::from_static(b"hello")).await);
+        assert_eq!(rx1.recv().await.unwrap(), Bytes::from_static(b"hello"));
+
+        assert_eq!(mux.remove_by_node("node_aaaa0"), 1);
+        assert!(rx1.recv().await.is_none());
+        assert!(!mux.deliver(s1, Bytes::from_static(b"gone")).await);
+
+        assert!(mux.deliver(s2, Bytes::from_static(b"still-up")).await);
+        assert_eq!(rx2.recv().await.unwrap(), Bytes::from_static(b"still-up"));
+
+        assert_eq!(mux.clear_all(), 1);
+        assert_eq!(mux.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn close_watch_signals_on_remove_and_clear() {
+        let mux = StreamMux::new();
+        let (s1, _rx1) = mux.alloc_stream("n1", 4);
+        let (s2, _rx2) = mux.alloc_stream("n2", 4);
+        let mut w1 = mux.close_watch(s1).unwrap();
+        let mut w2 = mux.close_watch(s2).unwrap();
+        assert!(!*w1.borrow());
+        assert!(mux.remove(s1));
+        w1.changed().await.unwrap();
+        assert!(*w1.borrow_and_update());
+        assert!(!*w2.borrow());
+        mux.clear_all();
+        w2.changed().await.unwrap();
+        assert!(*w2.borrow_and_update());
+    }
+}

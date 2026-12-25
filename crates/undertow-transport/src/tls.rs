@@ -1,0 +1,324 @@
+use std::sync::Arc;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as RustlsError, ServerConfig, SignatureScheme,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::{BoxStream, TransportError};
+
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Generates an ephemeral self-signed certificate and returns a `rustls::ServerConfig`.
+pub fn build_self_signed_server_config(
+    subject_alt_name: &str,
+) -> Result<Arc<ServerConfig>, TransportError> {
+    let san = if subject_alt_name.is_empty() {
+        "localhost".to_string()
+    } else {
+        subject_alt_name.to_string()
+    };
+    let cert_key = rcgen::generate_simple_self_signed(vec![san])
+        .map_err(|e| TransportError::TlsConfig(e.to_string()))?;
+
+    let cert_der = CertificateDer::from(cert_key.cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert_key.key_pair.serialize_der()));
+
+    let provider = Arc::new(ring_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TransportError::TlsConfig(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .map_err(|e| TransportError::TlsConfig(e.to_string()))?;
+
+    Ok(Arc::new(config))
+}
+
+/// Builds a client TLS configuration compatible with peers using ephemeral self-signed certificates.
+pub fn build_self_signed_client_config() -> Result<Arc<ClientConfig>, TransportError> {
+    let provider = Arc::new(ring_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TransportError::TlsConfig(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(SelfSignedPeerVerifier(ring_provider())))
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+pub async fn wrap_tls_server<S>(
+    stream: S,
+    config: Arc<ServerConfig>,
+) -> Result<BoxStream, TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let acceptor = TlsAcceptor::from(config);
+    let tls_stream = acceptor.accept(stream).await?;
+    Ok(Box::new(tls_stream))
+}
+
+pub async fn wrap_tls_client<S>(
+    stream: S,
+    config: Arc<ClientConfig>,
+    domain: &str,
+) -> Result<BoxStream, TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let sni_host = if domain.is_empty() {
+        "localhost"
+    } else {
+        domain
+    };
+    let server_name = ServerName::try_from(sni_host.to_string())
+        .or_else(|_| ServerName::try_from("localhost".to_string()))
+        .map_err(|e| TransportError::TlsConfig(e.to_string()))?;
+    let connector = TlsConnector::from(config);
+    let tls_stream = connector.connect(server_name, stream).await?;
+    Ok(Box::new(tls_stream))
+}
+
+#[derive(Debug)]
+struct SelfSignedPeerVerifier(rustls::crypto::CryptoProvider);
+
+impl ServerCertVerifier for SelfSignedPeerVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+        .or_else(|_| verify_legacy_rsa_signature(message, cert, dss.scheme, dss.signature()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+        .or_else(|_| verify_legacy_rsa_signature(message, cert, dss.scheme, dss.signature()))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Extracts an RSA public key from an X.509 DER certificate's SubjectPublicKeyInfo and verifies
+/// PKCS#1 v1.5 or PSS signatures. Used as a compatibility fallback for reference peers that generate
+/// 1024-bit self-signed RSA certificates (which `ring` rejects due to modulus-size policy).
+fn read_tlv(buf: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let tag = buf[0];
+    let first_len = buf[1] as usize;
+    let (content_offset, content_len) = if first_len & 0x80 == 0 {
+        (2usize, first_len)
+    } else {
+        let n = first_len & 0x7f;
+        if n == 0 || n > 4 || buf.len() < 2 + n {
+            return None;
+        }
+        let mut len = 0usize;
+        for b in &buf[2..2 + n] {
+            len = (len << 8) | (*b as usize);
+        }
+        (2 + n, len)
+    };
+    if buf.len() < content_offset + content_len {
+        return None;
+    }
+    let content = &buf[content_offset..content_offset + content_len];
+    let rest = &buf[content_offset + content_len..];
+    Some((tag, content, rest))
+}
+
+fn extract_rsa_key_from_cert(cert_der: &[u8]) -> Option<rsa::PublicKey> {
+    let (_, cert_seq, _) = read_tlv(cert_der)?;
+    let (tbs_tag, tbs, _) = read_tlv(cert_seq)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+
+    let mut rest = tbs;
+    let mut idx = 0usize;
+    let mut spki: Option<&[u8]> = None;
+    while !rest.is_empty() {
+        let (tag, content, next) = read_tlv(rest)?;
+        if tag != 0xa0 {
+            // TBS non-context fields: 0=serial, 1=signature, 2=issuer, 3=validity, 4=subject, 5=spki
+            if idx == 5 {
+                if tag != 0x30 {
+                    return None;
+                }
+                spki = Some(content);
+                break;
+            }
+            idx += 1;
+        }
+        rest = next;
+    }
+    let spki = spki?;
+    let (alg_tag, _, after_alg) = read_tlv(spki)?;
+    if alg_tag != 0x30 {
+        return None;
+    }
+    let (bs_tag, bit_string, _) = read_tlv(after_alg)?;
+    if bs_tag != 0x03 || bit_string.is_empty() || bit_string[0] != 0 {
+        return None;
+    }
+    let (rsa_tag, rsa_seq, _) = read_tlv(&bit_string[1..])?;
+    if rsa_tag != 0x30 {
+        return None;
+    }
+    let (n_tag, n_bytes, rest2) = read_tlv(rsa_seq)?;
+    let (e_tag, e_bytes, _) = read_tlv(rest2)?;
+    if n_tag != 0x02 || e_tag != 0x02 {
+        return None;
+    }
+
+    let n = rsa::BoxedUint::from_be_slice_vartime(n_bytes);
+    let e = rsa::BoxedUint::from_be_slice_vartime(e_bytes);
+    rsa::PublicKey::new_with_size_limits(n, e, 512..=8192).ok()
+}
+
+fn verify_rsa_pubkey_signature(
+    key: &rsa::PublicKey,
+    scheme: SignatureScheme,
+    message: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), RustlsError> {
+    use rsa::sha2::{Sha256, Sha384, Sha512};
+    use rsa::signature::Verifier;
+
+    macro_rules! verify_arm {
+        ($vk:ty, $st:ty) => {
+            match <$st>::try_from(sig_bytes) {
+                Ok(sig) => <$vk>::new(key.clone()).verify(message, &sig).is_ok(),
+                Err(_) => false,
+            }
+        };
+    }
+
+    let ok = match scheme {
+        SignatureScheme::RSA_PSS_SHA256 => {
+            verify_arm!(rsa::pss::VerifyingKey<Sha256>, rsa::pss::Signature)
+        }
+        SignatureScheme::RSA_PSS_SHA384 => {
+            verify_arm!(rsa::pss::VerifyingKey<Sha384>, rsa::pss::Signature)
+        }
+        SignatureScheme::RSA_PSS_SHA512 => {
+            verify_arm!(rsa::pss::VerifyingKey<Sha512>, rsa::pss::Signature)
+        }
+        SignatureScheme::RSA_PKCS1_SHA256 => verify_arm!(
+            rsa::pkcs1v15::VerifyingKey<Sha256>,
+            rsa::pkcs1v15::Signature
+        ),
+        SignatureScheme::RSA_PKCS1_SHA384 => verify_arm!(
+            rsa::pkcs1v15::VerifyingKey<Sha384>,
+            rsa::pkcs1v15::Signature
+        ),
+        SignatureScheme::RSA_PKCS1_SHA512 => verify_arm!(
+            rsa::pkcs1v15::VerifyingKey<Sha512>,
+            rsa::pkcs1v15::Signature
+        ),
+        _ => false,
+    };
+
+    if ok {
+        Ok(())
+    } else {
+        Err(RustlsError::General(
+            "legacy RSA signature verification failed".to_string(),
+        ))
+    }
+}
+
+fn verify_legacy_rsa_signature(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    scheme: SignatureScheme,
+    sig_bytes: &[u8],
+) -> Result<HandshakeSignatureValid, RustlsError> {
+    let key = extract_rsa_key_from_cert(cert.as_ref()).ok_or(RustlsError::InvalidCertificate(
+        rustls::CertificateError::BadEncoding,
+    ))?;
+    verify_rsa_pubkey_signature(&key, scheme, message, sig_bytes)?;
+    Ok(HandshakeSignatureValid::assertion())
+}
+
+#[cfg(test)]
+mod legacy_rsa_tests {
+    use super::*;
+    use rsa::signature::{SignatureEncoding, Signer};
+
+    #[test]
+    fn rsa_1024_pss_and_pkcs15_verify_fallback() {
+        let priv_key = rsa::PrivateKey::new(&mut rand10::rng(), 1024).unwrap();
+        let pub_key = priv_key.to_public_key();
+        let msg = b"tls handshake transcript bytes for legacy 1024-bit rsa verification";
+
+        let pss_sig = rsa::pss::SigningKey::<rsa::sha2::Sha256>::new(priv_key.clone()).sign(msg);
+        let pss_bytes = pss_sig.to_bytes();
+        verify_rsa_pubkey_signature(&pub_key, SignatureScheme::RSA_PSS_SHA256, msg, &pss_bytes)
+            .unwrap();
+
+        let pkcs_sig = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(priv_key).sign(msg);
+        let pkcs_bytes = pkcs_sig.to_bytes();
+        verify_rsa_pubkey_signature(
+            &pub_key,
+            SignatureScheme::RSA_PKCS1_SHA256,
+            msg,
+            &pkcs_bytes,
+        )
+        .unwrap();
+
+        assert!(verify_rsa_pubkey_signature(
+            &pub_key,
+            SignatureScheme::RSA_PSS_SHA256,
+            b"tampered",
+            &pss_bytes
+        )
+        .is_err());
+        assert!(verify_rsa_pubkey_signature(
+            &pub_key,
+            SignatureScheme::RSA_PKCS1_SHA256,
+            msg,
+            &pkcs_bytes[..64]
+        )
+        .is_err());
+    }
+}
