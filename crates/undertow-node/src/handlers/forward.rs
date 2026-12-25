@@ -40,7 +40,7 @@ pub fn handle_forward_test(ctx: Arc<NodeContext>, addr: String) {
 }
 
 pub fn handle_forward_start(ctx: Arc<NodeContext>, seq: u64, addr: String) {
-    let rx = ctx.forward_mux.register_stream(seq, ctx.uuid(), 256);
+    let rx = ctx.forward_mux.register_stream(seq, ctx.uuid(), 1024);
     let close_rx = ctx.forward_mux.close_watch(seq);
     tokio::spawn(run_forward_stream(ctx, seq, addr, rx, close_rx));
 }

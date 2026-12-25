@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 pub use aead::{
     chacha_open_random_nonce, chacha_seal_random_nonce, DirectionalOpener, DirectionalSealer,
-    E2eSessionCipher, AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN,
+    E2eSessionCipher, AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN, E2E_REPLAY_WINDOW_SIZE,
 };
 pub use compress::{
     compress_adaptive, decompress_adaptive, decompress_adaptive_with_limit,
@@ -147,6 +147,65 @@ mod tests {
         // Compromised relay modifying target node AAD fails AEAD tag check!
         let pkt3 = ctrl_e2e.seal(aad, b"whoami").unwrap();
         assert!(node_e2e.open(b"CTRL->9999999999:SHELL_CMD", &pkt3).is_err());
+    }
+
+    #[test]
+    fn e2e_4032_packet_replay_window_handles_heavy_concurrency_reordering_and_boundaries() {
+        let a = EphemeralX25519::generate().unwrap();
+        let b = EphemeralX25519::generate().unwrap();
+        let shared = a.diffie_hellman(&b.public_key()).unwrap();
+        let psk = derive_psk("window-stress-psk").unwrap();
+
+        let tx = E2eSessionCipher::from_shared_secret(&shared, &psk, "1122334455", true).unwrap();
+        let rx = E2eSessionCipher::from_shared_secret(&shared, &psk, "1122334455", false).unwrap();
+        let aad = b"CTRL->1122334455:DATA";
+
+        // Seal 4,500 packets (seq 1..=4500).
+        let mut pkts: Vec<Vec<u8>> = (0..4500usize)
+            .map(|i| tx.seal(aad, &i.to_le_bytes()).unwrap())
+            .collect();
+
+        // Deliver packet index 4031 first (seq 4032): indices 1..=4030 (seq 2..=4031, diff <= 4030)
+        // and index 0 (seq 1, diff = 4031 < 4032) MUST all still be accepted out of order!
+        assert_eq!(rx.open(aad, &pkts[4031]).unwrap(), 4031usize.to_le_bytes());
+        assert_eq!(rx.open(aad, &pkts[0]).unwrap(), 0usize.to_le_bytes());
+        // Replaying index 0 must fail!
+        assert!(matches!(
+            rx.open(aad, &pkts[0]),
+            Err(CryptoError::ReplayDetected)
+        ));
+
+        // Now advance highest by 1 more (index 4032 -> seq 4033): index 1 (seq 2) now has
+        // diff = 4033 - 2 = 4031 < 4032 (still accepted!), while advancing to index 4033 (seq 4034)
+        // pushes index 2 (seq 3, diff = 4031) ok and index 1 (if unseen) to diff = 4032 (rejected).
+        assert_eq!(rx.open(aad, &pkts[4033]).unwrap(), 4033usize.to_le_bytes());
+        assert!(
+            matches!(rx.open(aad, &pkts[1]), Err(CryptoError::ReplayDetected)),
+            "diff == E2E_REPLAY_WINDOW_SIZE (4032) must be rejected"
+        );
+        assert_eq!(
+            rx.open(aad, &pkts[2]).unwrap(),
+            2usize.to_le_bytes(),
+            "diff == E2E_REPLAY_WINDOW_SIZE - 1 (4031) must be accepted"
+        );
+
+        // Deliver remaining packets in 256-wide reversed blocks (simulating 256 concurrent streams
+        // severely interleaved under scheduler preemption) and verify 100% delivery + 0 replays.
+        for base in (3..4500).step_by(256) {
+            let end = (base + 256).min(4500);
+            for idx in (base..end).rev() {
+                if idx == 4031 || idx == 4033 {
+                    continue;
+                }
+                let plain = rx.open(aad, &pkts[idx]).unwrap();
+                assert_eq!(plain, idx.to_le_bytes());
+                assert!(matches!(
+                    rx.open(aad, &pkts[idx]),
+                    Err(CryptoError::ReplayDetected)
+                ));
+            }
+        }
+        pkts.clear();
     }
 
     #[test]

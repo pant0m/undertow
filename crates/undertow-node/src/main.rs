@@ -295,6 +295,13 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        if let Some(hb) = &tc.heartbeat {
+            if let Some(t) = hb.timeout_secs {
+                if !has("heartbeat-timeout") {
+                    args.heartbeat_timeout = t;
+                }
+            }
+        }
     }
 
     if args.charset != "utf-8" && args.charset != "gbk" {

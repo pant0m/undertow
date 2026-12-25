@@ -200,13 +200,20 @@ pub async fn ws_client_upgrade(
     secret: &str,
 ) -> Result<BoxStream, TransportError> {
     let uri_path = normalize_ws_path(path);
-    let host_hdr = if host.is_empty() { "localhost" } else { host };
+    let bare_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let host_hdr = if bare_host.is_empty() {
+        "localhost".to_string()
+    } else if bare_host.contains(':') {
+        format!("[{bare_host}]")
+    } else {
+        bare_host.to_string()
+    };
     let ticket = build_ws_ticket(secret, &uri_path)?;
 
     let req = tokio_tungstenite::tungstenite::http::Request::builder()
         .method("GET")
         .uri(format!("ws://{host_hdr}{uri_path}"))
-        .header("Host", host_hdr)
+        .header("Host", &host_hdr)
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Sec-WebSocket-Version", "13")

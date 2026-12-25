@@ -89,7 +89,7 @@ pub struct CliArgs {
     pub audit_log: Option<PathBuf>,
 
     /// TOML configuration file (version = 1; owner-only permissions required on Unix)
-    #[arg(long = "config")]
+    #[arg(long = "config", global = true)]
     pub config: Option<PathBuf>,
 
     /// Send periodic heartbeat packet to root node

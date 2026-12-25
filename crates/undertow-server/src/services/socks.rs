@@ -218,7 +218,7 @@ pub(crate) async fn start_socks(
             tokio::spawn(async move {
                 let local_ip = local_ip_of(&conn);
                 let seq = inner.next_global_seq();
-                let rx = inner.socks_tcp_mux.register_stream(seq, &node_uuid, 256);
+                let rx = inner.socks_tcp_mux.register_stream(seq, &node_uuid, 1024);
                 let close_rx = inner.socks_tcp_mux.close_watch(seq);
                 inner.fin_tracker.register(seq);
                 seqs.lock().unwrap().insert(seq);
@@ -429,6 +429,6 @@ pub(crate) fn handle_socks_udp_data(inner: &Arc<ControllerInner>, seq: u64, data
 
 pub(crate) fn handle_socks_tcp_fin(inner: &Arc<ControllerInner>, seq: u64) {
     inner.fin_tracker.peer_fin(seq);
-    inner.socks_tcp_mux.remove(seq);
+    inner.socks_tcp_mux.close_remote(seq);
     inner.socks.unbind_seq_and_abort_udp(seq);
 }

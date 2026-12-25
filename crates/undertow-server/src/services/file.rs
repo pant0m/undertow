@@ -133,9 +133,24 @@ struct DownloadMapGuard {
 
 impl Drop for DownloadMapGuard {
     fn drop(&mut self) {
+        let was_incomplete = !matches!(
+            *self.session.status_tx.borrow(),
+            DownloadStatus::Completed(_)
+        );
         self.inner
             .files
             .remove_download_if_same(&self.node_uuid, &self.session);
+        if was_incomplete {
+            let inner = self.inner.clone();
+            let node_uuid = self.node_uuid.clone();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = inner
+                        .send_to_node(&node_uuid, &Message::FileErr { error: 1 })
+                        .await;
+                });
+            }
+        }
     }
 }
 
@@ -481,6 +496,9 @@ pub(crate) async fn handle_download_stat_req(
 
 pub(crate) async fn handle_file_data(inner: &Arc<ControllerInner>, node_uuid: &str, data: Vec<u8>) {
     if let Some(s) = inner.files.get_download(node_uuid) {
+        if !matches!(*s.status_tx.borrow(), DownloadStatus::Started) {
+            return;
+        }
         let send_ok = matches!(
             timeout(DOWNLOAD_BACKPRESSURE_TIMEOUT, s.data_tx.send(data)).await,
             Ok(Ok(()))

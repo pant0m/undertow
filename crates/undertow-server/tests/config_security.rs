@@ -90,6 +90,23 @@ tls_enable = true
     assert_eq!(args.down, "ws", "TOML down should apply when not on CLI");
     assert_eq!(args.ws_path.as_deref(), Some("/undertow-v2"));
     assert!(args.tls_enable);
+
+    // `wss` and `https` modes in TOML + `attach --config <path>` subcommand flag positioning.
+    let wss_toml = dir.join("wss_server.toml");
+    write_private_toml(
+        &wss_toml,
+        "version = 1\n[network]\ndown = \"wss\"\n[control]\naddr = \"127.0.0.1:45555\"\n",
+    );
+    assert!(load_server_config_file(&wss_toml).is_ok());
+    let attach_parsed = CliArgs::try_parse_from([
+        "undertow-server",
+        "attach",
+        "--config",
+        wss_toml.to_str().unwrap(),
+        "--json",
+    ])
+    .expect("`undertow-server attach --config ...` must parse cleanly");
+    assert_eq!(attach_parsed.config.as_deref(), Some(wss_toml.as_path()));
 }
 
 #[test]

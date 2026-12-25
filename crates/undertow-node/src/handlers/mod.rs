@@ -39,17 +39,21 @@ pub async fn dispatch_local(ctx: Arc<NodeContext>, header: Header, message: Mess
         Message::ForwardTest { addr } => forward::handle_forward_test(ctx, addr),
         Message::ForwardStart { seq, addr } => forward::handle_forward_start(ctx, seq, addr),
         Message::ForwardData { seq, data } => {
-            ctx.forward_mux.try_deliver(seq, Bytes::from(data));
+            ctx.forward_mux
+                .deliver_bounded(seq, Bytes::from(data))
+                .await;
         }
         Message::ForwardFin { seq } => {
-            ctx.forward_mux.remove(seq);
+            ctx.forward_mux.close_remote(seq);
         }
         Message::BackwardTest { lport, rport } => {
             backward::handle_backward_test(ctx, lport, rport).await
         }
         Message::BackwardSeq { seq, rport } => backward::handle_backward_seq(ctx, seq, rport).await,
         Message::BackwardData { seq, data } => {
-            ctx.backward_mux.try_deliver(seq, Bytes::from(data));
+            ctx.backward_mux
+                .deliver_bounded(seq, Bytes::from(data))
+                .await;
         }
         Message::ShellReq { .. } => shell::handle_shell_req(ctx),
         Message::ShellCommand { command } => shell::handle_shell_command(&ctx, command),
@@ -81,7 +85,7 @@ pub async fn dispatch_local(ctx: Arc<NodeContext>, header: Header, message: Mess
             certificate,
         ),
         Message::BackwardFin { seq } => {
-            ctx.backward_mux.remove(seq);
+            ctx.backward_mux.close_remote(seq);
             ctx.backward.unbind_seq(seq);
         }
         Message::BackwardStop { all, rport } => {
@@ -94,7 +98,7 @@ pub async fn dispatch_local(ctx: Arc<NodeContext>, header: Header, message: Mess
             socks5::handle_socks_tcp_data(ctx, seq, Bytes::from(data)).await
         }
         Message::SocksTcpFin { seq } => {
-            ctx.socks_tcp_mux.remove(seq);
+            ctx.socks_tcp_mux.close_remote(seq);
             ctx.socks.remove_udp_session(seq);
         }
         Message::SocksUdpData { seq, data } => socks5::handle_socks_udp_data(ctx, seq, data),

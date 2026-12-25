@@ -240,7 +240,7 @@ pub(crate) fn handle_backward_start(
         };
 
         let seq = inner.next_global_seq();
-        let rx = inner.backward_mux.register_stream(seq, &node_uuid, 256);
+        let rx = inner.backward_mux.register_stream(seq, &node_uuid, 1024);
         let close_rx = inner.backward_mux.close_watch(seq);
         inner.fin_tracker.register(seq);
         inner.backwards.bind_seq(seq, port_key(&rport));

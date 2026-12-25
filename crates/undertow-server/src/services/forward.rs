@@ -160,7 +160,7 @@ pub(crate) async fn start_forward(
             let metrics = metrics_for_cb.clone();
             tokio::spawn(async move {
                 let seq = inner.next_global_seq();
-                let rx = inner.forward_mux.register_stream(seq, &node_uuid, 256);
+                let rx = inner.forward_mux.register_stream(seq, &node_uuid, 1024);
                 let close_rx = inner.forward_mux.close_watch(seq);
                 inner.fin_tracker.register(seq);
                 seqs.lock().unwrap().insert(seq);

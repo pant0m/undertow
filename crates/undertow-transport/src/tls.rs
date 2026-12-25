@@ -88,10 +88,14 @@ fn load_pem_cert_and_key(
 fn generate_self_signed_cert_and_key(
     subject_alt_name: &str,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TransportError> {
-    let san = if subject_alt_name.is_empty() {
+    let trimmed = subject_alt_name
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let san = if trimmed.is_empty() {
         "localhost".to_string()
     } else {
-        subject_alt_name.to_string()
+        trimmed.to_string()
     };
     let cert_key = rcgen::generate_simple_self_signed(vec![san])
         .map_err(|e| TransportError::TlsConfig(e.to_string()))?;
@@ -170,10 +174,11 @@ pub async fn wrap_tls_client<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let sni_host = if domain.is_empty() {
+    let trimmed = domain.trim().trim_start_matches('[').trim_end_matches(']');
+    let sni_host = if trimmed.is_empty() {
         "localhost"
     } else {
-        domain
+        trimmed
     };
     let server_name = ServerName::try_from(sni_host.to_string())
         .or_else(|_| ServerName::try_from("localhost".to_string()))

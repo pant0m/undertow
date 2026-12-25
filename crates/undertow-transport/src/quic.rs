@@ -23,6 +23,9 @@ fn build_quic_transport_config() -> Arc<quinn::TransportConfig> {
         quinn::IdleTimeout::try_from(Duration::from_secs(60)).unwrap(),
     ));
     tc.keep_alive_interval(Some(Duration::from_secs(15)));
+    tc.stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
+    tc.receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024));
+    tc.send_window(32 * 1024 * 1024);
     Arc::new(tc)
 }
 
@@ -175,10 +178,11 @@ pub async fn quic_connect(
     let mut endpoint = quinn::Endpoint::client(bind_unspecified)?;
     endpoint.set_default_client_config(client_cfg);
 
-    let sni = if domain.is_empty() {
+    let trimmed = domain.trim().trim_start_matches('[').trim_end_matches(']');
+    let sni = if trimmed.is_empty() {
         "localhost"
     } else {
-        domain
+        trimmed
     };
     let connecting = endpoint
         .connect(remote, sni)

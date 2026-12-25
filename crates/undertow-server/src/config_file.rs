@@ -77,8 +77,13 @@ pub fn load_server_config_file(path: &Path) -> anyhow::Result<ServerFileConfig> 
     }
     if let Some(net) = &cfg.network {
         if let Some(down) = &net.down {
-            if !matches!(down.as_str(), "raw" | "ws" | "quic" | "http") {
-                bail!("unsupported network.down {down:?} in --config (expected raw, ws, quic, or http)");
+            if !matches!(
+                down.to_ascii_lowercase().as_str(),
+                "raw" | "ws" | "wss" | "quic" | "http" | "https"
+            ) {
+                bail!(
+                    "unsupported network.down {down:?} in --config (expected raw, ws, wss, quic, http, or https)"
+                );
             }
         }
         if net.tls_key.is_some() != net.tls_cert.is_some() {

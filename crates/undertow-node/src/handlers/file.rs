@@ -128,6 +128,7 @@ pub async fn handle_file_data(ctx: Arc<NodeContext>, peer: String, data: Vec<u8>
 
 pub fn handle_file_err(ctx: Arc<NodeContext>, peer: String) {
     ctx.files.remove_incoming(&peer);
+    ctx.files.cancel_active_outgoing();
 }
 
 pub fn handle_file_down_req(ctx: Arc<NodeContext>, file_path: String, filename: String) {
@@ -137,6 +138,10 @@ pub fn handle_file_down_req(ctx: Arc<NodeContext>, file_path: String, filename: 
 }
 
 async fn send_file_to_controller(ctx: Arc<NodeContext>, file_path: String, filename: String) {
+    ctx.files.cancel_active_outgoing();
+    let _out_guard = ctx.files.lock_outgoing().await;
+    let cancel_rx = ctx.files.begin_active_outgoing();
+
     let resolved_path = match ctx.config.sandbox.check_file_path(&file_path, false) {
         Ok(p) => p,
         Err(_) => {
@@ -189,6 +194,9 @@ async fn send_file_to_controller(ctx: Arc<NodeContext>, file_path: String, filen
 
     let mut sent_bytes: u64 = 0;
     for sent in 0..src.slice_count {
+        if *cancel_rx.borrow() {
+            return;
+        }
         let chunk = match read_chunk(&mut src.file).await {
             Ok(c) if !c.is_empty() => c,
             Ok(_) => break,

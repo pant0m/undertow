@@ -1,6 +1,6 @@
 CARGO ?= $(shell [ -x "$(HOME)/.cargo/bin/cargo" ] && echo "$(HOME)/.cargo/bin/cargo" || echo cargo)
 
-.PHONY: all build release clippy check-arch test test-unit test-fullstack test-e2e \
+.PHONY: all build release clippy check-arch test test-unit test-fullstack test-e2e test-stress \
 	package-client package-client-musl-x86_64 clean
 
 all: build
@@ -24,10 +24,13 @@ test-unit:
 	$(CARGO) test -p undertow-crypto -p undertow-protocol -p undertow-core -p undertow-transport
 
 test-fullstack: build
-	$(CARGO) test -p undertow-server --test architecture_contracts --test server_binary --test fullstack_tunnels --test fullstack_topology --test session_and_http --test all_protocols_live --test multiroot_and_daemon --test identity_security --test control_security --test authorization --test config_security --test audit_security --test protocol_interop --test client_packaging -- --test-threads=4
+	$(CARGO) test -p undertow-server --test architecture_contracts --test server_binary --test fullstack_tunnels --test fullstack_topology --test session_and_http --test all_protocols_live --test multiroot_and_daemon --test identity_security --test control_security --test authorization --test config_security --test audit_security --test protocol_interop --test client_packaging --test stress_resilience -- --test-threads=4
 
 test-e2e: release
 	python3 scripts/e2e_full_matrix.py --skip-build
+
+test-stress: release
+	python3 scripts/stress_and_large_files.py --skip-build
 
 cross-windows-x64:
 	$(CARGO) build --release --target x86_64-pc-windows-gnu -p undertow-server -p undertow-node

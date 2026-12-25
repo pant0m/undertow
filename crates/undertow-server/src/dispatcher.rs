@@ -152,17 +152,19 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
         Message::ForwardData { seq, data } => {
             inner
                 .forward_mux
-                .try_deliver_from(seq, &sender, Bytes::from(data));
+                .deliver_from_bounded(seq, &sender, Bytes::from(data))
+                .await;
         }
         Message::ForwardFin { seq } => {
-            if inner.forward_mux.remove_if_owned_by(seq, &sender) {
+            if inner.forward_mux.close_remote_if_owned_by(seq, &sender) {
                 inner.fin_tracker.peer_fin(seq);
             }
         }
         Message::SocksTcpData { seq, data } => {
             inner
                 .socks_tcp_mux
-                .try_deliver_from(seq, &sender, Bytes::from(data));
+                .deliver_from_bounded(seq, &sender, Bytes::from(data))
+                .await;
         }
         Message::SocksTcpFin { seq } => {
             if inner.socks.is_seq_owned_by(seq, &sender)
@@ -187,10 +189,11 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
         Message::BackwardData { seq, data } => {
             inner
                 .backward_mux
-                .try_deliver_from(seq, &sender, Bytes::from(data));
+                .deliver_from_bounded(seq, &sender, Bytes::from(data))
+                .await;
         }
         Message::BackwardFin { seq } => {
-            if inner.backward_mux.remove_if_owned_by(seq, &sender) {
+            if inner.backward_mux.close_remote_if_owned_by(seq, &sender) {
                 inner.fin_tracker.peer_fin(seq);
                 inner.backwards.unbind_seq(seq);
             }

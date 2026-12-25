@@ -443,6 +443,8 @@ pub(crate) struct IncomingSliceClaim {
 pub(crate) struct NodeFileRegistry {
     incoming: Mutex<HashMap<String, IncomingFileSlot>>,
     outgoing_pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    outgoing_cancel: Mutex<Option<watch::Sender<bool>>>,
+    outgoing_lock: tokio::sync::Mutex<()>,
     next_id: AtomicU64,
 }
 
@@ -451,12 +453,31 @@ impl Default for NodeFileRegistry {
         Self {
             incoming: Mutex::new(HashMap::new()),
             outgoing_pending: Mutex::new(HashMap::new()),
+            outgoing_cancel: Mutex::new(None),
+            outgoing_lock: tokio::sync::Mutex::new(()),
             next_id: AtomicU64::new(1),
         }
     }
 }
 
 impl NodeFileRegistry {
+    pub async fn lock_outgoing(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.outgoing_lock.lock().await
+    }
+
+    pub fn begin_active_outgoing(&self) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        if let Some(prev) = self.outgoing_cancel.lock().unwrap().replace(tx) {
+            let _ = prev.send_replace(true);
+        }
+        rx
+    }
+
+    pub fn cancel_active_outgoing(&self) {
+        if let Some(prev) = self.outgoing_cancel.lock().unwrap().take() {
+            let _ = prev.send_replace(true);
+        }
+    }
     pub fn start_incoming(
         &self,
         peer: String,
@@ -520,6 +541,7 @@ impl NodeFileRegistry {
 
     pub fn reset_all(&self) {
         self.incoming.lock().unwrap().clear();
+        self.cancel_active_outgoing();
         let pending: Vec<oneshot::Sender<bool>> = self
             .outgoing_pending
             .lock()

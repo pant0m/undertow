@@ -83,6 +83,11 @@ impl FrameSender {
         header: Header,
         message: &Message,
     ) -> Result<(), TransportError> {
+        let permit = self
+            .tx
+            .reserve()
+            .await
+            .map_err(|_| TransportError::ChannelClosed)?;
         let mt = message.message_type();
         let frame = encode_message_frame_with_keyring(
             header,
@@ -93,10 +98,8 @@ impl FrameSender {
         if let Some(obs) = &self.observer {
             obs(mt);
         }
-        self.tx
-            .send(OutboundItem::Frame(frame))
-            .await
-            .map_err(|_| TransportError::ChannelClosed)
+        permit.send(OutboundItem::Frame(frame));
+        Ok(())
     }
 
     pub async fn send_passthrough(
@@ -104,14 +107,17 @@ impl FrameSender {
         header: &Header,
         opaque_payload: &[u8],
     ) -> Result<(), TransportError> {
+        let permit = self
+            .tx
+            .reserve()
+            .await
+            .map_err(|_| TransportError::ChannelClosed)?;
         let frame = encode_passthrough_frame(header, opaque_payload)?;
         if let Some(obs) = &self.observer {
             obs(header.message_type);
         }
-        self.tx
-            .send(OutboundItem::Frame(frame))
-            .await
-            .map_err(|_| TransportError::ChannelClosed)
+        permit.send(OutboundItem::Frame(frame));
+        Ok(())
     }
 
     pub async fn flush(&self) -> Result<(), TransportError> {

@@ -32,10 +32,10 @@ pub async fn handle_socks_start(ctx: Arc<NodeContext>, username: String, passwor
 
 pub async fn handle_socks_tcp_data(ctx: Arc<NodeContext>, seq: u64, data: Bytes) {
     if ctx.socks_tcp_mux.contains(seq) {
-        ctx.socks_tcp_mux.try_deliver(seq, data);
+        ctx.socks_tcp_mux.deliver_bounded(seq, data).await;
         return;
     }
-    let rx = ctx.socks_tcp_mux.register_stream(seq, ctx.uuid(), 256);
+    let rx = ctx.socks_tcp_mux.register_stream(seq, ctx.uuid(), 1024);
     tokio::spawn(run_socks_session(ctx, seq, data, rx));
 }
 
@@ -362,19 +362,16 @@ async fn run_udp_associate(
     client_addr: SocksAddr,
     reader: StepReader,
 ) {
-    let bind_addr = if client_addr.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let udp_sock = match UdpSocket::bind(bind_addr).await {
-        Ok(s) => s,
-        Err(_) => {
-            send_socks_tcp_bytes(&ctx, seq, SOCKS5_GENERAL_ERROR.to_vec()).await;
-            finish_session(&ctx, seq).await;
-            return;
-        }
-    };
+    // RFC 1928 clients typically pass `0.0.0.0:0` in UDP ASSOCIATE and subsequently send datagrams
+    // to both IPv4 and IPv6 / dual-stack domain targets (e.g. `localhost` resolving to `::1`).
+    // Bind both v4 and v6 outbound sockets so either address family succeeds seamlessly.
+    let udp_v4 = UdpSocket::bind("0.0.0.0:0").await.ok();
+    let udp_v6 = UdpSocket::bind("[::]:0").await.ok();
+    if udp_v4.is_none() && udp_v6.is_none() {
+        send_socks_tcp_bytes(&ctx, seq, SOCKS5_GENERAL_ERROR.to_vec()).await;
+        finish_session(&ctx, seq).await;
+        return;
+    }
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (udp_data_tx, mut udp_data_rx) = mpsc::channel::<Bytes>(256);
@@ -420,9 +417,9 @@ async fn run_udp_associate(
     }
 
     let mut tcp_rx = reader.rx;
-    let mut target_buf = vec![0u8; 65_536];
+    let mut buf_v4 = vec![0u8; 65_536];
+    let mut buf_v6 = vec![0u8; 65_536];
 
-    // Single-task triplex event loop over: TCP control close, controller UDP datagrams, target UDP replies.
     loop {
         tokio::select! {
             maybe_tcp = tcp_rx.recv() => {
@@ -438,8 +435,21 @@ async fn run_udp_associate(
                             if let Ok(addrs) =
                                 ctx.config.sandbox.resolve_permitted_target(&target_str).await
                             {
-                                if let Some(sa) = addrs.first() {
-                                    let _ = udp_sock.send_to(payload, sa).await;
+                                for target_sa in addrs {
+                                    match target_sa {
+                                        SocketAddr::V4(_) => {
+                                            if let Some(s4) = &udp_v4 {
+                                                let _ = s4.send_to(payload, target_sa).await;
+                                                break;
+                                            }
+                                        }
+                                        SocketAddr::V6(_) => {
+                                            if let Some(s6) = &udp_v6 {
+                                                let _ = s6.send_to(payload, target_sa).await;
+                                                break;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -447,10 +457,29 @@ async fn run_udp_associate(
                     None => break,
                 }
             }
-            recv_res = udp_sock.recv_from(&mut target_buf) => {
-                if let Ok((n, src_addr)) = recv_res {
+            recv4 = async {
+                match &udp_v4 {
+                    Some(s4) => s4.recv_from(&mut buf_v4).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok((n, src_addr)) = recv4 {
                     let mut packet = socks5::encode_udp_header_socket_addr(&src_addr);
-                    packet.extend_from_slice(&target_buf[..n]);
+                    packet.extend_from_slice(&buf_v4[..n]);
+                    if ctx.send_to_controller(&Message::SocksUdpData { seq, data: packet }).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            recv6 = async {
+                match &udp_v6 {
+                    Some(s6) => s6.recv_from(&mut buf_v6).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok((n, src_addr)) = recv6 {
+                    let mut packet = socks5::encode_udp_header_socket_addr(&src_addr);
+                    packet.extend_from_slice(&buf_v6[..n]);
                     if ctx.send_to_controller(&Message::SocksUdpData { seq, data: packet }).await.is_err() {
                         break;
                     }

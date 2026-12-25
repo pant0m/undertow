@@ -110,7 +110,7 @@ async fn handle_inbound_backward_conn(
     };
 
     ctx.backward.bind_seq(seq, key);
-    let rx = ctx.backward_mux.register_stream(seq, ctx.uuid(), 256);
+    let rx = ctx.backward_mux.register_stream(seq, ctx.uuid(), 1024);
     let close_rx = ctx.backward_mux.close_watch(seq);
     run_backward_bridge(ctx.clone(), seq, conn, rx, close_rx).await;
     ctx.backward.unbind_seq(seq);

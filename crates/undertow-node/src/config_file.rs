@@ -86,7 +86,10 @@ pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
     }
     if let Some(net) = &cfg.network {
         for mode in [&net.up, &net.down].into_iter().flatten() {
-            if !matches!(mode.as_str(), "raw" | "ws" | "quic" | "http") {
+            if !matches!(
+                mode.to_ascii_lowercase().as_str(),
+                "raw" | "ws" | "wss" | "quic" | "http" | "https"
+            ) {
                 bail!("unsupported up/down mode {mode:?} in node --config");
             }
         }

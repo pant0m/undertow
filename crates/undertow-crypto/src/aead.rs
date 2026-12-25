@@ -100,8 +100,9 @@ impl DirectionalOpener {
 /// across arbitrary untrusted intermediate relay hops.
 ///
 /// Concurrent senders (`AtomicU64` sequence) prepend the 8-byte `seq` and authenticate `aad`
-/// (binding `sender || accepter || msg_type`), while the receiver enforces a 128-packet sliding
-/// anti-replay window so concurrent multi-stream frames cannot be replayed or transplanted.
+/// (binding `sender || accepter || msg_type`), while the receiver enforces a 4,032-packet
+/// WireGuard-style ring-bitmap sliding anti-replay window so high-concurrency multi-stream frames
+/// never suffer false drops under scheduler jitter while replays remain strictly rejected.
 pub struct E2eSessionCipher {
     tx_key: LessSafeKey,
     rx_key: LessSafeKey,
@@ -111,39 +112,54 @@ pub struct E2eSessionCipher {
     replay_window: std::sync::Mutex<SlidingReplayWindow>,
 }
 
-#[derive(Default)]
+const REPLAY_WINDOW_WORDS: usize = 64;
+const REPLAY_WINDOW_MASK: u64 = (REPLAY_WINDOW_WORDS as u64) - 1;
+pub const E2E_REPLAY_WINDOW_SIZE: u64 = ((REPLAY_WINDOW_WORDS as u64) - 1) * 64; // 4,032 packets
+
 struct SlidingReplayWindow {
     highest_seen: Option<u64>,
-    bitmap: u128,
+    words: [u64; REPLAY_WINDOW_WORDS],
+}
+
+impl Default for SlidingReplayWindow {
+    fn default() -> Self {
+        Self {
+            highest_seen: None,
+            words: [0u64; REPLAY_WINDOW_WORDS],
+        }
+    }
 }
 
 impl SlidingReplayWindow {
     fn check_and_accept(&mut self, seq: u64) -> bool {
+        let word_idx = ((seq >> 6) & REPLAY_WINDOW_MASK) as usize;
+        let bit_mask = 1u64 << (seq & 63);
+
         let Some(highest) = self.highest_seen else {
             self.highest_seen = Some(seq);
-            self.bitmap = 1;
+            self.words[word_idx] = bit_mask;
             return true;
         };
 
         if seq > highest {
-            let shift = seq - highest;
-            if shift >= 128 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
+            let old_word = highest >> 6;
+            let new_word = seq >> 6;
+            let words_to_clear = (new_word - old_word).min(REPLAY_WINDOW_WORDS as u64);
+            for step in 1..=words_to_clear {
+                let idx = ((old_word + step) & REPLAY_WINDOW_MASK) as usize;
+                self.words[idx] = 0;
             }
+            self.words[word_idx] |= bit_mask;
             self.highest_seen = Some(seq);
             true
         } else {
-            let diff = highest - seq;
-            if diff >= 128 {
+            if highest - seq >= E2E_REPLAY_WINDOW_SIZE {
                 return false;
             }
-            let mask = 1u128 << diff;
-            if (self.bitmap & mask) != 0 {
+            if (self.words[word_idx] & bit_mask) != 0 {
                 return false;
             }
-            self.bitmap |= mask;
+            self.words[word_idx] |= bit_mask;
             true
         }
     }

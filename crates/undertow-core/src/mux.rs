@@ -1,9 +1,14 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
+
+const STREAM_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Atomic traffic and connection statistics for an active tunnel service.
 #[derive(Debug, Default)]
@@ -143,6 +148,35 @@ impl StreamMux {
             .is_some_and(|s| s.node_uuid == owner_uuid)
     }
 
+    pub async fn deliver_from_bounded(&self, seq: u64, sender_uuid: &str, data: Bytes) -> bool {
+        let tx_opt = {
+            let guard = self.streams.read().unwrap();
+            guard
+                .get(&seq)
+                .filter(|s| s.node_uuid == sender_uuid)
+                .map(|s| s.tx.clone())
+        };
+        let Some(tx) = tx_opt else {
+            return false;
+        };
+        match tx.try_send(data) {
+            Ok(()) => true,
+            Err(TrySendError::Full(pending)) => {
+                match timeout(STREAM_BACKPRESSURE_TIMEOUT, tx.send(pending)).await {
+                    Ok(Ok(())) => true,
+                    _ => {
+                        self.remove(seq);
+                        false
+                    }
+                }
+            }
+            Err(TrySendError::Closed(_)) => {
+                self.remove(seq);
+                false
+            }
+        }
+    }
+
     pub fn try_deliver_from(&self, seq: u64, sender_uuid: &str, data: Bytes) -> bool {
         let tx_opt = {
             let guard = self.streams.read().unwrap();
@@ -161,6 +195,22 @@ impl StreamMux {
                 false
             }
         }
+    }
+
+    /// Graceful peer-initiated half-close (`ForwardFin` / `BackwardFin` / `SocksTcpFin`):
+    /// removes the stream slot and drops its `tx` WITHOUT tripping `close_tx`, allowing the local
+    /// TCP writer to drain all already-queued chunks in `rx` before emitting TCP `FIN`.
+    pub fn close_remote_if_owned_by(&self, seq: u64, sender_uuid: &str) -> bool {
+        let mut guard = self.streams.write().unwrap();
+        if guard.get(&seq).is_some_and(|s| s.node_uuid == sender_uuid) {
+            guard.remove(&seq).is_some()
+        } else {
+            false
+        }
+    }
+
+    pub fn close_remote(&self, seq: u64) -> bool {
+        self.streams.write().unwrap().remove(&seq).is_some()
     }
 
     pub fn remove_if_owned_by(&self, seq: u64, sender_uuid: &str) -> bool {
@@ -191,6 +241,30 @@ impl StreamMux {
             false
         } else {
             true
+        }
+    }
+
+    /// Fast-path non-blocking delivery with bounded async backpressure fallback when full,
+    /// propagating TCP/QUIC flow control on bulk streams while evicting dead `ZeroWindow` peers.
+    pub async fn deliver_bounded(&self, seq: u64, data: Bytes) -> bool {
+        let Some(tx) = self.sender_for(seq) else {
+            return false;
+        };
+        match tx.try_send(data) {
+            Ok(()) => true,
+            Err(TrySendError::Full(pending)) => {
+                match timeout(STREAM_BACKPRESSURE_TIMEOUT, tx.send(pending)).await {
+                    Ok(Ok(())) => true,
+                    _ => {
+                        self.remove(seq);
+                        false
+                    }
+                }
+            }
+            Err(TrySendError::Closed(_)) => {
+                self.remove(seq);
+                false
+            }
         }
     }
 
@@ -249,14 +323,20 @@ impl StreamMux {
     }
 }
 
-/// Resolves as soon as the stream close flag is set (immediately if already closed).
+/// Resolves only when the stream forced-close flag is explicitly set to `true` (`remove`,
+/// `remove_by_node`, `clear_all`). When `close_remote` drops the slot on graceful peer `FIN`
+/// without setting `true`, this parks so `mpsc::Receiver::recv()` drains all remaining chunks
+/// before returning `None`.
 pub async fn wait_closed(rx: &mut watch::Receiver<bool>) {
     loop {
         if *rx.borrow_and_update() {
             return;
         }
         if rx.changed().await.is_err() {
-            return;
+            if *rx.borrow() {
+                return;
+            }
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -300,5 +380,44 @@ mod tests {
         mux.clear_all();
         w2.changed().await.unwrap();
         assert!(*w2.borrow_and_update());
+    }
+
+    #[tokio::test]
+    async fn close_remote_preserves_buffered_tail_and_deliver_bounded_applies_backpressure() {
+        let mux = Arc::new(StreamMux::new());
+        let (seq, mut rx) = mux.alloc_stream("node_tail", 16);
+        let close_rx = mux.close_watch(seq).unwrap();
+
+        // Fill more than 16 chunks concurrently while consumer drains slowly, then issue graceful
+        // remote FIN (`close_remote`) and verify all 40 chunks arrive intact without early abort.
+        let producer_mux = mux.clone();
+        let prod = tokio::spawn(async move {
+            for i in 0..40u32 {
+                assert!(
+                    producer_mux
+                        .deliver_from_bounded(
+                            seq,
+                            "node_tail",
+                            Bytes::copy_from_slice(&i.to_le_bytes())
+                        )
+                        .await
+                );
+            }
+            assert!(producer_mux.close_remote_if_owned_by(seq, "node_tail"));
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut received = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            let mut arr = [0u8; 4];
+            arr.copy_from_slice(&chunk);
+            received.push(u32::from_le_bytes(arr));
+        }
+        prod.await.unwrap();
+        assert_eq!(received, (0..40u32).collect::<Vec<_>>());
+        assert!(
+            !*close_rx.borrow(),
+            "graceful close_remote must not trip forced abort close_watch before rx drains"
+        );
     }
 }
