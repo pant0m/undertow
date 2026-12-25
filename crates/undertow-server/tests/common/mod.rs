@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -427,10 +427,7 @@ pub async fn socks5_negotiate(
     if method == 0x02 {
         let (u, p) =
             auth.ok_or_else(|| anyhow!("server requested password auth but none configured"))?;
-        let mut msg = vec![1u8, u.len() as u8];
-        msg.extend_from_slice(u.as_bytes());
-        msg.push(p.len() as u8);
-        msg.extend_from_slice(p.as_bytes());
+        let msg = undertow_protocol::socks5::encode_userpass_request(u, p)?;
         conn.write_all(&msg).await?;
         let mut ar = [0u8; 2];
         timeout(Duration::from_secs(10), conn.read_exact(&mut ar)).await??;
@@ -446,20 +443,11 @@ async fn send_socks_request(
     cmd: u8,
     target: SocksTarget<'_>,
 ) -> Result<Vec<u8>> {
-    let mut req = vec![5u8, cmd, 0];
-    match target {
-        SocksTarget::Domain(d, p) => {
-            req.push(3);
-            req.push(d.len() as u8);
-            req.extend_from_slice(d.as_bytes());
-            req.extend_from_slice(&p.to_be_bytes());
-        }
-        SocksTarget::Ipv4(ip, p) => {
-            req.push(1);
-            req.extend_from_slice(&ip);
-            req.extend_from_slice(&p.to_be_bytes());
-        }
-    }
+    let socks_addr = match target {
+        SocksTarget::Domain(d, p) => undertow_protocol::socks5::SocksAddr::domain(d, p)?,
+        SocksTarget::Ipv4(ip, p) => undertow_protocol::socks5::SocksAddr::ipv4(ip, p),
+    };
+    let req = undertow_protocol::socks5::encode_request(cmd, &socks_addr)?;
     conn.write_all(&req).await?;
     let mut head = [0u8; 4];
     timeout(Duration::from_secs(15), conn.read_exact(&mut head)).await??;
@@ -467,18 +455,15 @@ async fn send_socks_request(
         bail!("bad SOCKS5 reply version: {head:?}");
     }
     let mut tail = Vec::new();
-    match head[3] {
-        1 => {
-            let mut b = [0u8; 6];
+    match undertow_protocol::socks5::fixed_tail_len_for_atyp(head[3])
+        .map_err(|e| anyhow!("bad ATYP in reply: {e}"))?
+    {
+        Some(len) => {
+            let mut b = vec![0u8; len];
             timeout(Duration::from_secs(15), conn.read_exact(&mut b)).await??;
             tail.extend_from_slice(&b);
         }
-        4 => {
-            let mut b = [0u8; 18];
-            timeout(Duration::from_secs(15), conn.read_exact(&mut b)).await??;
-            tail.extend_from_slice(&b);
-        }
-        3 => {
+        None => {
             let mut l = [0u8; 1];
             conn.read_exact(&mut l).await?;
             let mut b = vec![0u8; l[0] as usize + 2];
@@ -486,7 +471,6 @@ async fn send_socks_request(
             tail.push(l[0]);
             tail.extend_from_slice(&b);
         }
-        _ => bail!("bad ATYP in reply: {}", head[3]),
     }
     let mut full = head.to_vec();
     full.extend_from_slice(&tail);
@@ -514,60 +498,29 @@ pub async fn socks5_udp_associate(
     let methods: &[u8] = if auth.is_some() { &[0, 2] } else { &[0] };
     let (mut conn, _m) = socks5_negotiate(socks_addr, auth, methods).await?;
     let reply = send_socks_request(&mut conn, 0x03, SocksTarget::Ipv4([0, 0, 0, 0], 0)).await?;
-    let sa = parse_reply_socket_addr(&reply)?;
+    let (_, addr) = undertow_protocol::socks5::decode_reply_addr(&reply)?;
+    let sa = addr
+        .to_socket_addr()
+        .ok_or_else(|| anyhow!("SOCKS5 UDP associate reply did not contain IP BND.ADDR"))?;
     Ok((conn, sa))
 }
 
-fn parse_reply_socket_addr(reply: &[u8]) -> Result<SocketAddr> {
-    // reply = VER REP RSV ATYP BND.ADDR BND.PORT
-    match reply[3] {
-        1 => {
-            let ip = std::net::Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
-            let port = u16::from_be_bytes([reply[8], reply[9]]);
-            Ok(SocketAddr::new(IpAddr::V4(ip), port))
-        }
-        4 => {
-            let mut o = [0u8; 16];
-            o.copy_from_slice(&reply[4..20]);
-            let ip = std::net::Ipv6Addr::from(o);
-            let port = u16::from_be_bytes([reply[20], reply[21]]);
-            Ok(SocketAddr::new(IpAddr::V6(ip), port))
-        }
-        other => bail!("unsupported BND ATYP {other}"),
-    }
-}
-
 pub fn encode_socks_udp_datagram(target: SocketAddr, payload: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8, 0u8, 0u8, 1];
-    match target.ip() {
-        IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()),
-        IpAddr::V6(v6) => {
-            out[3] = 4;
-            out.extend_from_slice(&v6.octets());
-        }
-    }
-    out.extend_from_slice(&target.port().to_be_bytes());
-    out.extend_from_slice(payload);
-    out
+    undertow_protocol::socks5::encode_udp_datagram(
+        &undertow_protocol::socks5::SocksAddr::from_socket_addr(target),
+        payload,
+    )
+    .expect("SocketAddr UDP datagram encoding is infallible")
 }
 
 pub fn decode_socks_udp_datagram(pkt: &[u8]) -> (SocketAddr, &[u8]) {
-    assert_eq!(&pkt[..3], &[0, 0, 0], "RSV/FRAG must be zero");
-    match pkt[3] {
-        1 => {
-            let ip = std::net::Ipv4Addr::new(pkt[4], pkt[5], pkt[6], pkt[7]);
-            let port = u16::from_be_bytes([pkt[8], pkt[9]]);
-            (SocketAddr::new(IpAddr::V4(ip), port), &pkt[10..])
-        }
-        4 => {
-            let mut o = [0u8; 16];
-            o.copy_from_slice(&pkt[4..20]);
-            let ip = std::net::Ipv6Addr::from(o);
-            let port = u16::from_be_bytes([pkt[20], pkt[21]]);
-            (SocketAddr::new(IpAddr::V6(ip), port), &pkt[22..])
-        }
-        other => panic!("unexpected reply ATYP {other}"),
-    }
+    let (addr, payload) =
+        undertow_protocol::socks5::decode_udp_datagram(pkt).expect("valid SOCKS5 UDP datagram");
+    (
+        addr.to_socket_addr()
+            .expect("UDP reply carries numeric SocketAddr"),
+        payload,
+    )
 }
 
 // ---- In-process SSH server for SSHTUNNEL tests ----

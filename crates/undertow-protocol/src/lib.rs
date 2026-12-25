@@ -4,6 +4,8 @@ use undertow_crypto::{
     aes_decrypt, aes_encrypt, gzip_compress, gzip_decompress, CryptoError, AES_KEY_LEN,
 };
 
+pub mod socks5;
+
 pub const NODE_ID_LEN: usize = 10;
 pub const FIXED_HEADER_PREFIX_LEN: usize = NODE_ID_LEN + NODE_ID_LEN + 2 + 4; // sender(10) + accepter(10) + msg_type(2) + route_len(4)
 pub const MAX_ROUTE_LEN: usize = 64 * 1024;

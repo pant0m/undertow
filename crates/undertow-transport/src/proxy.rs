@@ -1,9 +1,12 @@
-use std::net::IpAddr;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use undertow_protocol::socks5::{
+    self, SocksAddr, AUTH_NO_ACCEPTABLE, AUTH_NO_AUTH, AUTH_USERPASS, CMD_CONNECT, REP_SUCCEEDED,
+    SOCKS5_VERSION, USERPASS_VERSION,
+};
 
 use crate::TransportError;
 
@@ -24,55 +27,39 @@ pub async fn dial_via_socks5(
     target_addr: &str,
     credentials: Option<(&str, &str)>,
 ) -> Result<TcpStream, TransportError> {
-    let (host, port_str) = target_addr
-        .rsplit_once(':')
-        .ok_or_else(|| TransportError::Proxy(format!("invalid target address: {target_addr}")))?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| TransportError::Proxy(format!("invalid target port: {port_str}")))?;
+    let target =
+        SocksAddr::parse_target(target_addr).map_err(|e| TransportError::Proxy(e.to_string()))?;
 
     let mut conn = dial_proxy_tcp(proxy_addr).await?;
 
-    match credentials {
-        None | Some(("", "")) => {
-            conn.write_all(&[0x05, 0x01, 0x00]).await?;
-        }
-        Some(_) => {
-            conn.write_all(&[0x05, 0x01, 0x02]).await?;
-        }
-    }
+    let offered_method = match credentials {
+        None | Some(("", "")) => AUTH_NO_AUTH,
+        Some(_) => AUTH_USERPASS,
+    };
+    conn.write_all(&[SOCKS5_VERSION, 0x01, offered_method])
+        .await?;
 
     let mut method_resp = [0u8; 2];
     conn.read_exact(&mut method_resp).await?;
-    if method_resp[0] != 0x05 {
+    if method_resp[0] != SOCKS5_VERSION {
         return Err(TransportError::Proxy("invalid SOCKS5 version".into()));
     }
 
     match method_resp[1] {
-        0x00 => {}
-        0x02 => {
+        AUTH_NO_AUTH => {}
+        AUTH_USERPASS => {
             let (user, pass) = credentials.unwrap_or(("", ""));
-            if user.len() > 255 || pass.len() > 255 {
-                return Err(TransportError::Proxy(
-                    "username/password exceeds 255 bytes".into(),
-                ));
-            }
-            let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
-            auth_req.push(0x01);
-            auth_req.push(user.len() as u8);
-            auth_req.extend_from_slice(user.as_bytes());
-            auth_req.push(pass.len() as u8);
-            auth_req.extend_from_slice(pass.as_bytes());
+            let auth_req = socks5::encode_userpass_request(user, pass)
+                .map_err(|e| TransportError::Proxy(e.to_string()))?;
             conn.write_all(&auth_req).await?;
 
             let mut auth_resp = [0u8; 2];
             conn.read_exact(&mut auth_resp).await?;
-            if auth_resp != [0x01, 0x00] {
+            if auth_resp != [USERPASS_VERSION, REP_SUCCEEDED] {
                 return Err(TransportError::Proxy("SOCKS5 authentication failed".into()));
             }
         }
-        0xff => {
+        AUTH_NO_ACCEPTABLE => {
             return Err(TransportError::Proxy(
                 "no acceptable SOCKS5 auth method".into(),
             ))
@@ -84,58 +71,30 @@ pub async fn dial_via_socks5(
         }
     }
 
-    let mut req = Vec::with_capacity(32);
-    req.extend_from_slice(&[0x05, 0x01, 0x00]);
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => {
-            req.push(0x01);
-            req.extend_from_slice(&v4.octets());
-        }
-        Ok(IpAddr::V6(v6)) => {
-            req.push(0x04);
-            req.extend_from_slice(&v6.octets());
-        }
-        Err(_) => {
-            if host.len() > 255 {
-                return Err(TransportError::Proxy(
-                    "domain name exceeds 255 bytes".into(),
-                ));
-            }
-            req.push(0x03);
-            req.push(host.len() as u8);
-            req.extend_from_slice(host.as_bytes());
-        }
-    }
-    req.extend_from_slice(&port.to_be_bytes());
+    let req = socks5::encode_request(CMD_CONNECT, &target)
+        .map_err(|e| TransportError::Proxy(e.to_string()))?;
     conn.write_all(&req).await?;
 
     let mut resp_head = [0u8; 4];
     conn.read_exact(&mut resp_head).await?;
-    if resp_head[0] != 0x05 || resp_head[1] != 0x00 {
+    if resp_head[0] != SOCKS5_VERSION || resp_head[1] != REP_SUCCEEDED {
         return Err(TransportError::Proxy(format!(
             "SOCKS5 CONNECT failed with status {:#x}",
             resp_head[1]
         )));
     }
 
-    match resp_head[3] {
-        0x01 => {
-            let mut skip = [0u8; 4 + 2];
-            conn.read_exact(&mut skip).await?;
+    match socks5::fixed_tail_len_for_atyp(resp_head[3])
+        .map_err(|e| TransportError::Proxy(e.to_string()))?
+    {
+        Some(len) => {
+            let mut skip = [0u8; 18];
+            conn.read_exact(&mut skip[..len]).await?;
         }
-        0x04 => {
-            let mut skip = [0u8; 16 + 2];
-            conn.read_exact(&mut skip).await?;
-        }
-        0x03 => {
+        None => {
             let dlen = conn.read_u8().await? as usize;
             let mut skip = vec![0u8; dlen + 2];
             conn.read_exact(&mut skip).await?;
-        }
-        atyp => {
-            return Err(TransportError::Proxy(format!(
-                "unknown SOCKS5 address type {atyp:#x}"
-            )))
         }
     }
 
