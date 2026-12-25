@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::Context;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use undertow_core::TunnelMetrics;
+use undertow_core::{port_key, validate_nonzero_port_spec, TunnelMetrics};
 use undertow_protocol::{msg_type, Header, Message, CONTROLLER_UUID};
 
 use crate::app::ControllerInner;
@@ -17,25 +17,6 @@ pub struct BackwardServiceEntry {
     pub lport: String,
     pub rport: String,
     pub metrics: Arc<TunnelMetrics>,
-}
-
-fn port_key(rport: &str) -> String {
-    let raw = if let Some((_, p)) = rport.rsplit_once(':') {
-        p
-    } else {
-        rport
-    };
-    match raw.parse::<u16>() {
-        Ok(n) => n.to_string(),
-        Err(_) => raw.to_string(),
-    }
-}
-
-fn validate_port_spec(spec: &str) -> anyhow::Result<()> {
-    let p = spec.rsplit_once(':').map(|(_, p)| p).unwrap_or(spec).trim();
-    let port: u16 = p.parse().with_context(|| format!("invalid port {spec}"))?;
-    anyhow::ensure!(port != 0, "port must be in 1..=65535");
-    Ok(())
 }
 
 /// `lport` is the local target on the controller machine, `rport` is the port opened on the node.
@@ -53,8 +34,8 @@ pub async fn start_backward(
             "node {node_uuid} is not online"
         );
     }
-    validate_port_spec(lport)?;
-    validate_port_spec(rport)?;
+    validate_nonzero_port_spec(lport).with_context(|| format!("invalid port {lport}"))?;
+    validate_nonzero_port_spec(rport).with_context(|| format!("invalid port {rport}"))?;
 
     let ready_rx = inner.backward_test_acks.register(node_uuid);
     inner

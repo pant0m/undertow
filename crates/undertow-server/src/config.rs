@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use undertow_core::MetricsSnapshot;
+use undertow_core::{resolve_tls_domain, MetricsSnapshot};
 use undertow_transport::endpoint::{EndpointConfig, UpstreamProxy, WireMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,16 +41,11 @@ impl ControllerConfig {
     }
 
     pub fn endpoint(&self) -> EndpointConfig {
-        let domain = if !self.domain.is_empty() {
-            self.domain.clone()
-        } else if let ControllerMode::Active { connect } = &self.mode {
-            connect
-                .rsplit_once(':')
-                .map(|(h, _)| h.trim_start_matches('[').to_string())
-                .unwrap_or_else(|| "localhost".to_string())
-        } else {
-            "localhost".to_string()
+        let connect_addr = match &self.mode {
+            ControllerMode::Active { connect } => Some(connect.as_str()),
+            ControllerMode::Passive { .. } => None,
         };
+        let domain = resolve_tls_domain(&self.domain, connect_addr);
         EndpointConfig {
             wire_mode: self.wire_mode,
             tls_enable: self.tls_enable,

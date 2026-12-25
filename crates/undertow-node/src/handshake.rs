@@ -33,18 +33,6 @@ fn invalid_handshake(msg: &str) -> TransportError {
     TransportError::WebSocketUpgrade(format!("handshake failed: {msg}"))
 }
 
-pub fn normalize_bind_spec(listen_spec: &str) -> String {
-    if listen_spec.contains(':') {
-        listen_spec.to_string()
-    } else {
-        format!("0.0.0.0:{listen_spec}")
-    }
-}
-
-pub async fn bind_passive_listener(listen_spec: &str) -> Result<TcpListener, TransportError> {
-    Ok(TcpListener::bind(normalize_bind_spec(listen_spec)).await?)
-}
-
 /// Actively connects to an upstream controller or relay fake-admin (`NormalActive` / `normalReconnActiveReconn`).
 pub async fn connect_upstream_once(
     endpoint: &EndpointConfig,

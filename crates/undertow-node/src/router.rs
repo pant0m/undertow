@@ -4,6 +4,7 @@ use std::time::Duration;
 use tokio::io::ReadHalf;
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
+use undertow_core::expand_bind_spec;
 use undertow_protocol::{Header, InboundFrame, Message};
 use undertow_transport::channel::FrameReader;
 use undertow_transport::listener::bind_reuse_tcp_listener;
@@ -13,7 +14,7 @@ use crate::context::{NodeConfig, NodeContext, NodeMode, NodeRuntimeHandle};
 use crate::handlers::dispatch_local;
 use crate::handshake::{
     accept_upstream_from_listener, build_my_info_message, connect_upstream_once,
-    normalize_bind_spec, spawn_root_reuse_acceptor, FrameChannel,
+    spawn_root_reuse_acceptor, FrameChannel,
 };
 
 type Session = FrameChannel;
@@ -134,7 +135,7 @@ async fn accept_plain_root_once(
             .await
             .map(|(ch, uuid, _)| (ch, uuid));
     }
-    let listener = bind_reuse_tcp_listener(&normalize_bind_spec(listen_addr), false).await?;
+    let listener = bind_reuse_tcp_listener(&expand_bind_spec(listen_addr), false).await?;
     accept_upstream_from_listener(&listener, ep, current_uuid)
         .await
         .map(|(ch, uuid, _)| (ch, uuid))

@@ -6,7 +6,7 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use undertow_core::StreamMux;
-use undertow_protocol::{Header, Message, ProtocolError, CONTROLLER_UUID, TEMP_ROUTE};
+use undertow_protocol::{Header, Message, CONTROLLER_UUID, TEMP_ROUTE};
 use undertow_transport::channel::FrameSender;
 use undertow_transport::endpoint::EndpointConfig;
 use undertow_transport::TransportError;
@@ -366,9 +366,9 @@ impl NodeRuntimeHandle {
     pub async fn wait(self) -> Result<(), TransportError> {
         match self.join.await {
             Ok(res) => res,
-            Err(_) => Err(TransportError::Protocol(
-                ProtocolError::InvalidNodeIdLength(0),
-            )),
+            Err(join_err) => Err(TransportError::Io(std::io::Error::other(format!(
+                "node runtime task terminated unexpectedly: {join_err}"
+            )))),
         }
     }
 }

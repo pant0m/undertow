@@ -96,22 +96,6 @@ struct CliArgs {
     ready_timeout: u64,
 }
 
-fn proxy_from_args(socks: &str, user: &str, pass: &str, http: &str) -> UpstreamProxy {
-    if !socks.is_empty() {
-        UpstreamProxy::Socks5 {
-            proxy_addr: socks.to_string(),
-            username: user.to_string(),
-            password: pass.to_string(),
-        }
-    } else if !http.is_empty() {
-        UpstreamProxy::HttpConnect {
-            proxy_addr: http.to_string(),
-        }
-    } else {
-        UpstreamProxy::Direct
-    }
-}
-
 fn color_output_enabled() -> bool {
     std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
@@ -175,7 +159,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = CliArgs::parse_from(normalize_cli_flags(std::env::args()));
-    let proxy = proxy_from_args(
+    let proxy = UpstreamProxy::from_cli_options(
         &args.socks5_proxy,
         &args.socks5_proxyu,
         &args.socks5_proxyp,

@@ -57,6 +57,25 @@ pub enum UpstreamProxy {
     },
 }
 
+impl UpstreamProxy {
+    /// Builds an `UpstreamProxy` from standard CLI flags (`--socks5-proxy*` / `--http-proxy`).
+    pub fn from_cli_options(socks: &str, user: &str, pass: &str, http: &str) -> Self {
+        if !socks.is_empty() {
+            Self::Socks5 {
+                proxy_addr: socks.to_string(),
+                username: user.to_string(),
+                password: pass.to_string(),
+            }
+        } else if !http.is_empty() {
+            Self::HttpConnect {
+                proxy_addr: http.to_string(),
+            }
+        } else {
+            Self::Direct
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EndpointConfig {
     pub wire_mode: WireMode,

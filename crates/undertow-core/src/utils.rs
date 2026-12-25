@@ -8,6 +8,10 @@ pub const FILE_SLICE_SIZE: u64 = 30_720;
 pub enum CoreError {
     #[error("please input either port(1~65535) or ip:port(1~65535)")]
     InvalidListenAddr,
+    #[error("invalid bind address specification")]
+    InvalidBindAddr,
+    #[error("port must be in 1..=65535")]
+    InvalidPort,
     #[error("not enough arguments")]
     NotEnoughArguments,
     #[error("wrong file command format")]
@@ -20,8 +24,25 @@ pub fn generate_node_uuid() -> String {
     simple[11..21].to_string()
 }
 
-/// Parses `"8080"` or `"127.0.0.1:8080"` into `(normal_addr, wildcard_reuse_addr)`.
+/// Parses `"8080"`, `"127.0.0.1:8080"`, or `"[::1]:8080"` into `(normal_addr, wildcard_reuse_addr)`.
+/// Port must be non-zero (`1..=65535`).
 pub fn parse_listen_addr(info: &str) -> Result<(String, String), CoreError> {
+    let info = info.trim();
+    if let Some(rest) = info.strip_prefix('[') {
+        let (host, port_part) = rest.split_once(']').ok_or(CoreError::InvalidListenAddr)?;
+        let port_str = port_part
+            .strip_prefix(':')
+            .ok_or(CoreError::InvalidListenAddr)?;
+        if host.is_empty() {
+            return Err(CoreError::InvalidListenAddr);
+        }
+        let port: u16 = port_str.parse().map_err(|_| CoreError::InvalidListenAddr)?;
+        if port == 0 {
+            return Err(CoreError::InvalidListenAddr);
+        }
+        return Ok((format!("[{host}]:{port}"), format!("[::]:{port}")));
+    }
+
     let (ip, port_str) = match info.split_once(':') {
         None => ("0.0.0.0", info),
         Some((ip, rest)) => {
@@ -38,6 +59,107 @@ pub fn parse_listen_addr(info: &str) -> Result<(String, String), CoreError> {
     }
 
     Ok((format!("{ip}:{port}"), format!("0.0.0.0:{port}")))
+}
+
+/// Normalizes a local bind specification (`"8080"`, `"0"`, `"127.0.0.1:0"`, `"[::1]:8080"`, or `"::1:8080"`).
+/// Port `0` is permitted for OS-assigned ephemeral bindings.
+pub fn normalize_bind_addr(spec: &str) -> Result<String, CoreError> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(CoreError::InvalidBindAddr);
+    }
+    if let Some(rest) = spec.strip_prefix('[') {
+        let (host, port_part) = rest.split_once(']').ok_or(CoreError::InvalidBindAddr)?;
+        if host.is_empty() {
+            return Err(CoreError::InvalidBindAddr);
+        }
+        let port_str = port_part
+            .strip_prefix(':')
+            .ok_or(CoreError::InvalidBindAddr)?;
+        let port: u16 = port_str.parse().map_err(|_| CoreError::InvalidBindAddr)?;
+        return Ok(format!("[{host}]:{port}"));
+    }
+    if let Some((host, port_str)) = spec.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(CoreError::InvalidBindAddr);
+        }
+        let port: u16 = port_str.parse().map_err(|_| CoreError::InvalidBindAddr)?;
+        if host.contains(':') {
+            return Ok(format!("[{host}]:{port}"));
+        }
+        Ok(format!("{host}:{port}"))
+    } else {
+        let port: u16 = spec.parse().map_err(|_| CoreError::InvalidBindAddr)?;
+        Ok(format!("0.0.0.0:{port}"))
+    }
+}
+
+/// Expands a bare port (`"8080"`) into `"0.0.0.0:8080"` while leaving `"host:port"` / `"[::1]:8080"` intact.
+pub fn expand_bind_spec(spec: &str) -> String {
+    let trimmed = spec.trim();
+    normalize_bind_addr(trimmed).unwrap_or_else(|_| {
+        if trimmed.contains(':') {
+            trimmed.to_string()
+        } else {
+            format!("0.0.0.0:{trimmed}")
+        }
+    })
+}
+
+/// Extracts the bare host portion from `"host:port"`, `"[::1]:8080"`, `"[::1]"`, or `"host"`.
+pub fn extract_host(addr: &str) -> String {
+    let addr = addr.trim();
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host.to_string();
+        }
+    }
+    addr.rsplit_once(':')
+        .map(|(h, _)| h.to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| addr.to_string())
+}
+
+/// Resolves the canonical TLS SNI / WebSocket Host domain from an explicit `--domain` override
+/// or an active `--connect` address, defaulting to `"localhost"`.
+pub fn resolve_tls_domain(explicit_domain: &str, connect_addr: Option<&str>) -> String {
+    if !explicit_domain.is_empty() {
+        return explicit_domain.to_string();
+    }
+    if let Some(addr) = connect_addr.filter(|s| !s.is_empty()) {
+        let host = extract_host(addr);
+        if !host.is_empty() {
+            return host;
+        }
+    }
+    "localhost".to_string()
+}
+
+/// Canonical lookup key for a port specification (`"8080"`, `"0.0.0.0:8080"`, `"[::]:8080"` -> `"8080"`).
+pub fn port_key(spec: &str) -> String {
+    let raw = spec
+        .trim()
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .unwrap_or_else(|| spec.trim());
+    match raw.parse::<u16>() {
+        Ok(n) => n.to_string(),
+        Err(_) => raw.to_string(),
+    }
+}
+
+/// Validates that `spec` carries a non-zero TCP port (`1..=65535`).
+pub fn validate_nonzero_port_spec(spec: &str) -> Result<u16, CoreError> {
+    let raw = spec
+        .trim()
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .unwrap_or_else(|| spec.trim());
+    let port: u16 = raw.parse().map_err(|_| CoreError::InvalidPort)?;
+    if port == 0 {
+        return Err(CoreError::InvalidPort);
+    }
+    Ok(port)
 }
 
 pub fn is_ipv4_literal(host: &str) -> bool {
@@ -195,9 +317,35 @@ mod tests {
             parse_listen_addr("127.0.0.1:8080").unwrap(),
             ("127.0.0.1:8080".into(), "0.0.0.0:8080".into())
         );
+        assert_eq!(
+            parse_listen_addr("[::1]:8080").unwrap(),
+            ("[::1]:8080".into(), "[::]:8080".into())
+        );
         assert!(parse_listen_addr("0").is_err());
         assert!(parse_listen_addr("70000").is_err());
         assert!(parse_listen_addr(":8080").is_err());
+        assert!(parse_listen_addr("[]:8080").is_err());
+    }
+
+    #[test]
+    fn canonical_bind_host_and_port_helpers() {
+        assert_eq!(normalize_bind_addr("0").unwrap(), "0.0.0.0:0");
+        assert_eq!(normalize_bind_addr("127.0.0.1:0").unwrap(), "127.0.0.1:0");
+        assert_eq!(normalize_bind_addr("[::1]:9000").unwrap(), "[::1]:9000");
+        assert_eq!(normalize_bind_addr("::1:9000").unwrap(), "[::1]:9000");
+        assert!(normalize_bind_addr("").is_err());
+        assert!(normalize_bind_addr(":9000").is_err());
+
+        assert_eq!(extract_host("10.0.0.1:8443"), "10.0.0.1");
+        assert_eq!(extract_host("[2001:db8::1]:8443"), "2001:db8::1");
+        assert_eq!(resolve_tls_domain("", Some("[::1]:8443")), "::1");
+        assert_eq!(resolve_tls_domain("custom.sni", Some("10.0.0.1:80")), "custom.sni");
+        assert_eq!(resolve_tls_domain("", None), "localhost");
+
+        assert_eq!(port_key("0.0.0.0:08080"), "8080");
+        assert_eq!(port_key("[::]:9090"), "9090");
+        assert_eq!(validate_nonzero_port_spec("127.0.0.1:443").unwrap(), 443);
+        assert!(validate_nonzero_port_spec("0").is_err());
     }
 
     #[test]

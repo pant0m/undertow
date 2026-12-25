@@ -5,9 +5,11 @@ use std::time::Duration;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 use undertow_crypto::{derive_preauth_token, PREAUTH_TOKEN_LEN};
+
+use crate::preauth::ct_eq_token;
 
 pub const REUSE_PREAUTH_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
 pub const FALLBACK_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -107,27 +109,51 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let expected = derive_preauth_token(secret);
-    let mut buf = vec![0u8; PREAUTH_TOKEN_LEN];
-    match timeout(REUSE_PREAUTH_PEEK_TIMEOUT, stream.read(&mut buf)).await {
-        Ok(Ok(0)) => PreauthPeekOutcome::Closed,
-        Err(_) => PreauthPeekOutcome::Fallback {
-            stream,
-            prefix: Vec::new(),
-        },
-        Ok(Ok(n)) => {
-            if n == PREAUTH_TOKEN_LEN && buf[..PREAUTH_TOKEN_LEN] == expected {
-                if stream.write_all(&expected).await.is_err() {
-                    return PreauthPeekOutcome::Closed;
-                }
-                PreauthPeekOutcome::Matched(stream)
-            } else {
-                PreauthPeekOutcome::Fallback {
-                    stream,
-                    prefix: buf[..n].to_vec(),
+    let mut buf = [0u8; PREAUTH_TOKEN_LEN];
+    let mut read_total = 0usize;
+    let deadline = Instant::now() + REUSE_PREAUTH_PEEK_TIMEOUT;
+
+    while read_total < PREAUTH_TOKEN_LEN {
+        match timeout_at(deadline, stream.read(&mut buf[read_total..])).await {
+            Ok(Ok(0)) => {
+                return if read_total == 0 {
+                    PreauthPeekOutcome::Closed
+                } else {
+                    PreauthPeekOutcome::Fallback {
+                        stream,
+                        prefix: buf[..read_total].to_vec(),
+                    }
+                };
+            }
+            Ok(Ok(n)) => {
+                read_total += n;
+                if buf[..read_total] != expected[..read_total] {
+                    return PreauthPeekOutcome::Fallback {
+                        stream,
+                        prefix: buf[..read_total].to_vec(),
+                    };
                 }
             }
+            Ok(Err(_)) => return PreauthPeekOutcome::Closed,
+            Err(_) => {
+                return PreauthPeekOutcome::Fallback {
+                    stream,
+                    prefix: buf[..read_total].to_vec(),
+                };
+            }
         }
-        Ok(Err(_)) => PreauthPeekOutcome::Closed,
+    }
+
+    if ct_eq_token(&buf, &expected) {
+        if stream.write_all(&expected).await.is_err() || stream.flush().await.is_err() {
+            return PreauthPeekOutcome::Closed;
+        }
+        PreauthPeekOutcome::Matched(stream)
+    } else {
+        PreauthPeekOutcome::Fallback {
+            stream,
+            prefix: buf.to_vec(),
+        }
     }
 }
 
@@ -211,5 +237,28 @@ mod tests {
         drop(client);
         backend_task.await.unwrap();
         proxy_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn preauth_peek_reassembles_fragmented_token() {
+        let (mut client, server_side) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            matches!(
+                peek_or_proxy_preauth(server_side, "frag-secret").await,
+                PreauthPeekOutcome::Matched(_)
+            )
+        });
+
+        let token = derive_preauth_token("frag-secret");
+        for chunk in [&token[..1], &token[1..8], &token[8..16]] {
+            client.write_all(chunk).await.unwrap();
+            client.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut echoed = [0u8; PREAUTH_TOKEN_LEN];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, token);
+        assert!(server_task.await.unwrap());
     }
 }

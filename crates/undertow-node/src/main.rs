@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use undertow_core::normalize_cli_flags;
+use undertow_core::{normalize_cli_flags, resolve_tls_domain};
 use undertow_node::{spawn_node, NodeConfig, NodeMode};
 use undertow_transport::endpoint::{EndpointConfig, UpstreamProxy, WireMode};
 
@@ -75,33 +75,6 @@ struct NodeArgs {
     memo: String,
 }
 
-fn proxy_from_args(socks: &str, user: &str, pass: &str, http: &str) -> UpstreamProxy {
-    if !socks.is_empty() {
-        UpstreamProxy::Socks5 {
-            proxy_addr: socks.to_string(),
-            username: user.to_string(),
-            password: pass.to_string(),
-        }
-    } else if !http.is_empty() {
-        UpstreamProxy::HttpConnect {
-            proxy_addr: http.to_string(),
-        }
-    } else {
-        UpstreamProxy::Direct
-    }
-}
-
-fn host_from_addr(addr: &str) -> String {
-    if let Some(rest) = addr.strip_prefix('[') {
-        if let Some((h, _)) = rest.split_once(']') {
-            return h.to_string();
-        }
-    }
-    addr.rsplit_once(':')
-        .map(|(h, _)| h.to_string())
-        .unwrap_or_else(|| addr.to_string())
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -135,14 +108,8 @@ async fn main() -> Result<()> {
         ),
     };
 
-    let domain = if !args.domain.is_empty() {
-        args.domain.clone()
-    } else if let Some(c) = &args.connect {
-        host_from_addr(c)
-    } else {
-        "localhost".to_string()
-    };
-    let proxy = proxy_from_args(
+    let domain = resolve_tls_domain(&args.domain, args.connect.as_deref());
+    let proxy = UpstreamProxy::from_cli_options(
         &args.socks5_proxy,
         &args.socks5_proxyu,
         &args.socks5_proxyp,

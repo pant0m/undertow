@@ -5,34 +5,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
-use undertow_core::wait_closed;
+use undertow_core::{expand_bind_spec, port_key, wait_closed};
 use undertow_protocol::Message;
 
 use crate::context::{BackwardListenerEntry, NodeContext};
 
 const READ_BUF_SIZE: usize = 20_480;
 const SEQ_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Canonical key for a port spec (`"8080"`, `"0.0.0.0:8080"` map to `"8080"`).
-pub fn port_key(rport: &str) -> String {
-    let raw = if let Some((_, p)) = rport.rsplit_once(':') {
-        p
-    } else {
-        rport
-    };
-    match raw.parse::<u16>() {
-        Ok(n) => n.to_string(),
-        Err(_) => raw.to_string(),
-    }
-}
-
-fn bind_spec(rport: &str) -> String {
-    if rport.contains(':') {
-        rport.to_string()
-    } else {
-        format!("0.0.0.0:{rport}")
-    }
-}
 
 pub async fn handle_backward_test(ctx: Arc<NodeContext>, lport: String, rport: String) {
     let key = port_key(&rport);
@@ -45,7 +24,7 @@ pub async fn handle_backward_test(ctx: Arc<NodeContext>, lport: String, rport: S
         tokio::task::yield_now().await;
     }
 
-    let listener = match TcpListener::bind(&bind_spec(&rport)).await {
+    let listener = match TcpListener::bind(&expand_bind_spec(&rport)).await {
         Ok(l) => l,
         Err(_) => {
             let _ = ctx

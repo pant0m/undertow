@@ -3,6 +3,7 @@ name = "undertow-transport"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 base64.workspace = true
@@ -21,4 +22,4 @@ undertow-protocol.workspace = true
 
 [dev-dependencies]
 hex.workspace = true
-rand10 = { package = "rand", version = "0.10", features = ["thread_rng"] }
+rand10.workspace = true

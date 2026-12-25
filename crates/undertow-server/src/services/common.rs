@@ -316,27 +316,8 @@ pub fn spawn_managed_listener(
 
 /// Normalizes a local listener spec like `"8080"` or `"127.0.0.1:8080"` (port 0 allowed for ephemeral binds).
 pub fn normalize_local_bind(spec: &str) -> anyhow::Result<String> {
-    let spec = spec.trim();
-    anyhow::ensure!(!spec.is_empty(), "listen address cannot be empty");
-    if let Some(rest) = spec.strip_prefix('[') {
-        if let Some((host, port)) = rest.split_once(']') {
-            let p = port.trim_start_matches(':').parse::<u16>()?;
-            return Ok(format!("[{host}]:{p}"));
-        }
-    }
-    if let Some((host, port_str)) = spec.rsplit_once(':') {
-        if host.contains(':') {
-            // Bare IPv6 without brackets -> wrap
-            let p: u16 = port_str.parse()?;
-            return Ok(format!("[{host}]:{p}"));
-        }
-        let p: u16 = port_str.parse()?;
-        anyhow::ensure!(!host.is_empty(), "bind host cannot be empty");
-        Ok(format!("{host}:{p}"))
-    } else {
-        let p: u16 = spec.parse()?;
-        Ok(format!("0.0.0.0:{p}"))
-    }
+    undertow_core::normalize_bind_addr(spec)
+        .map_err(|_| anyhow::anyhow!("invalid local bind address {spec:?}"))
 }
 
 /// Normalizes target `ip:port` (or bare port).
