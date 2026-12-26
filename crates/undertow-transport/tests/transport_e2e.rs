@@ -61,7 +61,7 @@ async fn tls_preauth_and_concurrent_framed_channel_roundtrip() {
             let hdr = Header::new(CONTROLLER_UUID, node_uuid, msg_type::FORWARD_DATA, "").unwrap();
             let msg = Message::ForwardData {
                 seq,
-                data: vec![seq as u8; 512],
+                data: bytes::Bytes::from(vec![seq as u8; 512]),
             };
             tx.send_message(hdr, &msg).await.unwrap();
         }));

@@ -88,10 +88,14 @@ async fn run_forward_stream(
                 match res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if ctx.send_to_controller(&Message::ForwardData {
-                            seq,
-                            data: buf[..n].to_vec(),
-                        }).await.is_err() {
+                        if ctx
+                            .send_to_controller(&Message::ForwardData {
+                                seq,
+                                data: bytes::Bytes::copy_from_slice(&buf[..n]),
+                            })
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }

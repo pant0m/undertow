@@ -1,158 +1,30 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+mod registry;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use undertow_core::file_transfer::{
-    create_destination, open_source, read_chunk, report, SliceWriter,
+    commit_empty_destination, hash_and_advance_prefix, inspect_partial_for_resume, open_source,
+    open_staging_destination, read_chunk, report, rewind_source, SliceWriter,
 };
-use undertow_core::{FileProgress, ProgressCallback};
-use undertow_protocol::Message;
+use undertow_core::{compute_slice_count, FileProgress, ProgressCallback, FILE_SLICE_SIZE};
+use undertow_protocol::{Message, FILE_RESUME_FORCE_FRESH};
 
 use crate::app::ControllerInner;
-use crate::services::common::AckKind;
+
+use registry::{DownloadMapGuard, DownloadStatus, UploadSlotGuard};
+pub(crate) use registry::{DownloadSession, ServerFileRegistry, UploadStatReply};
 
 const UPLOAD_START_TIMEOUT: Duration = Duration::from_secs(30);
+const UPLOAD_COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
 const DOWNLOAD_STAT_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_SLICE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DOWNLOAD_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(60);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DownloadStatus {
-    WaitingStat,
-    Started,
-    Completed(u64),
-    Failed(String),
-}
-
-pub(crate) struct DownloadSession {
-    local_path: String,
-    status_tx: watch::Sender<DownloadStatus>,
-    data_tx: mpsc::Sender<Vec<u8>>,
-    rx_slot: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
-    progress_cb: Option<ProgressCallback>,
-}
-
-impl DownloadSession {
-    fn set_status(&self, status: DownloadStatus) {
-        self.status_tx.send_replace(status);
-    }
-}
-
-/// Encapsulates controller-side concurrent upload guards and active download sessions.
-#[derive(Default)]
-pub(crate) struct ServerFileRegistry {
-    upload_inflight: Mutex<HashMap<String, u64>>,
-    downloads: Mutex<HashMap<String, Arc<DownloadSession>>>,
-}
-
-impl ServerFileRegistry {
-    fn claim_upload(&self, node_uuid: &str, token: u64) -> anyhow::Result<()> {
-        let mut inflight = self.upload_inflight.lock().unwrap();
-        anyhow::ensure!(
-            !inflight.contains_key(node_uuid),
-            "an upload is already in progress on node {node_uuid}"
-        );
-        inflight.insert(node_uuid.to_string(), token);
-        Ok(())
-    }
-
-    fn release_upload_if_token(&self, node_uuid: &str, token: u64) {
-        let mut map = self.upload_inflight.lock().unwrap();
-        if map.get(node_uuid) == Some(&token) {
-            map.remove(node_uuid);
-        }
-    }
-
-    fn remove_upload(&self, node_uuid: &str) {
-        self.upload_inflight.lock().unwrap().remove(node_uuid);
-    }
-
-    fn clear_uploads(&self) {
-        self.upload_inflight.lock().unwrap().clear();
-    }
-
-    fn insert_download(
-        &self,
-        node_uuid: &str,
-        session: Arc<DownloadSession>,
-    ) -> anyhow::Result<()> {
-        let mut map = self.downloads.lock().unwrap();
-        anyhow::ensure!(
-            !map.contains_key(node_uuid),
-            "a download is already in progress on node {node_uuid}"
-        );
-        map.insert(node_uuid.to_string(), session);
-        Ok(())
-    }
-
-    fn get_download(&self, node_uuid: &str) -> Option<Arc<DownloadSession>> {
-        self.downloads.lock().unwrap().get(node_uuid).cloned()
-    }
-
-    fn remove_download(&self, node_uuid: &str) -> Option<Arc<DownloadSession>> {
-        self.downloads.lock().unwrap().remove(node_uuid)
-    }
-
-    fn remove_download_if_same(&self, node_uuid: &str, session: &Arc<DownloadSession>) {
-        let mut map = self.downloads.lock().unwrap();
-        if map
-            .get(node_uuid)
-            .is_some_and(|cur| Arc::ptr_eq(cur, session))
-        {
-            map.remove(node_uuid);
-        }
-    }
-
-    fn download_keys(&self) -> Vec<String> {
-        self.downloads.lock().unwrap().keys().cloned().collect()
-    }
-}
-
-struct UploadSlotGuard {
-    inner: Arc<ControllerInner>,
-    node_uuid: String,
-    token: u64,
-}
-
-impl Drop for UploadSlotGuard {
-    fn drop(&mut self) {
-        self.inner
-            .files
-            .release_upload_if_token(&self.node_uuid, self.token);
-    }
-}
-
-struct DownloadMapGuard {
-    inner: Arc<ControllerInner>,
-    node_uuid: String,
-    session: Arc<DownloadSession>,
-}
-
-impl Drop for DownloadMapGuard {
-    fn drop(&mut self) {
-        let was_incomplete = !matches!(
-            *self.session.status_tx.borrow(),
-            DownloadStatus::Completed(_)
-        );
-        self.inner
-            .files
-            .remove_download_if_same(&self.node_uuid, &self.session);
-        if was_incomplete {
-            let inner = self.inner.clone();
-            let node_uuid = self.node_uuid.clone();
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(async move {
-                    let _ = inner
-                        .send_to_node(&node_uuid, &Message::FileErr { error: 1 })
-                        .await;
-                });
-            }
-        }
-    }
-}
 
 async fn wait_status<F>(rx: &mut watch::Receiver<DownloadStatus>, pred: F) -> DownloadStatus
 where
@@ -167,6 +39,42 @@ where
         }
         if rx.changed().await.is_err() {
             return rx.borrow().clone();
+        }
+    }
+}
+
+async fn request_upload_stat(
+    inner: &Arc<ControllerInner>,
+    node_uuid: &str,
+    remote_path: &str,
+    file_size: u64,
+    slice_num: u64,
+    resume_offset: u64,
+) -> anyhow::Result<UploadStatReply> {
+    let stat_rx = inner.files.register_upload_stat(node_uuid);
+    if let Err(e) = inner
+        .send_to_node(
+            node_uuid,
+            &Message::FileStatReq {
+                filename: remote_path.to_string(),
+                file_size,
+                slice_num,
+                resume_offset,
+            },
+        )
+        .await
+    {
+        inner.files.cancel_upload_stat(node_uuid);
+        return Err(e).context("failed to send FILESTATREQ to node");
+    }
+
+    match timeout(UPLOAD_START_TIMEOUT, stat_rx).await {
+        Ok(Ok(reply)) if reply.ok => Ok(reply),
+        _ => {
+            inner.files.cancel_upload_stat(node_uuid);
+            anyhow::bail!(
+                "unable to create remote file {remote_path} on node {node_uuid} (FILESTATRES not ok)"
+            );
         }
     }
 }
@@ -196,34 +104,73 @@ pub(crate) async fn upload_file(
         }
     };
 
-    let res_rx = inner.acks.register(AckKind::UploadStat, node_uuid);
-    if let Err(e) = inner
-        .send_to_node(
-            node_uuid,
-            &Message::FileStatReq {
-                filename: remote_path.to_string(),
-                file_size: src.file_size,
-                slice_num: src.slice_count,
-            },
-        )
-        .await
+    let reply = match request_upload_stat(
+        inner,
+        node_uuid,
+        remote_path,
+        src.file_size,
+        src.slice_count,
+        0,
+    )
+    .await
     {
-        inner
-            .acks
-            .cancel_ticket(AckKind::UploadStat, node_uuid, res_rx);
-        report(&cb, FileProgress::Failed);
-        return Err(e).context("failed to send FILESTATREQ to node");
-    }
+        Ok(r) => r,
+        Err(e) => {
+            report(&cb, FileProgress::Failed);
+            return Err(e);
+        }
+    };
 
-    if !inner
-        .acks
-        .await_ack(AckKind::UploadStat, node_uuid, res_rx, UPLOAD_START_TIMEOUT)
-        .await
-    {
-        report(&cb, FileProgress::Failed);
-        anyhow::bail!(
-            "unable to create remote file {remote_path} on node {node_uuid} (FILESTATRES not ok)"
-        );
+    let mut start_offset = 0u64;
+    if reply.resume_offset > 0 {
+        let valid_bounds =
+            reply.resume_offset < src.file_size && reply.resume_offset % FILE_SLICE_SIZE == 0;
+        let mut matched = false;
+        if valid_bounds {
+            if let Some(remote_hash) = reply.resume_sha256 {
+                if let Ok(local_hash) =
+                    hash_and_advance_prefix(&mut src.file, reply.resume_offset).await
+                {
+                    matched = local_hash == remote_hash;
+                }
+            }
+        }
+        if matched {
+            start_offset = reply.resume_offset;
+        } else {
+            // Remote `.undertow.part` belonged to an older/modified source file (or invalid offset):
+            // cancel the partial slot and transparently start a fresh overwrite from byte 0.
+            let _ = inner
+                .send_to_node(node_uuid, &Message::FileErr { error: 1 })
+                .await;
+            if let Err(e) = rewind_source(&mut src.file).await {
+                report(&cb, FileProgress::Failed);
+                return Err(e).context("failed to rewind local file after resume hash mismatch");
+            }
+            let fresh = match request_upload_stat(
+                inner,
+                node_uuid,
+                remote_path,
+                src.file_size,
+                src.slice_count,
+                FILE_RESUME_FORCE_FRESH,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    report(&cb, FileProgress::Failed);
+                    return Err(e);
+                }
+            };
+            if fresh.resume_offset != 0 {
+                let _ = inner
+                    .send_to_node(node_uuid, &Message::FileErr { error: 1 })
+                    .await;
+                report(&cb, FileProgress::Failed);
+                anyhow::bail!("node refused fresh upload reset after resume mismatch");
+            }
+        }
     }
 
     report(
@@ -232,13 +179,31 @@ pub(crate) async fn upload_file(
             total_bytes: src.file_size,
         },
     );
+    if start_offset > 0 {
+        report(
+            &cb,
+            FileProgress::Bytes {
+                delta: start_offset,
+                done: start_offset,
+                total: src.file_size,
+            },
+        );
+    }
 
-    let mut done: u64 = 0;
-    for _ in 0..src.slice_count {
+    let remaining_slices = compute_slice_count(src.file_size - start_offset);
+    let commit_rx = if remaining_slices > 0 {
+        Some(inner.files.register_upload_stat(node_uuid))
+    } else {
+        None
+    };
+
+    let mut done: u64 = start_offset;
+    for _ in 0..remaining_slices {
         let chunk = match read_chunk(&mut src.file).await {
             Ok(c) if !c.is_empty() => c,
             Ok(_) => break,
             Err(e) => {
+                inner.files.cancel_upload_stat(node_uuid);
                 let _ = inner
                     .send_to_node(node_uuid, &Message::FileErr { error: 1 })
                     .await;
@@ -251,6 +216,7 @@ pub(crate) async fn upload_file(
             .send_to_node(node_uuid, &Message::FileData { data: chunk })
             .await
         {
+            inner.files.cancel_upload_stat(node_uuid);
             report(&cb, FileProgress::Failed);
             return Err(e).context("tunnel link dropped during file upload");
         }
@@ -267,12 +233,13 @@ pub(crate) async fn upload_file(
     }
 
     if done != src.file_size {
+        inner.files.cancel_upload_stat(node_uuid);
         let _ = inner
             .send_to_node(node_uuid, &Message::FileErr { error: 1 })
             .await;
         report(&cb, FileProgress::Failed);
         anyhow::bail!(
-            "local source file size changed during upload (expected {} bytes, read {done} bytes)",
+            "local source file size changed during upload (expected {} bytes, transferred {done} bytes)",
             src.file_size
         );
     }
@@ -281,6 +248,22 @@ pub(crate) async fn upload_file(
         tx.flush()
             .await
             .context("tunnel writer flush failed after uploading all slices")?;
+    }
+    if let Some(rx) = commit_rx {
+        match timeout(UPLOAD_COMMIT_TIMEOUT, rx).await {
+            Ok(Ok(ack)) if ack.ok => {}
+            Ok(Ok(_)) => {
+                report(&cb, FileProgress::Failed);
+                anyhow::bail!("remote node failed to flush/commit uploaded file {remote_path}");
+            }
+            _ => {
+                inner.files.cancel_upload_stat(node_uuid);
+                report(&cb, FileProgress::Failed);
+                anyhow::bail!(
+                    "timed out or disconnected waiting for remote commit ACK on {remote_path}"
+                );
+            }
+        }
     }
     report(
         &cb,
@@ -300,15 +283,22 @@ pub(crate) async fn download_file(
 ) -> anyhow::Result<u64> {
     inner.ensure_node_online(node_uuid)?;
 
-    let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (cand_offset, cand_hash) =
+        match inspect_partial_for_resume(Path::new(local_path), None).await {
+            Some((off, h)) => (off, Some(h)),
+            None => (0, None),
+        };
+
+    let (data_tx, data_rx) = mpsc::channel::<Bytes>(512);
     let (status_tx, mut status_rx) = watch::channel(DownloadStatus::WaitingStat);
-    let session = Arc::new(DownloadSession {
-        local_path: local_path.to_string(),
+    let session = Arc::new(DownloadSession::new(
+        local_path.to_string(),
+        cand_offset,
         status_tx,
         data_tx,
-        rx_slot: Mutex::new(Some(data_rx)),
-        progress_cb: cb,
-    });
+        data_rx,
+        cb,
+    ));
 
     inner.files.insert_download(node_uuid, session.clone())?;
     let _guard = DownloadMapGuard {
@@ -323,6 +313,8 @@ pub(crate) async fn download_file(
             &Message::FileDownReq {
                 file_path: remote_path.to_string(),
                 filename: local_path.to_string(),
+                resume_offset: cand_offset,
+                resume_sha256: cand_hash,
             },
         )
         .await
@@ -362,30 +354,118 @@ pub(crate) async fn handle_download_stat_req(
     _filename: String,
     file_size: u64,
     slice_num: u64,
+    resume_offset: u64,
 ) {
     let Some(session) = inner.files.get_download(&node_uuid) else {
         let _ = inner
-            .send_to_node(&node_uuid, &Message::FileStatRes { ok: 0 })
+            .send_to_node(
+                &node_uuid,
+                &Message::FileStatRes {
+                    ok: 0,
+                    resume_offset: 0,
+                    resume_sha256: None,
+                },
+            )
             .await;
         return;
     };
 
-    let file = match create_destination(&session.local_path).await {
-        Ok(f) => f,
-        Err(e) => {
+    // Enforce zero-trust validation on `resume_offset` reported by the remote node.
+    let valid_resume = if resume_offset == 0 {
+        compute_slice_count(file_size) == slice_num
+    } else {
+        resume_offset == session.requested_resume_offset
+            && resume_offset < file_size
+            && compute_slice_count(file_size - resume_offset) == slice_num
+    };
+    if !valid_resume {
+        session.set_status(DownloadStatus::Failed(
+            "remote node returned invalid file slice count or unrequested resume offset".into(),
+        ));
+        let _ = inner
+            .send_to_node(
+                &node_uuid,
+                &Message::FileStatRes {
+                    ok: 0,
+                    resume_offset: 0,
+                    resume_sha256: None,
+                },
+            )
+            .await;
+        return;
+    }
+
+    if file_size == 0 && slice_num == 0 {
+        if let Err(e) = commit_empty_destination(Path::new(&session.local_path)).await {
             session.set_status(DownloadStatus::Failed(format!(
                 "cannot create local file {}: {e}",
                 session.local_path
             )));
             let _ = inner
-                .send_to_node(&node_uuid, &Message::FileStatRes { ok: 0 })
+                .send_to_node(
+                    &node_uuid,
+                    &Message::FileStatRes {
+                        ok: 0,
+                        resume_offset: 0,
+                        resume_sha256: None,
+                    },
+                )
                 .await;
             return;
         }
-    };
+        let _ = inner
+            .send_to_node(
+                &node_uuid,
+                &Message::FileStatRes {
+                    ok: 1,
+                    resume_offset: 0,
+                    resume_sha256: None,
+                },
+            )
+            .await;
+        report(
+            &session.progress_cb,
+            FileProgress::Started { total_bytes: 0 },
+        );
+        report(
+            &session.progress_cb,
+            FileProgress::Completed { total_bytes: 0 },
+        );
+        session.set_status(DownloadStatus::Completed(0));
+        return;
+    }
+
+    let (file, part_path) =
+        match open_staging_destination(Path::new(&session.local_path), resume_offset).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                session.set_status(DownloadStatus::Failed(format!(
+                    "cannot create local staging file {}: {e}",
+                    session.local_path
+                )));
+                let _ = inner
+                    .send_to_node(
+                        &node_uuid,
+                        &Message::FileStatRes {
+                            ok: 0,
+                            resume_offset: 0,
+                            resume_sha256: None,
+                        },
+                    )
+                    .await;
+                return;
+            }
+        };
 
     if inner
-        .send_to_node(&node_uuid, &Message::FileStatRes { ok: 1 })
+        .send_to_node(
+            &node_uuid,
+            &Message::FileStatRes {
+                ok: 1,
+                resume_offset: 0,
+                resume_sha256: None,
+            },
+        )
         .await
         .is_err()
     {
@@ -395,7 +475,7 @@ pub(crate) async fn handle_download_stat_req(
         return;
     }
 
-    let Some(mut rx) = session.rx_slot.lock().unwrap().take() else {
+    let Some(mut rx) = session.take_rx() else {
         session.set_status(DownloadStatus::Failed(
             "download session already started".into(),
         ));
@@ -409,15 +489,34 @@ pub(crate) async fn handle_download_stat_req(
             total_bytes: file_size,
         },
     );
+    if resume_offset > 0 {
+        report(
+            &session.progress_cb,
+            FileProgress::Bytes {
+                delta: resume_offset,
+                done: resume_offset,
+                total: file_size,
+            },
+        );
+    }
 
+    let final_dest = PathBuf::from(&session.local_path);
     tokio::spawn(async move {
         let mut status_rx_writer = session.status_tx.subscribe();
-        let mut writer = SliceWriter::new(file, slice_num, file_size);
+        let mut writer = SliceWriter::new_staged(
+            file,
+            part_path,
+            final_dest,
+            slice_num,
+            file_size,
+            resume_offset,
+        );
         loop {
             if matches!(
                 *status_rx_writer.borrow(),
                 DownloadStatus::Completed(_) | DownloadStatus::Failed(_)
             ) {
+                writer.flush_partial().await;
                 break;
             }
             if writer.is_complete() {
@@ -446,55 +545,59 @@ pub(crate) async fn handle_download_stat_req(
                         *status_rx_writer.borrow(),
                         DownloadStatus::Completed(_) | DownloadStatus::Failed(_)
                     ) {
+                        writer.flush_partial().await;
                         break;
                     }
                     continue;
                 }
                 next = timeout(DOWNLOAD_SLICE_IDLE_TIMEOUT, rx.recv()) => match next {
-                Ok(Some(data)) => {
-                    let delta = data.len() as u64;
-                    match writer.write_slice(&data).await {
-                        Ok(_) => {
-                            report(
-                                &session.progress_cb,
-                                FileProgress::Bytes {
-                                    delta,
-                                    done: writer.bytes_written,
-                                    total: writer.file_size,
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            let _ = inner
-                                .send_to_node(&node_uuid, &Message::FileErr { error: 1 })
-                                .await;
-                            report(&session.progress_cb, FileProgress::Failed);
-                            session.set_status(DownloadStatus::Failed(format!(
-                                "local write failed: {e}"
-                            )));
-                            break;
+                    Ok(Some(data)) => {
+                        let delta = data.len() as u64;
+                        match writer.write_slice(&data).await {
+                            Ok(_) => {
+                                report(
+                                    &session.progress_cb,
+                                    FileProgress::Bytes {
+                                        delta,
+                                        done: writer.bytes_written,
+                                        total: writer.file_size,
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                writer.flush_partial().await;
+                                let _ = inner
+                                    .send_to_node(&node_uuid, &Message::FileErr { error: 1 })
+                                    .await;
+                                report(&session.progress_cb, FileProgress::Failed);
+                                session.set_status(DownloadStatus::Failed(format!(
+                                    "local write failed: {e}"
+                                )));
+                                break;
+                            }
                         }
                     }
-                }
-                Ok(None) => {
-                    report(&session.progress_cb, FileProgress::Failed);
-                    session.set_status(DownloadStatus::Failed(
-                        "file stream closed before all slices arrived".into(),
-                    ));
-                    break;
-                }
-                Err(_) => {
-                    report(&session.progress_cb, FileProgress::Failed);
-                    session.set_status(DownloadStatus::Failed("file transfer idle timeout".into()));
-                    break;
-                }
-            },
+                    Ok(None) => {
+                        writer.flush_partial().await;
+                        report(&session.progress_cb, FileProgress::Failed);
+                        session.set_status(DownloadStatus::Failed(
+                            "file stream closed before all slices arrived".into(),
+                        ));
+                        break;
+                    }
+                    Err(_) => {
+                        writer.flush_partial().await;
+                        report(&session.progress_cb, FileProgress::Failed);
+                        session.set_status(DownloadStatus::Failed("file transfer idle timeout".into()));
+                        break;
+                    }
+                },
             }
         }
     });
 }
 
-pub(crate) async fn handle_file_data(inner: &Arc<ControllerInner>, node_uuid: &str, data: Vec<u8>) {
+pub(crate) async fn handle_file_data(inner: &Arc<ControllerInner>, node_uuid: &str, data: Bytes) {
     if let Some(s) = inner.files.get_download(node_uuid) {
         if !matches!(*s.status_tx.borrow(), DownloadStatus::Started) {
             return;
@@ -512,8 +615,21 @@ pub(crate) async fn handle_file_data(inner: &Arc<ControllerInner>, node_uuid: &s
     }
 }
 
-pub(crate) fn handle_file_stat_res(inner: &Arc<ControllerInner>, node_uuid: &str, ok: u16) {
-    inner.acks.complete(AckKind::UploadStat, node_uuid, ok == 1);
+pub(crate) fn handle_file_stat_res(
+    inner: &Arc<ControllerInner>,
+    node_uuid: &str,
+    ok: u16,
+    resume_offset: u64,
+    resume_sha256: Option<[u8; 32]>,
+) {
+    inner.files.complete_upload_stat(
+        node_uuid,
+        UploadStatReply {
+            ok: ok == 1,
+            resume_offset,
+            resume_sha256,
+        },
+    );
 }
 
 pub(crate) fn fail_download_for_node(inner: &ControllerInner, node_uuid: &str, reason: &str) {
@@ -524,6 +640,14 @@ pub(crate) fn fail_download_for_node(inner: &ControllerInner, node_uuid: &str, r
 }
 
 pub(crate) fn handle_file_err(inner: &ControllerInner, node_uuid: &str) {
+    inner.files.complete_upload_stat(
+        node_uuid,
+        UploadStatReply {
+            ok: false,
+            resume_offset: 0,
+            resume_sha256: None,
+        },
+    );
     fail_download_for_node(inner, node_uuid, "received FILEERR from node");
 }
 
@@ -539,7 +663,6 @@ pub(crate) fn handle_file_down_res(inner: &ControllerInner, node_uuid: &str, ok:
 
 pub(crate) fn cleanup_files_for_node(inner: &ControllerInner, node_uuid: &str) {
     inner.files.remove_upload(node_uuid);
-    inner.acks.cancel(AckKind::UploadStat, node_uuid);
     fail_download_for_node(inner, node_uuid, "node went offline");
 }
 

@@ -145,11 +145,11 @@ async fn priority_heartbeat_bypasses_queued_bulk_data_with_hop_and_e2e_crypto() 
     let (_local_reader, sender, writer_task) =
         spawn_frame_channel_with_security(client_io, CONTROLLER_UUID, 16, client_sec);
 
-    let make_chunk = |idx: u8| -> Vec<u8> {
+    let make_chunk = |idx: u8| -> bytes::Bytes {
         let mut v = vec![idx; 32 * 1024];
         v[0] = idx;
         v[32 * 1024 - 1] = idx.wrapping_mul(3);
-        v
+        bytes::Bytes::from(v)
     };
     let file_hdr =
         Header::new(CONTROLLER_UUID, node_uuid, msg_type::FILE_DATA, TEMP_ROUTE).unwrap();

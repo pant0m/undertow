@@ -15,6 +15,8 @@ use undertow_protocol::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(feature = "quic")]
+use crate::quic_mux::{QuicMuxOut, QuicMuxStats};
 use crate::TransportError;
 
 const HOP_AAD: &[u8] = b"ut-v2-hop-frame";
@@ -73,6 +75,8 @@ enum OutboundItem {
 pub struct FrameSender {
     ctrl_tx: mpsc::Sender<Bytes>,
     tx: mpsc::Sender<OutboundItem>,
+    #[cfg(feature = "quic")]
+    quic_mux: Option<Arc<QuicMuxOut>>,
     bootstrap_key: Option<Arc<Zeroizing<[u8; AEAD_KEY_LEN]>>>,
     keyring: Option<E2eKeyring>,
     close_tx: watch::Sender<bool>,
@@ -81,6 +85,34 @@ pub struct FrameSender {
 }
 
 impl FrameSender {
+    #[cfg(feature = "quic")]
+    pub(crate) fn from_quic_mux(
+        qmux: Arc<QuicMuxOut>,
+        bootstrap_key: Option<Arc<Zeroizing<[u8; AEAD_KEY_LEN]>>>,
+        keyring: Option<E2eKeyring>,
+        close_tx: watch::Sender<bool>,
+        peer_identity_pub: Option<[u8; 32]>,
+        observer: Option<FrameObserver>,
+    ) -> Self {
+        let (ctrl_tx, _) = mpsc::channel(1);
+        let (tx, _) = mpsc::channel(1);
+        Self {
+            ctrl_tx,
+            tx,
+            quic_mux: Some(qmux),
+            bootstrap_key,
+            keyring,
+            close_tx,
+            peer_identity_pub,
+            observer,
+        }
+    }
+
+    #[cfg(feature = "quic")]
+    pub fn quic_stats(&self) -> Option<Arc<QuicMuxStats>> {
+        self.quic_mux.as_ref().map(|q| q.stats().clone())
+    }
+
     pub fn abort_writer(&self) {
         let _ = self.close_tx.send_replace(true);
     }
@@ -102,6 +134,19 @@ impl FrameSender {
         header: Header,
         message: &Message,
     ) -> Result<(), TransportError> {
+        #[cfg(feature = "quic")]
+        if let Some(qmux) = &self.quic_mux {
+            return qmux
+                .send_classified_message(
+                    header,
+                    message,
+                    self.key_ref(),
+                    self.keyring.as_ref(),
+                    self.observer.as_ref(),
+                )
+                .await;
+        }
+
         let mt = message.message_type();
         if is_priority_control_message(mt) {
             let permit = self
@@ -145,6 +190,13 @@ impl FrameSender {
         header: &Header,
         opaque_payload: &[u8],
     ) -> Result<(), TransportError> {
+        #[cfg(feature = "quic")]
+        if let Some(qmux) = &self.quic_mux {
+            return qmux
+                .send_classified_passthrough(header, opaque_payload, self.observer.as_ref())
+                .await;
+        }
+
         let mt = header.message_type;
         if is_priority_control_message(mt) {
             let permit = self
@@ -174,6 +226,11 @@ impl FrameSender {
     }
 
     pub async fn flush(&self) -> Result<(), TransportError> {
+        #[cfg(feature = "quic")]
+        if let Some(qmux) = &self.quic_mux {
+            return qmux.flush_all().await;
+        }
+
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(OutboundItem::Flush(tx))
@@ -185,6 +242,9 @@ impl FrameSender {
 
 pub struct FrameReader<R> {
     reader: R,
+    mux_rx: Option<mpsc::Receiver<Result<(Header, Bytes), TransportError>>>,
+    #[cfg(feature = "quic")]
+    quic_stats: Option<Arc<QuicMuxStats>>,
     local_uuid: String,
     bootstrap_key: Option<Arc<Zeroizing<[u8; AEAD_KEY_LEN]>>>,
     keyring: Option<E2eKeyring>,
@@ -198,6 +258,9 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     pub fn new(reader: R, local_uuid: impl Into<String>, secret: &str) -> Self {
         Self {
             reader,
+            mux_rx: None,
+            #[cfg(feature = "quic")]
+            quic_stats: None,
             local_uuid: local_uuid.into(),
             bootstrap_key: derive_bootstrap_key(secret).map(Arc::new),
             keyring: None,
@@ -206,6 +269,37 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             peer_identity_pub: None,
             observer: None,
         }
+    }
+
+    #[cfg(feature = "quic")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_quic_mux(
+        reader: R,
+        local_uuid: String,
+        bootstrap_key: Option<Arc<Zeroizing<[u8; AEAD_KEY_LEN]>>>,
+        keyring: Option<E2eKeyring>,
+        peer_identity_pub: Option<[u8; 32]>,
+        observer: Option<FrameObserver>,
+        mux_rx: mpsc::Receiver<Result<(Header, Bytes), TransportError>>,
+        quic_stats: Arc<QuicMuxStats>,
+    ) -> Self {
+        Self {
+            reader,
+            mux_rx: Some(mux_rx),
+            quic_stats: Some(quic_stats),
+            local_uuid,
+            bootstrap_key,
+            keyring,
+            hop_opener: None,
+            http_mode: false,
+            peer_identity_pub,
+            observer,
+        }
+    }
+
+    #[cfg(feature = "quic")]
+    pub fn quic_stats(&self) -> Option<Arc<QuicMuxStats>> {
+        self.quic_stats.clone()
     }
 
     pub fn with_http_mode(mut self, http_mode: bool) -> Self {
@@ -244,7 +338,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         compressed: Vec<u8>,
     ) -> Result<InboundFrame, TransportError> {
         let plain = decompress_adaptive(&compressed).map_err(ProtocolError::from)?;
-        let message = Message::decode_payload(header.message_type, &plain)?;
+        let message = Message::decode_payload_bytes(header.message_type, Bytes::from(plain))?;
         Ok(InboundFrame::Local { header, message })
     }
 
@@ -306,57 +400,43 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 
     pub async fn read_frame(&mut self) -> Result<InboundFrame, TransportError> {
         loop {
-            if self.http_mode {
-                crate::http::skip_http_header(&mut self.reader).await?;
-            }
-
             let bkey = self.key_ref().copied();
 
-            let (header, data_buf) = if let Some(opener) = self.hop_opener.as_mut() {
-                let ct_len = self.reader.read_u32().await? as usize;
-                if ct_len == 0 || ct_len > MAX_ENCRYPTED_RECORD_LEN {
-                    return Err(ProtocolError::PayloadTooLong(ct_len as u64).into());
+            let (header, data_buf) = if let Some(mux_rx) = self.mux_rx.as_mut() {
+                match mux_rx.recv().await {
+                    Some(Ok(parts)) => parts,
+                    Some(Err(e)) => return Err(e),
+                    None => {
+                        return Err(TransportError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "QUIC multi-stream channel closed",
+                        )));
+                    }
                 }
-                let mut ct_buf = vec![0u8; ct_len];
-                self.reader.read_exact(&mut ct_buf).await?;
-                let raw_frame = opener.open(HOP_AAD, &ct_buf).map_err(ProtocolError::from)?;
-                parse_wire_frame_parts(&raw_frame)?
             } else {
-                let mut sender_buf = [0u8; NODE_ID_LEN];
-                self.reader.read_exact(&mut sender_buf).await?;
-                let sender = String::from_utf8(sender_buf.to_vec()).map_err(ProtocolError::from)?;
-
-                let mut accepter_buf = [0u8; NODE_ID_LEN];
-                self.reader.read_exact(&mut accepter_buf).await?;
-                let accepter =
-                    String::from_utf8(accepter_buf.to_vec()).map_err(ProtocolError::from)?;
-
-                let message_type = self.reader.read_u16().await?;
-                let route_len = self.reader.read_u32().await? as usize;
-                if route_len > MAX_ROUTE_LEN {
-                    return Err(ProtocolError::RouteTooLong(route_len).into());
+                if self.http_mode {
+                    crate::http::skip_http_header(&mut self.reader).await?;
                 }
-
-                let mut route_buf = vec![0u8; route_len];
-                self.reader.read_exact(&mut route_buf).await?;
-                let route = String::from_utf8(route_buf).map_err(ProtocolError::from)?;
-
-                let data_len = self.reader.read_u64().await?;
-                if data_len > MAX_PAYLOAD_LEN as u64 {
-                    return Err(ProtocolError::PayloadTooLong(data_len).into());
+                if let Some(opener) = self.hop_opener.as_mut() {
+                    let ct_len = self.reader.read_u32().await? as usize;
+                    if ct_len == 0 || ct_len > MAX_ENCRYPTED_RECORD_LEN {
+                        return Err(ProtocolError::PayloadTooLong(ct_len as u64).into());
+                    }
+                    let mut ct_buf = vec![0u8; ct_len];
+                    self.reader.read_exact(&mut ct_buf).await?;
+                    let raw_frame = opener.open(HOP_AAD, &ct_buf).map_err(ProtocolError::from)?;
+                    parse_wire_frame_parts(&raw_frame)?
+                } else {
+                    match read_unsealed_wire_frame(&mut self.reader).await? {
+                        Some(parts) => parts,
+                        None => {
+                            return Err(TransportError::Io(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "peer closed frame stream",
+                            )));
+                        }
+                    }
                 }
-                let mut data_buf = vec![0u8; data_len as usize];
-                self.reader.read_exact(&mut data_buf).await?;
-
-                (
-                    Header {
-                        sender,
-                        accepter,
-                        message_type,
-                        route,
-                    },
-                    Bytes::from(data_buf),
-                )
             };
 
             let Some(frame) = self.decode_local_or_forward(header, data_buf, bkey.as_ref())? else {
@@ -613,6 +693,9 @@ where
 
     let reader = FrameReader {
         reader: read_half,
+        mux_rx: None,
+        #[cfg(feature = "quic")]
+        quic_stats: None,
         local_uuid: local_uuid.into(),
         bootstrap_key: bootstrap_key.clone(),
         keyring: keyring.clone(),
@@ -624,6 +707,8 @@ where
     let sender = FrameSender {
         ctrl_tx,
         tx,
+        #[cfg(feature = "quic")]
+        quic_mux: None,
         bootstrap_key,
         keyring,
         close_tx,
@@ -631,4 +716,49 @@ where
         observer,
     };
     (reader, sender, writer_task)
+}
+
+/// Reads one unsealed wire frame (`Header || EncryptedEnvelope`), returning `Ok(None)` strictly on
+/// a clean frame-boundary EOF (`0` bytes read for the first header byte) and `Err` on truncation.
+pub(crate) async fn read_unsealed_wire_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<(Header, Bytes)>, TransportError> {
+    let mut sender_buf = [0u8; NODE_ID_LEN];
+    let n = reader.read(&mut sender_buf[..1]).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut sender_buf[1..]).await?;
+    let sender = String::from_utf8(sender_buf.to_vec()).map_err(ProtocolError::from)?;
+
+    let mut accepter_buf = [0u8; NODE_ID_LEN];
+    reader.read_exact(&mut accepter_buf).await?;
+    let accepter = String::from_utf8(accepter_buf.to_vec()).map_err(ProtocolError::from)?;
+
+    let message_type = reader.read_u16().await?;
+    let route_len = reader.read_u32().await? as usize;
+    if route_len > MAX_ROUTE_LEN {
+        return Err(ProtocolError::RouteTooLong(route_len).into());
+    }
+
+    let mut route_buf = vec![0u8; route_len];
+    reader.read_exact(&mut route_buf).await?;
+    let route = String::from_utf8(route_buf).map_err(ProtocolError::from)?;
+
+    let data_len = reader.read_u64().await?;
+    if data_len > MAX_PAYLOAD_LEN as u64 {
+        return Err(ProtocolError::PayloadTooLong(data_len).into());
+    }
+    let mut data_buf = vec![0u8; data_len as usize];
+    reader.read_exact(&mut data_buf).await?;
+
+    Ok(Some((
+        Header {
+            sender,
+            accepter,
+            message_type,
+            route,
+        },
+        Bytes::from(data_buf),
+    )))
 }

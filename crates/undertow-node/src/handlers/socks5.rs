@@ -39,9 +39,9 @@ pub async fn handle_socks_tcp_data(ctx: Arc<NodeContext>, seq: u64, data: Bytes)
     tokio::spawn(run_socks_session(ctx, seq, data, rx));
 }
 
-pub fn handle_socks_udp_data(ctx: Arc<NodeContext>, seq: u64, data: Vec<u8>) {
+pub fn handle_socks_udp_data(ctx: Arc<NodeContext>, seq: u64, data: Bytes) {
     if let Some(tx) = ctx.socks.udp_sender(seq) {
-        let _ = tx.try_send(Bytes::from(data));
+        let _ = tx.try_send(data);
     }
 }
 
@@ -73,10 +73,13 @@ impl StepReader {
     }
 }
 
-async fn send_socks_tcp_bytes(ctx: &NodeContext, seq: u64, data: Vec<u8>) -> bool {
-    ctx.send_to_controller(&Message::SocksTcpData { seq, data })
-        .await
-        .is_ok()
+async fn send_socks_tcp_bytes(ctx: &NodeContext, seq: u64, data: impl Into<Bytes>) -> bool {
+    ctx.send_to_controller(&Message::SocksTcpData {
+        seq,
+        data: data.into(),
+    })
+    .await
+    .is_ok()
 }
 
 async fn run_socks_session(
@@ -332,10 +335,14 @@ async fn run_tcp_connect(
                 match res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if ctx.send_to_controller(&Message::SocksTcpData {
-                            seq,
-                            data: buf[..n].to_vec(),
-                        }).await.is_err() {
+                        if ctx
+                            .send_to_controller(&Message::SocksTcpData {
+                                seq,
+                                data: Bytes::copy_from_slice(&buf[..n]),
+                            })
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -466,7 +473,14 @@ async fn run_udp_associate(
                 if let Ok((n, src_addr)) = recv4 {
                     let mut packet = socks5::encode_udp_header_socket_addr(&src_addr);
                     packet.extend_from_slice(&buf_v4[..n]);
-                    if ctx.send_to_controller(&Message::SocksUdpData { seq, data: packet }).await.is_err() {
+                    if ctx
+                        .send_to_controller(&Message::SocksUdpData {
+                            seq,
+                            data: Bytes::from(packet),
+                        })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -480,7 +494,14 @@ async fn run_udp_associate(
                 if let Ok((n, src_addr)) = recv6 {
                     let mut packet = socks5::encode_udp_header_socket_addr(&src_addr);
                     packet.extend_from_slice(&buf_v6[..n]);
-                    if ctx.send_to_controller(&Message::SocksUdpData { seq, data: packet }).await.is_err() {
+                    if ctx
+                        .send_to_controller(&Message::SocksUdpData {
+                            seq,
+                            data: Bytes::from(packet),
+                        })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }

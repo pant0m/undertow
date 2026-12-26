@@ -40,6 +40,47 @@ pub fn random_bytes_32() -> Result<[u8; 32], CryptoError> {
     Ok(out)
 }
 
+/// Generates a 10-character lowercase hex node identifier backed by 40 bits of OS CSPRNG entropy.
+pub fn random_hex_id_10() -> String {
+    let mut raw = [0u8; 5];
+    if fill_random(&mut raw).is_err() {
+        static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+        let v = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        raw.copy_from_slice(&v.to_le_bytes()[..5]);
+    }
+    hex::encode(raw)
+}
+
+/// Streaming SHA-256 hasher backed by `ring::digest::SHA256` (`O(1)` memory for multi-GiB files).
+pub struct Sha256Hasher {
+    ctx: ring::digest::Context,
+}
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self {
+            ctx: ring::digest::Context::new(&ring::digest::SHA256),
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.ctx.update(data);
+    }
+
+    pub fn finish(self) -> [u8; 32] {
+        let digest = self.ctx.finish();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest.as_ref());
+        out
+    }
+}
+
 /// Constant-time byte slice equality comparison.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {

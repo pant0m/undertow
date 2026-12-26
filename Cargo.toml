@@ -27,7 +27,7 @@ unimplemented = "deny"
 undertow-crypto = { path = "crates/undertow-crypto" }
 undertow-protocol = { path = "crates/undertow-protocol" }
 undertow-core = { path = "crates/undertow-core" }
-undertow-transport = { path = "crates/undertow-transport" }
+undertow-transport = { path = "crates/undertow-transport", default-features = false }
 
 anyhow = "1.0"
 base64 = "0.22"
@@ -38,13 +38,10 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 hex = "0.4"
 indicatif = "0.17"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
-portable-pty = "0.9"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rand = "0.8"
-rand10 = { package = "rand", version = "0.10", features = ["thread_rng"] }
+rand = { version = "0.10", features = ["thread_rng"] }
 rcgen = "0.13"
 ring = "0.17"
-rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-cbc", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustyline = "14.0"
@@ -59,7 +56,6 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1.10", features = ["v4"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [profile.release]

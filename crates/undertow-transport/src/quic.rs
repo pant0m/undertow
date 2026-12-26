@@ -23,20 +23,45 @@ fn build_quic_transport_config() -> Arc<quinn::TransportConfig> {
         quinn::IdleTimeout::try_from(Duration::from_secs(60)).unwrap(),
     ));
     tc.keep_alive_interval(Some(Duration::from_secs(15)));
+    tc.max_concurrent_bidi_streams(quinn::VarInt::from_u32(64));
+    tc.max_concurrent_uni_streams(quinn::VarInt::from_u32(256));
     tc.stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
     tc.receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024));
     tc.send_window(32 * 1024 * 1024);
+    tc.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    tc.datagram_send_buffer_size(4 * 1024 * 1024);
     Arc::new(tc)
 }
 
 /// Adapts a native UDP QUIC bidirectional TLS 1.3 stream (`quinn::SendStream` + `RecvStream`)
 /// into `BoxStream` while keeping the owning `quinn::Connection` and client `Endpoint` alive.
 pub struct QuicBiStream {
-    recv: quinn::RecvStream,
-    send: quinn::SendStream,
+    recv: Option<quinn::RecvStream>,
+    send: Option<quinn::SendStream>,
     conn: Option<quinn::Connection>,
     client_endpoint: Option<quinn::Endpoint>,
     graceful_fin: bool,
+}
+
+impl QuicBiStream {
+    /// Extracts the underlying primary QUIC bi-stream, connection, and optional client endpoint
+    /// so `quic_mux` can promote the authenticated connection to full multi-stream + Datagram mode.
+    pub fn into_parts(
+        mut self,
+    ) -> (
+        quinn::RecvStream,
+        quinn::SendStream,
+        Option<quinn::Connection>,
+        Option<quinn::Endpoint>,
+    ) {
+        self.graceful_fin = false;
+        (
+            self.recv.take().expect("QuicBiStream recv present"),
+            self.send.take().expect("QuicBiStream send present"),
+            self.conn.take(),
+            self.client_endpoint.take(),
+        )
+    }
 }
 
 impl Drop for QuicBiStream {
@@ -61,7 +86,10 @@ impl AsyncRead for QuicBiStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.recv).poll_read(cx, buf)
+        match self.recv.as_mut() {
+            Some(r) => Pin::new(r).poll_read(cx, buf),
+            None => Poll::Ready(Ok(())),
+        }
     }
 }
 
@@ -71,16 +99,27 @@ impl AsyncWrite for QuicBiStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
+        match self.send.as_mut() {
+            Some(s) => AsyncWrite::poll_write(Pin::new(s), cx, buf),
+            None => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "QuicBiStream moved",
+            ))),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+        match self.send.as_mut() {
+            Some(s) => AsyncWrite::poll_flush(Pin::new(s), cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.graceful_fin = true;
-        let _ = self.send.finish();
+        if let Some(s) = self.send.as_mut() {
+            let _ = s.finish();
+        }
         let _ = cx;
         Poll::Ready(Ok(()))
     }
@@ -140,8 +179,8 @@ impl QuicListener {
             };
             return Ok((
                 QuicBiStream {
-                    recv,
-                    send,
+                    recv: Some(recv),
+                    send: Some(send),
                     conn: Some(conn),
                     client_endpoint: None,
                     graceful_fin: false,
@@ -157,11 +196,11 @@ impl QuicListener {
 }
 
 /// Dials a standalone UDP QUIC TLS 1.3 connection to `target_addr` and opens its primary bi-stream.
-pub async fn quic_connect(
+pub async fn quic_connect_bi(
     target_addr: &str,
     domain: &str,
     pin_sha256_hex: Option<&str>,
-) -> Result<BoxStream, TransportError> {
+) -> Result<QuicBiStream, TransportError> {
     let remote = resolve_socket_addr(target_addr)?;
     let bind_unspecified: SocketAddr = if remote.is_ipv6() {
         "[::]:0".parse().unwrap()
@@ -198,11 +237,20 @@ pub async fn quic_connect(
         .map_err(|_| TransportError::Timeout)?
         .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
 
-    Ok(Box::new(QuicBiStream {
-        recv,
-        send,
+    Ok(QuicBiStream {
+        recv: Some(recv),
+        send: Some(send),
         conn: Some(conn),
         client_endpoint: Some(endpoint),
         graceful_fin: false,
-    }))
+    })
+}
+
+pub async fn quic_connect(
+    target_addr: &str,
+    domain: &str,
+    pin_sha256_hex: Option<&str>,
+) -> Result<BoxStream, TransportError> {
+    let bi = quic_connect_bi(target_addr, domain, pin_sha256_hex).await?;
+    Ok(Box::new(bi))
 }

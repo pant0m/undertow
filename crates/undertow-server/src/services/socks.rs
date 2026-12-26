@@ -372,10 +372,13 @@ async fn run_udp_ass_start(inner: &Arc<ControllerInner>, seq: u64) -> anyhow::Re
                                 client_addr = Some(from);
                             }
                             if inner_for_task
-                                .send_to_node(&node_for_task, &Message::SocksUdpData {
-                                    seq,
-                                    data: buf[..n].to_vec(),
-                                })
+                                .send_to_node(
+                                    &node_for_task,
+                                    &Message::SocksUdpData {
+                                        seq,
+                                        data: Bytes::copy_from_slice(&buf[..n]),
+                                    },
+                                )
                                 .await
                                 .is_err()
                             {
@@ -421,9 +424,9 @@ async fn run_udp_ass_start(inner: &Arc<ControllerInner>, seq: u64) -> anyhow::Re
     Ok(())
 }
 
-pub(crate) fn handle_socks_udp_data(inner: &Arc<ControllerInner>, seq: u64, data: Vec<u8>) {
+pub(crate) fn handle_socks_udp_data(inner: &Arc<ControllerInner>, seq: u64, data: Bytes) {
     if let Some(tx) = inner.socks.udp_sender(seq) {
-        let _ = tx.try_send(Bytes::from(data));
+        let _ = tx.try_send(data);
     }
 }
 

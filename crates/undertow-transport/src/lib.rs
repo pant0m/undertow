@@ -4,9 +4,13 @@ pub mod http;
 pub mod listener;
 pub mod preauth;
 pub mod proxy;
+#[cfg(feature = "quic")]
 pub mod quic;
+#[cfg(feature = "quic")]
+pub mod quic_mux;
 pub mod ratelimit;
 pub mod tls;
+#[cfg(feature = "ws")]
 pub mod ws;
 
 use thiserror::Error;
@@ -18,7 +22,7 @@ pub use preauth::{
     HandshakeOutcome,
 };
 pub use undertow_crypto::{
-    constant_time_eq, derive_psk, parse_ed25519_pubkey_hex, read_private_secret,
+    constant_time_eq, derive_psk, fill_random, parse_ed25519_pubkey_hex, read_private_secret,
     validate_private_file, verify_ed25519_signature, write_private_file, DirectionalOpener,
     DirectionalSealer, E2eSessionCipher, EphemeralX25519, IdentityKeyPair, ED25519_PUBLIC_KEY_LEN,
     ED25519_SIGNATURE_LEN,
@@ -53,4 +57,6 @@ pub enum TransportError {
     WebSocketUpgrade(String),
     #[error("HTTP framing error: {0}")]
     HttpFraming(String),
+    #[error("transport feature `{0}` is disabled in this build")]
+    UnsupportedFeature(&'static str),
 }

@@ -773,7 +773,7 @@ impl TestSshServer {
     ) -> Self {
         let mut cfg = russh::server::Config::default();
         cfg.keys = vec![russh::keys::PrivateKey::random(
-            &mut rand10::rng(),
+            &mut rand::rng(),
             russh::keys::Algorithm::Ed25519,
         )
         .unwrap()];
@@ -823,8 +823,8 @@ impl Drop for TestSshServer {
 }
 
 pub fn generate_openssh_private_key_pem() -> String {
-    let key = russh::keys::PrivateKey::random(&mut rand10::rng(), russh::keys::Algorithm::Ed25519)
-        .unwrap();
+    let key =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
     key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
         .unwrap()
         .to_string()

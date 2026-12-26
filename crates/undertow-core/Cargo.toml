@@ -14,4 +14,3 @@ encoding_rs.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 undertow-protocol.workspace = true
-uuid.workspace = true

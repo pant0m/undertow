@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Instant};
@@ -198,7 +197,7 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
     // 6. File transfer: FILESTATREQ/RES (20/21), FILEDATA (22), FILEDOWNREQ/RES (24/25).
     let dir = TestDir::new(&format!("live_files_{:?}_{tls}", wire));
     let mut blob = vec![0u8; 4 * 1024 * 1024 + 333];
-    rand::thread_rng().fill_bytes(&mut blob);
+    undertow_transport::fill_random(&mut blob).unwrap();
     let src_file = dir.join("src_blob.bin");
     std::fs::write(&src_file, &blob).unwrap();
     let blob_sha = sha256_hex_bytes(&blob);
@@ -379,7 +378,7 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
     {
         let mut c = TcpStream::connect(fwd_local).await.unwrap();
         let mut msg = vec![0u8; 131_123];
-        rand::thread_rng().fill_bytes(&mut msg);
+        undertow_transport::fill_random(&mut msg).unwrap();
         c.write_all(&msg).await.unwrap();
         let mut got = vec![0u8; msg.len()];
         timeout(Duration::from_secs(15), c.read_exact(&mut got))

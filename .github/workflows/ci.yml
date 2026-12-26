@@ -22,6 +22,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Enforce workspace Clippy & forbidden unsafe
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify feature-sliced minimal node builds
+        run: |
+          cargo clippy -p undertow-transport --no-default-features -- -D warnings
+          cargo clippy -p undertow-node --no-default-features -- -D warnings
+          cargo clippy -p undertow-node --no-default-features --features quic -- -D warnings
+          cargo clippy -p undertow-node --no-default-features --features ws,file -- -D warnings
       - name: Enforce architecture boundary contracts
         run: cargo test -p undertow-server --test architecture_contracts
       - name: Build binaries

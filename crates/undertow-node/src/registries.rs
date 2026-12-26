@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(all(feature = "ssh", feature = "shell", feature = "file")),
+    allow(dead_code)
+)]
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -428,14 +433,14 @@ struct IncomingFileSlot {
     id: u64,
     slices_total: u64,
     slices_queued: Arc<AtomicU64>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<Bytes>,
     done_rx: watch::Receiver<bool>,
 }
 
 pub(crate) struct IncomingSliceClaim {
     pub slot_id: u64,
     pub is_final_slice: bool,
-    pub tx: mpsc::Sender<Vec<u8>>,
+    pub tx: mpsc::Sender<Bytes>,
     pub done_rx: watch::Receiver<bool>,
 }
 
@@ -482,9 +487,9 @@ impl NodeFileRegistry {
         &self,
         peer: String,
         slices_total: u64,
-    ) -> (u64, mpsc::Receiver<Vec<u8>>, watch::Sender<bool>) {
+    ) -> (u64, mpsc::Receiver<Bytes>, watch::Sender<bool>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(512);
+        let (tx, rx) = mpsc::channel::<Bytes>(512);
         let (done_tx, done_rx) = watch::channel(false);
         let slices_queued = Arc::new(AtomicU64::new(0));
         self.incoming.lock().unwrap().insert(

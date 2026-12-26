@@ -1,6 +1,5 @@
 use encoding_rs::GBK;
 use thiserror::Error;
-use uuid::Uuid;
 
 pub const FILE_SLICE_SIZE: u64 = 30_720;
 
@@ -14,10 +13,9 @@ pub enum CoreError {
     InvalidPort,
 }
 
-/// Generates a 10-character lowercase hex node UUID (slices chars `11..21` of a v4 UUID hex string).
+/// Generates a 10-character lowercase hex node UUID backed by OS CSPRNG entropy.
 pub fn generate_node_uuid() -> String {
-    let simple = Uuid::new_v4().simple().to_string();
-    simple[11..21].to_string()
+    undertow_protocol::random_hex_id_10()
 }
 
 /// Parses `"8080"`, `"127.0.0.1:8080"`, or `"[::1]:8080"` into `(normal_addr, wildcard_reuse_addr)`.

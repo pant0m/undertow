@@ -4,7 +4,6 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use common::*;
-use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -430,7 +429,7 @@ async fn file_transfer_zero_slices_multislice_and_error_recovery() {
 
     // 2. Non-multiple-of-slice binary file (30720*13 + 7777 bytes) upload & download.
     let mut payload = vec![0u8; 30_720 * 13 + 7_777];
-    rand::thread_rng().fill_bytes(&mut payload);
+    undertow_transport::fill_random(&mut payload).unwrap();
     let src_path = dir.join("data src.bin"); // contains space -> quoted path handling
     std::fs::write(&src_path, &payload).unwrap();
     let remote_path = dir.join("remote copy.bin").to_string_lossy().to_string();
@@ -519,7 +518,7 @@ async fn file_transfer_50mb_sha256_over_two_hops() {
 
     let size = 50 * 1024 * 1024usize; // 50 MiB
     let mut data = vec![0u8; size];
-    rand::thread_rng().fill_bytes(&mut data);
+    undertow_transport::fill_random(&mut data).unwrap();
     let src = dir.join("big50.bin");
     std::fs::write(&src, &data).unwrap();
     let expected_hash = sha256_hex_bytes(&data);
@@ -743,8 +742,8 @@ async fn large_file_concurrent_multinode_and_immediate_readback_stability() {
 
     let mut data_n1 = vec![0u8; size_n1];
     let mut data_n2 = vec![0u8; size_n2];
-    rand::thread_rng().fill_bytes(&mut data_n1);
-    rand::thread_rng().fill_bytes(&mut data_n2);
+    undertow_transport::fill_random(&mut data_n1).unwrap();
+    undertow_transport::fill_random(&mut data_n2).unwrap();
     let sha_n1 = sha256_hex_bytes(&data_n1);
     let sha_n2 = sha256_hex_bytes(&data_n2);
 

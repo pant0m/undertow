@@ -153,7 +153,7 @@ async fn run_backward_bridge(
                     Ok(n) => {
                         let msg = Message::BackwardData {
                             seq,
-                            data: buf[..n].to_vec(),
+                            data: bytes::Bytes::copy_from_slice(&buf[..n]),
                         };
                         if ctx.send_to_controller(&msg).await.is_err() {
                             break;

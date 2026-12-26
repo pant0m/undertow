@@ -8,24 +8,25 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["ws", "quic"]
+ws = ["dep:tokio-tungstenite", "dep:futures-util"]
+quic = ["dep:quinn"]
+
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, optional = true }
 hex.workspace = true
-quinn.workspace = true
+quinn = { workspace = true, optional = true }
 rcgen.workspace = true
 ring.workspace = true
-rsa.workspace = true
 rustls.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
-tokio-tungstenite.workspace = true
+tokio-tungstenite = { workspace = true, optional = true }
 undertow-crypto.workspace = true
 undertow-protocol.workspace = true
 zeroize.workspace = true
-
-[dev-dependencies]
-rand10.workspace = true

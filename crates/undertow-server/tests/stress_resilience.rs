@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -58,7 +57,7 @@ async fn one_way_bulk_stream_half_close_lossless_over_forward_backward_and_socks
 
     let size = 24 * 1024 * 1024 + 19_997; // > 24 MiB (exceeds old 5 MiB try_send cap by nearly 5x!)
     let mut payload = vec![0u8; size];
-    rand::thread_rng().fill_bytes(&mut payload);
+    undertow_transport::fill_random(&mut payload).unwrap();
     let expected_sha = sha256_hex_bytes(&payload);
     let payload = Arc::new(payload);
 
@@ -214,7 +213,7 @@ async fn high_concurrency_160_streams_plus_concurrent_large_file_over_mixed_quic
     // Prepare concurrent 32 MiB file roundtrip while 160 TCP streams + UDP packets hammer the same leaf!
     let dir = TestDir::new("stress160");
     let mut file_bytes = vec![0u8; 32 * 1024 * 1024 + 4099];
-    rand::thread_rng().fill_bytes(&mut file_bytes);
+    undertow_transport::fill_random(&mut file_bytes).unwrap();
     let file_sha = sha256_hex_bytes(&file_bytes);
     let src_path = dir.join("concurrent_32m_src.bin");
     let rem_path = dir.join("concurrent_32m_rem.bin");
@@ -361,7 +360,7 @@ async fn aborted_large_download_immediately_followed_by_second_download_has_zero
     // File B: 4 MiB + 777 bytes of random data with verified SHA-256.
     let file_b = dir.join("remote_b_4m.bin");
     let mut b_bytes = vec![0u8; 4 * 1024 * 1024 + 777];
-    rand::thread_rng().fill_bytes(&mut b_bytes);
+    undertow_transport::fill_random(&mut b_bytes).unwrap();
     let b_sha = sha256_hex_bytes(&b_bytes);
     std::fs::write(&file_b, &b_bytes).unwrap();
     drop(b_bytes);
@@ -436,7 +435,7 @@ async fn boundary_slice_sizes_and_compressible_vs_high_entropy_file_roundtrips()
 
     for &sz in boundary_sizes {
         let mut buf = vec![0u8; sz];
-        rand::thread_rng().fill_bytes(&mut buf);
+        undertow_transport::fill_random(&mut buf).unwrap();
         let want = sha256_hex_bytes(&buf);
         let src = dir.join(&format!("b_{sz}_src.bin"));
         let rem = dir.join(&format!("b_{sz}_rem.bin"));
@@ -467,7 +466,7 @@ async fn boundary_slice_sizes_and_compressible_vs_high_entropy_file_roundtrips()
     for (tag, fill_random_bytes) in [("zeros_16m", false), ("csprng_16m", true)] {
         let mut data = vec![0u8; 16 * 1024 * 1024 + 511];
         if fill_random_bytes {
-            rand::thread_rng().fill_bytes(&mut data);
+            undertow_transport::fill_random(&mut data).unwrap();
         }
         let want = sha256_hex_bytes(&data);
         let src = dir.join(&format!("{tag}_src.bin"));

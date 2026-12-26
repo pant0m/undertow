@@ -9,6 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::preauth::{validate_m1_prefix, HANDSHAKE_M1_LEN};
+#[cfg(feature = "quic")]
 use crate::quic::{QuicBiStream, QuicListener};
 
 pub const REUSE_PREAUTH_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -21,18 +22,22 @@ const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub enum TransportListener {
     Tcp(Arc<TcpListener>),
+    #[cfg(feature = "quic")]
     Quic(QuicListener),
 }
 
 pub enum AcceptedConn {
     Tcp(TcpStream, SocketAddr),
+    #[cfg(feature = "quic")]
     Quic(QuicBiStream, SocketAddr),
 }
 
 impl AcceptedConn {
     pub fn peer_addr(&self) -> SocketAddr {
         match self {
-            Self::Tcp(_, addr) | Self::Quic(_, addr) => *addr,
+            Self::Tcp(_, addr) => *addr,
+            #[cfg(feature = "quic")]
+            Self::Quic(_, addr) => *addr,
         }
     }
 }
@@ -41,6 +46,7 @@ impl TransportListener {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Tcp(l) => l.local_addr(),
+            #[cfg(feature = "quic")]
             Self::Quic(q) => Ok(q.local_addr()),
         }
     }
@@ -51,6 +57,7 @@ impl TransportListener {
                 let (tcp, addr) = l.accept().await?;
                 Ok(AcceptedConn::Tcp(tcp, addr))
             }
+            #[cfg(feature = "quic")]
             Self::Quic(q) => {
                 let (bi, addr) = q.accept().await?;
                 Ok(AcceptedConn::Quic(bi, addr))
@@ -61,6 +68,7 @@ impl TransportListener {
     pub fn as_tcp(&self) -> Option<&Arc<TcpListener>> {
         match self {
             Self::Tcp(l) => Some(l),
+            #[cfg(feature = "quic")]
             Self::Quic(_) => None,
         }
     }

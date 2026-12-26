@@ -104,7 +104,7 @@ impl StreamKind {
         }
     }
 
-    fn data_msg(self, seq: u64, data: Vec<u8>) -> Message {
+    fn data_msg(self, seq: u64, data: Bytes) -> Message {
         match self {
             Self::SocksTcp => Message::SocksTcpData { seq, data },
             Self::Forward => Message::ForwardData { seq, data },
@@ -190,7 +190,10 @@ pub async fn bridge_local_tcp(
                             Err(_) => break,
                         };
                         if tx
-                            .send_message(hdr, &kind.data_msg(seq, buf[..n].to_vec()))
+                            .send_message(
+                                hdr,
+                                &kind.data_msg(seq, Bytes::copy_from_slice(&buf[..n])),
+                            )
                             .await
                             .is_err()
                         {
@@ -222,12 +225,11 @@ pub(crate) enum AckKind {
     BackwardTest,
     BackwardStop,
     SshTunnel,
-    UploadStat,
     Shell,
     Ssh,
 }
 
-const ALL_ACK_KINDS: [AckKind; 10] = [
+const ALL_ACK_KINDS: [AckKind; 9] = [
     AckKind::Listen,
     AckKind::Connect,
     AckKind::ForwardTest,
@@ -235,7 +237,6 @@ const ALL_ACK_KINDS: [AckKind; 10] = [
     AckKind::BackwardTest,
     AckKind::BackwardStop,
     AckKind::SshTunnel,
-    AckKind::UploadStat,
     AckKind::Shell,
     AckKind::Ssh,
 ];

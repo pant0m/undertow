@@ -17,11 +17,15 @@ use crate::preauth::{
     active_handshake, passive_handshake_with_m1, HandshakeAuth, HandshakeOutcome, HANDSHAKE_M1_LEN,
 };
 use crate::proxy::{dial_via_http_connect, dial_via_socks5};
-use crate::quic::{quic_connect, QuicListener};
+#[cfg(feature = "quic")]
+use crate::quic::{quic_connect_bi, QuicBiStream, QuicListener};
+#[cfg(feature = "quic")]
+use crate::quic_mux::spawn_quic_multistream_channel;
 use crate::ratelimit::{IpRateLimiter, NonceReplayCache};
 use crate::tls::{
     build_client_tls_config, build_server_tls_config, wrap_tls_client, wrap_tls_server,
 };
+#[cfg(feature = "ws")]
 use crate::ws::{ws_client_upgrade, ws_server_upgrade};
 use crate::{BoxStream, TransportError};
 
@@ -165,17 +169,24 @@ impl EndpointConfig {
         reuse_port: bool,
     ) -> Result<TransportListener, TransportError> {
         if self.wire_mode == WireMode::Quic {
-            let ql = QuicListener::bind(
-                spec,
-                &self.domain,
-                self.tls_cert_path.as_deref(),
-                self.tls_key_path.as_deref(),
-            )?;
-            Ok(TransportListener::Quic(ql))
-        } else {
-            let tl = bind_reuse_tcp_listener(spec, reuse_port).await?;
-            Ok(TransportListener::Tcp(Arc::new(tl)))
+            #[cfg(feature = "quic")]
+            {
+                let ql = QuicListener::bind(
+                    spec,
+                    &self.domain,
+                    self.tls_cert_path.as_deref(),
+                    self.tls_key_path.as_deref(),
+                )?;
+                return Ok(TransportListener::Quic(ql));
+            }
+            #[cfg(not(feature = "quic"))]
+            {
+                let _ = (spec, reuse_port);
+                return Err(TransportError::UnsupportedFeature("quic"));
+            }
         }
+        let tl = bind_reuse_tcp_listener(spec, reuse_port).await?;
+        Ok(TransportListener::Tcp(Arc::new(tl)))
     }
 
     pub async fn connect(
@@ -194,10 +205,19 @@ impl EndpointConfig {
         let local_uuid: String = local_uuid.into();
 
         if self.wire_mode == WireMode::Quic {
-            let mut stream =
-                quic_connect(target_addr, &self.domain, self.tls_pin_sha256.as_deref()).await?;
-            let outcome = active_handshake(&mut stream, &self.secret, &self.handshake_auth).await?;
-            return Ok(self.spawn_channel_with_outcome(stream, &local_uuid, outcome));
+            #[cfg(feature = "quic")]
+            {
+                let mut bi =
+                    quic_connect_bi(target_addr, &self.domain, self.tls_pin_sha256.as_deref())
+                        .await?;
+                let outcome = active_handshake(&mut bi, &self.secret, &self.handshake_auth).await?;
+                return Ok(self.spawn_quic_channel_with_outcome(bi, &local_uuid, outcome));
+            }
+            #[cfg(not(feature = "quic"))]
+            {
+                let _ = (target_addr, local_uuid, client_tls);
+                return Err(TransportError::UnsupportedFeature("quic"));
+            }
         }
 
         let tcp = match &self.proxy {
@@ -246,10 +266,23 @@ impl EndpointConfig {
         };
 
         if self.wire_mode == WireMode::Ws {
-            ws_client_upgrade(stream, &self.domain, self.ws_path.as_deref(), &self.secret).await
-        } else {
-            Ok(stream)
+            #[cfg(feature = "ws")]
+            {
+                return ws_client_upgrade(
+                    stream,
+                    &self.domain,
+                    self.ws_path.as_deref(),
+                    &self.secret,
+                )
+                .await;
+            }
+            #[cfg(not(feature = "ws"))]
+            {
+                let _ = stream;
+                return Err(TransportError::UnsupportedFeature("ws"));
+            }
         }
+        Ok(stream)
     }
 
     pub async fn wrap_server_tcp(
@@ -274,16 +307,46 @@ impl EndpointConfig {
         };
 
         if self.wire_mode == WireMode::Ws {
-            ws_server_upgrade(
-                stream,
-                self.ws_path.as_deref(),
-                &self.secret,
-                &self.ws_replay_cache,
-            )
-            .await
-        } else {
-            Ok(stream)
+            #[cfg(feature = "ws")]
+            {
+                return ws_server_upgrade(
+                    stream,
+                    self.ws_path.as_deref(),
+                    &self.secret,
+                    &self.ws_replay_cache,
+                )
+                .await;
+            }
+            #[cfg(not(feature = "ws"))]
+            {
+                let _ = stream;
+                return Err(TransportError::UnsupportedFeature("ws"));
+            }
         }
+        Ok(stream)
+    }
+
+    #[cfg(feature = "quic")]
+    pub fn spawn_quic_channel_with_outcome(
+        &self,
+        bi: QuicBiStream,
+        local_uuid: &str,
+        outcome: HandshakeOutcome,
+    ) -> (
+        FrameReader<ReadHalf<BoxStream>>,
+        FrameSender,
+        JoinHandle<Result<(), TransportError>>,
+    ) {
+        let security = ChannelSecurity {
+            bootstrap_secret: self.secret.clone(),
+            keyring: self.e2e_keyring.clone(),
+            hop_sealer: None,
+            hop_opener: None,
+            peer_identity_pub: outcome.peer_identity_pub,
+            http_mode: false,
+            observer: self.frame_observer.clone(),
+        };
+        spawn_quic_multistream_channel(bi, local_uuid.to_string(), 128, security)
     }
 
     pub fn spawn_channel_with_outcome(
@@ -355,14 +418,26 @@ impl EndpointConfig {
         }
 
         let local_uuid: String = local_uuid.into();
-        let mut stream: BoxStream = match conn {
-            AcceptedConn::Tcp(tcp, _) => self.wrap_server_tcp(tcp, server_tls).await?,
-            AcceptedConn::Quic(bi, _) => Box::new(bi),
-        };
-        let outcome =
-            passive_handshake_with_m1(&mut stream, &self.secret, &self.handshake_auth, None)
+        match conn {
+            AcceptedConn::Tcp(tcp, _) => {
+                let mut stream = self.wrap_server_tcp(tcp, server_tls).await?;
+                let outcome = passive_handshake_with_m1(
+                    &mut stream,
+                    &self.secret,
+                    &self.handshake_auth,
+                    None,
+                )
                 .await?;
-        Ok(self.spawn_channel_with_outcome(stream, &local_uuid, outcome))
+                Ok(self.spawn_channel_with_outcome(stream, &local_uuid, outcome))
+            }
+            #[cfg(feature = "quic")]
+            AcceptedConn::Quic(mut bi, _) => {
+                let outcome =
+                    passive_handshake_with_m1(&mut bi, &self.secret, &self.handshake_auth, None)
+                        .await?;
+                Ok(self.spawn_quic_channel_with_outcome(bi, &local_uuid, outcome))
+            }
+        }
     }
 
     pub async fn accept(

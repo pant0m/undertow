@@ -275,8 +275,6 @@ async fn binary_nodes_ws_tls_and_rehost_flags_work_end_to_end() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
-    use rand::RngCore;
-
     let dir = TestDir::new("bin_ssh_tunnel_files");
     let ssh = TestSshServer::start("binsshu", "binsshp", "binkeyu").await;
     let ssh_addr = ssh.addr.to_string();
@@ -286,7 +284,7 @@ async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
 
     // Prepare a 3 MiB + 777B random file to upload & download across the sshtunnel-joined child node.
     let mut file_bytes = vec![0u8; 3 * 1024 * 1024 + 777];
-    rand::thread_rng().fill_bytes(&mut file_bytes);
+    undertow_transport::fill_random(&mut file_bytes).unwrap();
     let src_file = dir.join("ssh_tunnel_src.bin");
     std::fs::write(&src_file, &file_bytes).unwrap();
     let expected_sha = sha256_hex_bytes(&file_bytes);

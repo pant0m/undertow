@@ -226,7 +226,6 @@ impl ServerCertVerifier for PinnedOrSelfSignedVerifier {
             dss,
             &self.provider.signature_verification_algorithms,
         )
-        .or_else(|_| verify_legacy_rsa_signature(message, cert, dss.scheme, dss.signature()))
     }
 
     fn verify_tls13_signature(
@@ -241,7 +240,6 @@ impl ServerCertVerifier for PinnedOrSelfSignedVerifier {
             dss,
             &self.provider.signature_verification_algorithms,
         )
-        .or_else(|_| verify_legacy_rsa_signature(message, cert, dss.scheme, dss.signature()))
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -249,146 +247,4 @@ impl ServerCertVerifier for PinnedOrSelfSignedVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
-}
-
-fn read_tlv(buf: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    if buf.len() < 2 {
-        return None;
-    }
-    let tag = buf[0];
-    let first_len = buf[1] as usize;
-    let (content_offset, content_len) = if first_len & 0x80 == 0 {
-        (2usize, first_len)
-    } else {
-        let n = first_len & 0x7f;
-        if n == 0 || n > 4 || buf.len() < 2 + n {
-            return None;
-        }
-        let mut len = 0usize;
-        for b in &buf[2..2 + n] {
-            len = (len << 8) | (*b as usize);
-        }
-        (2 + n, len)
-    };
-    if buf.len() < content_offset + content_len {
-        return None;
-    }
-    Some((
-        tag,
-        &buf[content_offset..content_offset + content_len],
-        &buf[content_offset + content_len..],
-    ))
-}
-
-fn extract_rsa_key_from_cert(cert_der: &[u8]) -> Option<rsa::PublicKey> {
-    let (_, cert_seq, _) = read_tlv(cert_der)?;
-    let (tbs_tag, tbs, _) = read_tlv(cert_seq)?;
-    if tbs_tag != 0x30 {
-        return None;
-    }
-
-    let mut rest = tbs;
-    let mut idx = 0usize;
-    let mut spki: Option<&[u8]> = None;
-    while !rest.is_empty() {
-        let (tag, content, next) = read_tlv(rest)?;
-        if tag != 0xa0 {
-            if idx == 5 {
-                if tag != 0x30 {
-                    return None;
-                }
-                spki = Some(content);
-                break;
-            }
-            idx += 1;
-        }
-        rest = next;
-    }
-    let spki = spki?;
-    let (alg_tag, _, after_alg) = read_tlv(spki)?;
-    if alg_tag != 0x30 {
-        return None;
-    }
-    let (bs_tag, bit_string, _) = read_tlv(after_alg)?;
-    if bs_tag != 0x03 || bit_string.is_empty() || bit_string[0] != 0 {
-        return None;
-    }
-    let (rsa_tag, rsa_seq, _) = read_tlv(&bit_string[1..])?;
-    if rsa_tag != 0x30 {
-        return None;
-    }
-    let (n_tag, n_bytes, rest2) = read_tlv(rsa_seq)?;
-    let (e_tag, e_bytes, _) = read_tlv(rest2)?;
-    if n_tag != 0x02 || e_tag != 0x02 {
-        return None;
-    }
-
-    let n = rsa::BoxedUint::from_be_slice_vartime(n_bytes);
-    let e = rsa::BoxedUint::from_be_slice_vartime(e_bytes);
-    rsa::PublicKey::new_with_size_limits(n, e, 512..=8192).ok()
-}
-
-fn verify_rsa_pubkey_signature(
-    key: &rsa::PublicKey,
-    scheme: SignatureScheme,
-    message: &[u8],
-    sig_bytes: &[u8],
-) -> Result<(), RustlsError> {
-    use rsa::sha2::{Sha256, Sha384, Sha512};
-    use rsa::signature::Verifier;
-
-    macro_rules! verify_arm {
-        ($vk:ty, $st:ty) => {
-            match <$st>::try_from(sig_bytes) {
-                Ok(sig) => <$vk>::new(key.clone()).verify(message, &sig).is_ok(),
-                Err(_) => false,
-            }
-        };
-    }
-
-    let ok = match scheme {
-        SignatureScheme::RSA_PSS_SHA256 => {
-            verify_arm!(rsa::pss::VerifyingKey<Sha256>, rsa::pss::Signature)
-        }
-        SignatureScheme::RSA_PSS_SHA384 => {
-            verify_arm!(rsa::pss::VerifyingKey<Sha384>, rsa::pss::Signature)
-        }
-        SignatureScheme::RSA_PSS_SHA512 => {
-            verify_arm!(rsa::pss::VerifyingKey<Sha512>, rsa::pss::Signature)
-        }
-        SignatureScheme::RSA_PKCS1_SHA256 => verify_arm!(
-            rsa::pkcs1v15::VerifyingKey<Sha256>,
-            rsa::pkcs1v15::Signature
-        ),
-        SignatureScheme::RSA_PKCS1_SHA384 => verify_arm!(
-            rsa::pkcs1v15::VerifyingKey<Sha384>,
-            rsa::pkcs1v15::Signature
-        ),
-        SignatureScheme::RSA_PKCS1_SHA512 => verify_arm!(
-            rsa::pkcs1v15::VerifyingKey<Sha512>,
-            rsa::pkcs1v15::Signature
-        ),
-        _ => false,
-    };
-
-    if ok {
-        Ok(())
-    } else {
-        Err(RustlsError::General(
-            "RSA signature verification failed".to_string(),
-        ))
-    }
-}
-
-fn verify_legacy_rsa_signature(
-    message: &[u8],
-    cert: &CertificateDer<'_>,
-    scheme: SignatureScheme,
-    sig_bytes: &[u8],
-) -> Result<HandshakeSignatureValid, RustlsError> {
-    let key = extract_rsa_key_from_cert(cert.as_ref()).ok_or(RustlsError::InvalidCertificate(
-        rustls::CertificateError::BadEncoding,
-    ))?;
-    verify_rsa_pubkey_signature(&key, scheme, message, sig_bytes)?;
-    Ok(HandshakeSignatureValid::assertion())
 }

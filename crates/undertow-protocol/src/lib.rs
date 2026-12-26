@@ -9,6 +9,7 @@ pub mod keyring;
 pub mod socks5;
 
 pub use keyring::{always_uses_bootstrap_envelope, is_bootstrap_envelope_allowed, E2eKeyring};
+pub use undertow_crypto::{random_hex_id_10, Sha256Hasher};
 
 pub const NODE_ID_LEN: usize = 10;
 pub const FIXED_HEADER_PREFIX_LEN: usize = NODE_ID_LEN + NODE_ID_LEN + 2 + 4; // sender(10) + accepter(10) + msg_type(2) + route_len(4)
@@ -25,6 +26,9 @@ pub const TEMP_ROUTE: &str = "";
 /// Handshake greeting strings exchanged in `HI` frames (inside encrypted transport).
 pub const HI_GREETING_ACTIVE: &str = "ut-v2-hello";
 pub const HI_GREETING_PASSIVE: &str = "ut-v2-ready";
+/// Sentinel `FileStatReq::resume_offset` instructing the receiver to discard any `.undertow.part`
+/// staging file and start a fresh overwrite from byte `0` (used when prefix SHA-256 differs).
+pub const FILE_RESUME_FORCE_FRESH: u64 = u64::MAX;
 
 pub mod msg_type {
     pub const HI: u16 = 0;
@@ -292,12 +296,15 @@ pub enum Message {
         filename: String,
         file_size: u64,
         slice_num: u64,
+        resume_offset: u64,
     },
     FileStatRes {
         ok: u16,
+        resume_offset: u64,
+        resume_sha256: Option<[u8; 32]>,
     },
     FileData {
-        data: Vec<u8>,
+        data: Bytes,
     },
     FileErr {
         error: u16,
@@ -305,6 +312,8 @@ pub enum Message {
     FileDownReq {
         file_path: String,
         filename: String,
+        resume_offset: u64,
+        resume_sha256: Option<[u8; 32]>,
     },
     FileDownRes {
         ok: u16,
@@ -315,11 +324,11 @@ pub enum Message {
     },
     SocksTcpData {
         seq: u64,
-        data: Vec<u8>,
+        data: Bytes,
     },
     SocksUdpData {
         seq: u64,
-        data: Vec<u8>,
+        data: Bytes,
     },
     UdpAssStart {
         seq: u64,
@@ -348,7 +357,7 @@ pub enum Message {
     },
     ForwardData {
         seq: u64,
-        data: Vec<u8>,
+        data: Bytes,
     },
     ForwardFin {
         seq: u64,
@@ -371,7 +380,7 @@ pub enum Message {
     },
     BackwardData {
         seq: u64,
-        data: Vec<u8>,
+        data: Bytes,
     },
     BackwardFin {
         seq: u64,
@@ -585,12 +594,23 @@ impl Message {
                 filename,
                 file_size,
                 slice_num,
+                resume_offset,
             } => {
                 put_str_u32(&mut buf, filename)?;
                 buf.put_u64(*file_size);
                 buf.put_u64(*slice_num);
+                if *resume_offset != 0 {
+                    buf.put_u64(*resume_offset);
+                }
             }
-            Self::FileStatRes { ok } => buf.put_u16(*ok),
+            Self::FileStatRes {
+                ok,
+                resume_offset,
+                resume_sha256,
+            } => {
+                buf.put_u16(*ok);
+                put_optional_resume_trailer(&mut buf, *resume_offset, resume_sha256.as_ref());
+            }
             Self::FileData { data } => {
                 put_bytes_u64(&mut buf, data);
             }
@@ -598,9 +618,12 @@ impl Message {
             Self::FileDownReq {
                 file_path,
                 filename,
+                resume_offset,
+                resume_sha256,
             } => {
                 put_str_u32(&mut buf, file_path)?;
                 put_str_u32(&mut buf, filename)?;
+                put_optional_resume_trailer(&mut buf, *resume_offset, resume_sha256.as_ref());
             }
             Self::FileDownRes { ok } => buf.put_u16(*ok),
             Self::SocksStart { username, password } => {
@@ -707,8 +730,16 @@ impl Message {
         Ok(buf.to_vec())
     }
 
-    pub fn decode_payload(message_type: u16, mut src: &[u8]) -> Result<Self, ProtocolError> {
+    pub fn decode_payload(message_type: u16, src: &[u8]) -> Result<Self, ProtocolError> {
+        Self::decode_payload_bytes(message_type, Bytes::copy_from_slice(src))
+    }
+
+    /// Zero-copy decoder accepting an owned `Bytes` buffer so bulk data frames (`FileData`,
+    /// `ForwardData`, `BackwardData`, `SocksTcpData`, `SocksUdpData`) slice sub-ranges via
+    /// `Bytes::split_to` with `O(1)` reference counting and zero extra heap allocation.
+    pub fn decode_payload_bytes(message_type: u16, full: Bytes) -> Result<Self, ProtocolError> {
         use msg_type::*;
+        let mut src: &[u8] = &full;
         let msg = match message_type {
             HI => Self::Hi {
                 greeting: read_str_u16(&mut src)?,
@@ -787,24 +818,48 @@ impl Message {
             SSHTUNNEL_RES => Self::SSHTunnelRes {
                 ok: read_u16(&mut src)?,
             },
-            FILE_STAT_REQ => Self::FileStatReq {
-                filename: read_str_u32(&mut src)?,
-                file_size: read_u64(&mut src)?,
-                slice_num: read_u64(&mut src)?,
-            },
-            FILE_STAT_RES => Self::FileStatRes {
-                ok: read_u16(&mut src)?,
-            },
+            FILE_STAT_REQ => {
+                let filename = read_str_u32(&mut src)?;
+                let file_size = read_u64(&mut src)?;
+                let slice_num = read_u64(&mut src)?;
+                let resume_offset = if src.len() >= 8 {
+                    read_u64(&mut src)?
+                } else {
+                    0
+                };
+                Self::FileStatReq {
+                    filename,
+                    file_size,
+                    slice_num,
+                    resume_offset,
+                }
+            }
+            FILE_STAT_RES => {
+                let ok = read_u16(&mut src)?;
+                let (resume_offset, resume_sha256) = read_optional_resume_trailer(&mut src)?;
+                Self::FileStatRes {
+                    ok,
+                    resume_offset,
+                    resume_sha256,
+                }
+            }
             FILE_DATA => Self::FileData {
-                data: read_bytes_u64(&mut src)?,
+                data: slice_zero_copy_bytes_u64(&full, &mut src)?,
             },
             FILE_ERR => Self::FileErr {
                 error: read_u16(&mut src)?,
             },
-            FILE_DOWN_REQ => Self::FileDownReq {
-                file_path: read_str_u32(&mut src)?,
-                filename: read_str_u32(&mut src)?,
-            },
+            FILE_DOWN_REQ => {
+                let file_path = read_str_u32(&mut src)?;
+                let filename = read_str_u32(&mut src)?;
+                let (resume_offset, resume_sha256) = read_optional_resume_trailer(&mut src)?;
+                Self::FileDownReq {
+                    file_path,
+                    filename,
+                    resume_offset,
+                    resume_sha256,
+                }
+            }
             FILE_DOWN_RES => Self::FileDownRes {
                 ok: read_u16(&mut src)?,
             },
@@ -814,11 +869,11 @@ impl Message {
             },
             SOCKS_TCP_DATA => Self::SocksTcpData {
                 seq: read_u64(&mut src)?,
-                data: read_bytes_u64(&mut src)?,
+                data: slice_zero_copy_bytes_u64(&full, &mut src)?,
             },
             SOCKS_UDP_DATA => Self::SocksUdpData {
                 seq: read_u64(&mut src)?,
-                data: read_bytes_u64(&mut src)?,
+                data: slice_zero_copy_bytes_u64(&full, &mut src)?,
             },
             UDP_ASS_START => Self::UdpAssStart {
                 seq: read_u64(&mut src)?,
@@ -847,7 +902,7 @@ impl Message {
             },
             FORWARD_DATA => Self::ForwardData {
                 seq: read_u64(&mut src)?,
-                data: read_bytes_u64(&mut src)?,
+                data: slice_zero_copy_bytes_u64(&full, &mut src)?,
             },
             FORWARD_FIN => Self::ForwardFin {
                 seq: read_u64(&mut src)?,
@@ -870,7 +925,7 @@ impl Message {
             },
             BACKWARD_DATA => Self::BackwardData {
                 seq: read_u64(&mut src)?,
-                data: read_bytes_u64(&mut src)?,
+                data: slice_zero_copy_bytes_u64(&full, &mut src)?,
             },
             BACKWARD_FIN => Self::BackwardFin {
                 seq: read_u64(&mut src)?,
@@ -1141,7 +1196,7 @@ pub fn decode_frame_bytes_with_keyring(
     if header.should_decrypt_for(local_uuid) {
         let compressed = open_payload_envelope(&header, &payload, bootstrap_key, keyring)?;
         let plain = decompress_adaptive(&compressed)?;
-        let message = Message::decode_payload(header.message_type, &plain)?;
+        let message = Message::decode_payload_bytes(header.message_type, Bytes::from(plain))?;
         Ok(InboundFrame::Local { header, message })
     } else {
         Ok(InboundFrame::Forward {
@@ -1241,6 +1296,55 @@ fn read_bytes_u64(src: &mut &[u8]) -> Result<Vec<u8>, ProtocolError> {
     let out = src[..len].to_vec();
     src.advance(len);
     Ok(out)
+}
+
+fn slice_zero_copy_bytes_u64(full: &Bytes, src: &mut &[u8]) -> Result<Bytes, ProtocolError> {
+    let len_u64 = read_u64(src)?;
+    if len_u64 > MAX_PAYLOAD_LEN as u64 {
+        return Err(ProtocolError::PayloadTooLong(len_u64));
+    }
+    let len = len_u64 as usize;
+    ensure_rem(src, len)?;
+    let sub = &src[..len];
+    let out = full.slice_ref(sub);
+    src.advance(len);
+    Ok(out)
+}
+
+fn put_optional_resume_trailer(
+    dst: &mut BytesMut,
+    resume_offset: u64,
+    resume_sha256: Option<&[u8; 32]>,
+) {
+    if resume_offset == 0 && resume_sha256.is_none() {
+        return;
+    }
+    dst.put_u64(resume_offset);
+    match resume_sha256 {
+        Some(hash) => {
+            dst.put_u8(1);
+            dst.put_slice(hash);
+        }
+        None => dst.put_u8(0),
+    }
+}
+
+fn read_optional_resume_trailer(src: &mut &[u8]) -> Result<(u64, Option<[u8; 32]>), ProtocolError> {
+    if src.len() < 9 {
+        return Ok((0, None));
+    }
+    let offset = read_u64(src)?;
+    let has_hash = src[0];
+    src.advance(1);
+    if has_hash == 1 {
+        ensure_rem(src, 32)?;
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&src[..32]);
+        src.advance(32);
+        Ok((offset, Some(h)))
+    } else {
+        Ok((offset, None))
+    }
 }
 
 #[cfg(test)]
@@ -1349,15 +1453,39 @@ mod tests {
                 filename: "archive.tar.gz".into(),
                 file_size: 102400,
                 slice_num: 4,
+                resume_offset: 0,
             },
-            Message::FileStatRes { ok: 1 },
+            Message::FileStatReq {
+                filename: "archive.tar.gz".into(),
+                file_size: 102400,
+                slice_num: 2,
+                resume_offset: 61440,
+            },
+            Message::FileStatRes {
+                ok: 1,
+                resume_offset: 0,
+                resume_sha256: None,
+            },
+            Message::FileStatRes {
+                ok: 1,
+                resume_offset: 61440,
+                resume_sha256: Some([0xab; 32]),
+            },
             Message::FileData {
-                data: vec![1, 2, 3, 4, 5],
+                data: Bytes::from_static(&[1, 2, 3, 4, 5]),
             },
             Message::FileErr { error: 1 },
             Message::FileDownReq {
                 file_path: "/tmp/archive.tar.gz".into(),
                 filename: "archive.tar.gz".into(),
+                resume_offset: 0,
+                resume_sha256: None,
+            },
+            Message::FileDownReq {
+                file_path: "/tmp/archive.tar.gz".into(),
+                filename: "archive.tar.gz".into(),
+                resume_offset: 30720,
+                resume_sha256: Some([0xcd; 32]),
             },
             Message::FileDownRes { ok: 1 },
             Message::SocksStart {
@@ -1366,11 +1494,11 @@ mod tests {
             },
             Message::SocksTcpData {
                 seq: 7,
-                data: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+                data: Bytes::from_static(b"GET / HTTP/1.1\r\n\r\n"),
             },
             Message::SocksUdpData {
                 seq: 8,
-                data: vec![0xde, 0xad, 0xbe, 0xef],
+                data: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
             },
             Message::UdpAssStart {
                 seq: 9,
@@ -1393,7 +1521,7 @@ mod tests {
             Message::ForwardReady { ok: 1 },
             Message::ForwardData {
                 seq: 42,
-                data: vec![9, 8, 7],
+                data: Bytes::from_static(&[9, 8, 7]),
             },
             Message::ForwardFin { seq: 42 },
             Message::BackwardTest {
@@ -1412,7 +1540,7 @@ mod tests {
             Message::BackwardReady { ok: 1 },
             Message::BackwardData {
                 seq: 100,
-                data: vec![0x11, 0x22],
+                data: Bytes::from_static(&[0x11, 0x22]),
             },
             Message::BackwardFin { seq: 100 },
             Message::BackwardStop {

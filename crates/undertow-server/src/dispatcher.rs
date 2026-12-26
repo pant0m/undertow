@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use bytes::Bytes;
 use tracing::{debug, warn};
 use undertow_core::generate_node_uuid;
 use undertow_protocol::{Header, Message, CONTROLLER_UUID};
@@ -152,7 +151,7 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
         Message::ForwardData { seq, data } => {
             inner
                 .forward_mux
-                .deliver_from_bounded(seq, &sender, Bytes::from(data))
+                .deliver_from_bounded(seq, &sender, data)
                 .await;
         }
         Message::ForwardFin { seq } => {
@@ -163,7 +162,7 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
         Message::SocksTcpData { seq, data } => {
             inner
                 .socks_tcp_mux
-                .deliver_from_bounded(seq, &sender, Bytes::from(data))
+                .deliver_from_bounded(seq, &sender, data)
                 .await;
         }
         Message::SocksTcpFin { seq } => {
@@ -189,7 +188,7 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
         Message::BackwardData { seq, data } => {
             inner
                 .backward_mux
-                .deliver_from_bounded(seq, &sender, Bytes::from(data))
+                .deliver_from_bounded(seq, &sender, data)
                 .await;
         }
         Message::BackwardFin { seq } => {
@@ -205,12 +204,24 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
             filename,
             file_size,
             slice_num,
+            resume_offset,
         } => {
-            file::handle_download_stat_req(inner.clone(), sender, filename, file_size, slice_num)
-                .await;
+            file::handle_download_stat_req(
+                inner.clone(),
+                sender,
+                filename,
+                file_size,
+                slice_num,
+                resume_offset,
+            )
+            .await;
         }
-        Message::FileStatRes { ok } => {
-            file::handle_file_stat_res(&inner, &sender, ok);
+        Message::FileStatRes {
+            ok,
+            resume_offset,
+            resume_sha256,
+        } => {
+            file::handle_file_stat_res(&inner, &sender, ok, resume_offset, resume_sha256);
         }
         Message::FileData { data } => {
             file::handle_file_data(&inner, &sender, data).await;

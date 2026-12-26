@@ -12,9 +12,11 @@
 | :--- | :--- | :--- | :--- |
 | `raw` | 纯 TCP（可叠加 `--tls-enable`） | 默认逐跳 X25519 + PSK 挑战握手 + `ChaCha20-Poly1305` 逐跳 AEAD | 内网直连、免证书高速级联 |
 | `ws` / `wss` | 标准 RFC 6455 WebSocket（支持 `--ws-path` 自定义路径） | `wss` 为标准 TLS 1.3（支持 `--tls-cert`/`--tls-key` 真实证书与 `--tls-pin-sha256` 指纹固定） | 接入标准 Nginx / Caddy 反代 |
-| `quic` | 原生 UDP QUIC（`quinn`，TLS 1.3，ALPN `h3`） | 原生强制 TLS 1.3 | 弱网/高丢包链路，避免 TCP 队头阻塞 |
+| `quic` | 原生 UDP QUIC（`quinn`，TLS 1.3，ALPN `h3`） | 原生强制 TLS 1.3 | 弱网/高丢包链路：单连接 **16 路原生单向数据流 + 独立控制流 + RFC 9221 原生 UDP 数据报**，彻底消除流间队头阻塞 |
 
-安全信封规则：
+安全信封与数据面性能规则：
+- **QUIC 原生多流与数据报**：握手完成后，保活/拓扑信令独占主双向流（Stream 0），`Forward`/`Backward`/`SOCKS5 TCP`/文件/终端按会话或 `seq` 哈希分片至 16 条独立原生 QUIC 单向流，MTU 内的 `SOCKS5 UDP` 直接走 RFC 9221 `QUIC DATAGRAM`（超 MTU 大包自动无缝回退至可靠流）。
+- **双向大文件断点续传与零拷贝负载**：上传与下载均先写入同目录 `<dest>.undertow.part` 暂存文件并在完成后原子重命名（绝不暴露半成品损坏文件）；中断重传时自动对已有 `.undertow.part` 执行流式 **SHA-256 前缀校验**（`O(1)` 内存，1-RTT 协商），一致则仅续传剩余分片，源文件若已变更则自动回退全量重传；协议层数据帧采用 `Bytes` 引用计数零拷贝切片。
 - 帧的 `sender || accepter || message_type` 作为 AEAD 的 AAD 参与认证，篡改路由头或类型即认证失败。
 - **跨跳端到端（E2E）隔离**：Controller 与各 Node 之间通过 `E2eKeyAnnounce` / `E2eKeyEstablish` 完成临时 X25519 密钥协商（节点身份 Ed25519 签名），业务载荷在 Controller 与目标 Node 之间使用 `0x02` E2E 信封（计数器 nonce + 滑动防重放窗口）加密封装，中间中继节点只做 `Forward` 零解密透传。
 - **防降级与断链韧性**：`E2eKeyring` 维护与当前会话绑定的入站锁——一旦从某 sender 收到有效 `0x02` 帧，非引导类消息拒绝回退到 `0x01` bootstrap 信封（丢弃该帧，绝不交付给业务层）；同时单帧 AEAD/重放/过期密钥失败只丢弃单帧，不再误拆整条多跳根链路。
@@ -152,6 +154,10 @@ allow_cidrs = ["10.20.0.0/16"]
 ```bash
 # 本机平台单文件打包（产物在 dist/client/undertow-client-<platform>.tar.gz）
 make package-client
+
+# 编译期按需裁剪最小攻击面节点（默认开启 ws,quic,ssh,file,shell；--no-default-features 仅保留 raw/tls + Forward/Backward/SOCKS5）
+cargo build --release -p undertow-node --no-default-features
+cargo build --release -p undertow-node --no-default-features --features quic,file
 
 # 指定预编译二进制打包（例如已有 musl 静态编译产物）
 python3 scripts/package_client.py \
