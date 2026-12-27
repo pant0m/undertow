@@ -365,7 +365,7 @@ fn unix_safe_uninstall_body(is_macos: bool) -> String {
            if [ -x \"$B\" ]; then \"$B\" --config \"$CD/node.toml\" --stop || true; fi; \
          fi; \
          FAIL=0; \
-         for mf in node.toml enroll.token node.cert.bundle node.id node.key node.cert node.pid node.log undertow-node; do \
+         for mf in node.toml enroll.token node.bundle node.cert.bundle revocations.json node.id node.key node.cert node.pid node.state node.log node.log.1 node.log.2 node.log.3 node.log.4 node.log.5 undertow-node; do \
            FP=\"$CD/$mf\"; \
            if [ -L \"$FP\" ]; then echo \"[!] Unexpected symlink for manifest item in $CD: $mf\" >&2; FAIL=1; \
            elif [ -e \"$FP\" ] && [ ! -f \"$FP\" ]; then echo \"[!] Unexpected non-regular manifest item in $CD: $mf\" >&2; FAIL=1; \

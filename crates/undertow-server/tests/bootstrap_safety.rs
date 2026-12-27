@@ -303,7 +303,12 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
     assert!(inst_b.join("node.toml").is_file());
     assert!(inst_b.join(".undertow-managed").is_file());
 
-    // 7. Clean uninstall of inst_b (no unknown files) removes manifest AND removes empty directory!
+    // 7. Clean uninstall of inst_b (including runtime-created `node.bundle`, `revocations.json`,
+    //    `node.state`, and rotated logs) removes manifest AND removes empty directory!
+    fs::write(inst_b.join("node.bundle"), "enrolled-bundle").unwrap();
+    fs::write(inst_b.join("revocations.json"), "{}").unwrap();
+    fs::write(inst_b.join("node.state"), "{}").unwrap();
+    fs::write(inst_b.join("node.log.1"), "rotated").unwrap();
     let out_un_b = run_sh(uninstall_cmd, &home, &inst_b, Some(&fake_bin));
     assert!(
         out_un_b.status.success(),

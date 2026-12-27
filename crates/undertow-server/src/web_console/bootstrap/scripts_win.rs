@@ -386,7 +386,7 @@ pub(super) fn uninstall_windows_cmd() -> String {
            if (-not (Test-Path -LiteralPath $B -PathType Leaf)) {{ $cmd = Get-Command undertow-node.exe -EA SilentlyContinue; $B = if ($cmd) {{ $cmd.Source }} else {{ $null }} }}; \
            if ($B) {{ & $B --config (Join-Path $D 'node.toml') --stop | Out-Null; Start-Sleep -Milliseconds 400 }}; \
          }}; \
-         $manifest = @('node.toml','enroll.token','node.cert.bundle','node.id','node.key','node.cert','node.pid','node.log','undertow-node.exe'); \
+         $manifest = @('node.toml','enroll.token','node.bundle','node.cert.bundle','revocations.json','node.id','node.key','node.cert','node.pid','node.state','node.log','node.log.1','node.log.2','node.log.3','node.log.4','node.log.5','undertow-node.exe'); \
          $residuals = @(); \
          foreach ($f in $manifest) {{ \
            $fp = Join-Path $D $f; \
