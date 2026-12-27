@@ -73,7 +73,7 @@ window.UTViews.mappings = function (st, h) {
         <h2>活跃代理与映射 <span class="xs">显示 ${list.length} / 全部 ${tunnels.length} 条</span></h2>
         ${st.mapFilterNode !== 'all' ? `<span class="tag blue">筛选节点：${esc(byId[st.mapFilterNode] ? ('#' + byId[st.mapFilterNode].numeric_id + ' ' + byId[st.mapFilterNode].hostname) : st.mapFilterNode)} <button class="btn link sm" data-act="map-node:all">清除</button></span>` : ''}
       </div>
-      <div class="seg">
+      <div class="seg" data-seg="map-kind">
         ${[['all', '全部'], ['socks', '代理'], ['forward', '正向'], ['backward', '反向']].map(([k, l]) => `<button data-act="map-kind:${k}" aria-pressed="${st.mapFilterKind === k}">${l}</button>`).join('')}
       </div>
     </div>
@@ -110,7 +110,7 @@ window.UTViews.mappings = function (st, h) {
               <td>
                 <div class="row gap-sm">
                   <button class="btn link sm" data-act="snippet:${esc(t.kind)}:${esc(t.source_label)}">用法</button>
-                  ${canManage ? `<button class="btn danger-outline sm ${armed ? 'armed' : ''}" data-act="${esc(stopAct)}" data-target="${esc(cleanTarget)}">${armed ? '再按确认停止' : '停止'}</button>` : ''}
+                  ${canManage ? `<button class="btn danger-outline sm ${armed ? 'armed' : ''}" data-act="${esc(stopAct)}" data-target="${esc(cleanTarget)}" data-label="停止" data-armed-label="再按确认停止">${armed ? '再按确认停止' : '停止'}</button>` : ''}
                 </div>
               </td>
             </tr>`;
@@ -151,7 +151,9 @@ window.UTViews.mappings = function (st, h) {
       </div>
       <div class="row wrap">
         ${!showAllowBody ? `<button class="btn ghost sm" data-act="toggle-allow-guide">展开敲门用法</button>` : (!allow.enforced && !(allow.items || []).length && !(allow.user_stats || []).length ? `<button class="btn ghost sm" data-act="toggle-allow-guide">收起</button>` : '')}
-        ${canAcl ? `<button class="btn sm ${allow.enforced && st.armedAct === 'allowlist-policy:0' ? 'armed' : ''}" data-act="allowlist-policy:${allow.enforced ? '0' : '1'}">${allow.enforced ? (st.armedAct === 'allowlist-policy:0' ? '再按确认关闭加白' : '关闭入口加白') : '开启入口加白'}</button>` : ''}
+        ${canAcl ? (allow.enforced
+          ? `<button class="btn sm ${st.armedAct === 'allowlist-policy:0' ? 'armed' : ''}" data-act="allowlist-policy:0" data-label="关闭入口加白" data-armed-label="再按确认关闭加白">${st.armedAct === 'allowlist-policy:0' ? '再按确认关闭加白' : '关闭入口加白'}</button>`
+          : `<button class="btn sm" data-act="allowlist-policy:1">开启入口加白</button>`) : ''}
       </div>
     </div>
     ${showAllowBody ? `<div class="card-body stack">
@@ -168,7 +170,7 @@ window.UTViews.mappings = function (st, h) {
                 <td class="mono"><b>${esc(a.ip)}</b></td>
                 <td>${esc(a.owner)}</td>
                 <td class="num">${esc(fmtTtl(a.remaining_secs))}</td>
-                ${canManage ? `<td><button class="btn danger-outline sm ${armed ? 'armed' : ''}" data-act="${esc(revAct)}">${armed ? '再按确认撤白' : '撤白'}</button></td>` : ''}
+                ${canManage ? `<td><button class="btn danger-outline sm ${armed ? 'armed' : ''}" data-act="${esc(revAct)}" data-label="撤白" data-armed-label="再按确认撤白">${armed ? '再按确认撤白' : '撤白'}</button></td>` : ''}
               </tr>`;
             }).join('') : `<tr><td colspan="${canManage ? 4 : 3}" class="center-cell sub">${h.hasCap('audit_detail') ? '暂无活跃白名单 IP（敲门后自动出现）。' : '当前共有 ' + esc(allow.count) + ' 个活跃白名单 IP。'}</td></tr>`}
           </tbody>

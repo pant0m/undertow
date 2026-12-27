@@ -4,6 +4,79 @@
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+  const TAB_ORDER = ['topology', 'mappings', 'files', 'security'];
+  const DEFAULT_DRAWER_W = 376;
+  const MAX_TERM_CHARS = 120000;
+  const ARM_TTL_MS = 4000;
+  const ARM_TOAST_TEXT = '再点一次确认执行（4 秒内有效，按 Esc 取消）';
+
+  const MOTION = {
+    out: 'cubic-bezier(0.22, 1, 0.36, 1)',
+    inout: 'cubic-bezier(0.4, 0, 0.2, 1)',
+    exit: 'cubic-bezier(0.32, 0, 0.67, 0)',
+    spring: 'cubic-bezier(0.34, 1.28, 0.64, 1)',
+    tPress: 90,
+    tMicro: 150,
+    tUi: 210,
+    tPanel: 240,
+    reduced() {
+      return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    },
+    dur(ms) {
+      return this.reduced() ? 0 : ms;
+    }
+  };
+
+  const activeAnims = new WeakMap();
+  const liveAnimSet = new Set();
+  function animRun(el, keyframes, ms, easing) {
+    if (!el || !el.animate || MOTION.reduced() || ms <= 0) return null;
+    const prev = activeAnims.get(el);
+    if (prev) {
+      try { prev.cancel(); } catch (_) {}
+      liveAnimSet.delete(prev);
+    }
+    try {
+      const a = el.animate(keyframes, { duration: ms, easing: easing || MOTION.out });
+      activeAnims.set(el, a);
+      liveAnimSet.add(a);
+      const cleanup = () => {
+        if (activeAnims.get(el) === a) activeAnims.delete(el);
+        liveAnimSet.delete(a);
+      };
+      a.addEventListener('finish', cleanup, { once: true });
+      a.addEventListener('cancel', cleanup, { once: true });
+      return a;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function finishAllAnims() {
+    for (const a of [...liveAnimSet]) {
+      try { a.finish(); } catch (_) {}
+      liveAnimSet.delete(a);
+    }
+    if (navInkAnim) {
+      try { navInkAnim.finish(); } catch (_) {}
+      navInkAnim = null;
+    }
+  }
+
+  function shakeEl(el) {
+    if (!el) return;
+    if (typeof el.focus === 'function') {
+      try { el.focus(); } catch (_) {}
+    }
+    animRun(el, [
+      { transform: 'translateX(0)' },
+      { transform: 'translateX(-4px)', offset: 0.22 },
+      { transform: 'translateX(4px)', offset: 0.48 },
+      { transform: 'translateX(-2px)', offset: 0.74 },
+      { transform: 'translateX(0)' }
+    ], MOTION.tUi, MOTION.inout);
+  }
+
   const st = {
     tab: 'topology',
     topoView: 'graph',
@@ -32,6 +105,8 @@
     lastRefreshOkMs: 0,
     pendingRender: false,
     armedAct: '',
+    themePref: 'auto',
+    booted: false,
     session: null,
     snapshot: null,
     nodes: [],
@@ -49,38 +124,154 @@
   let es = null;
   let termWs = null;
   let toastTimer = null;
+  let toastHideTimer = null;
   let armTimer = null;
-  let sseDebounce = null;
-  let isComposingMemo = false;
+  let armExpiresAt = 0;
+  let armSnapshotSig = '';
+  let sseTimer = null;
+  let sseMaxWaitTimer = null;
+  let refreshInFlight = false;
+  let refreshQueued = false;
+  let isDraggingSplitter = false;
+  let activeDragPointerId = null;
+  let dragMaxW = 540;
+  let dragRaf = 0;
+  let dragLatestW = DEFAULT_DRAWER_W;
+  let dragCleanupFallback = null;
+  let memoEditSeq = 0;
+  let memoDraftVer = 0;
+  let memoSaving = false;
+  let fileUploadFormVer = 0;
+  let fileDownloadFormVer = 0;
   let refreshSeq = 0;
   let modalReqSeq = 0;
-  let lastFocusEl = null;
+  let modalCloseGen = 0;
+  let termCloseGen = 0;
+  let drawerAnimGen = 0;
+  let lastFocusRef = null;
+  let lastTermFocusRef = null;
+  let shellMounted = false;
+  let lastHeadRightKey = '';
+  let lastRevision = '';
+  let navInkAnim = null;
+  let navInkPos = null;
+  let navInkRaf = 0;
+  let navInkWantAnim = false;
+  let boardResizeObs = null;
+  let wiresRaf = 0;
+  let termOutRaf = 0;
+  let resizeRaf = 0;
+  let lastRenderedSearch = '';
+  const segPrevPos = {};
+  const prevJobPct = {};
+  const copyTimers = new WeakMap();
+  const dropTimers = new WeakMap();
 
-  function openModal(modalObj) {
-    if (!st.modal && document.activeElement && document.activeElement !== document.body) {
-      lastFocusEl = document.activeElement;
-    }
-    modalReqSeq += 1;
-    st.modal = modalObj;
-    render();
-    requestAnimationFrame(() => {
-      const m = $('.modal');
-      if (!m) return;
-      const focusable = m.querySelector('input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href]');
-      if (focusable) focusable.focus();
-    });
+  function osPrefersDark() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
   }
 
-  function closeModal() {
-    if (!st.modal) return;
-    modalReqSeq += 1;
-    st.modal = null;
-    render();
-    flushPendingRender();
-    if (lastFocusEl && lastFocusEl.isConnected) {
-      try { lastFocusEl.focus(); } catch (_) {}
+  function effectiveTheme() {
+    if (st.themePref === 'dark' || st.themePref === 'light') return st.themePref;
+    return osPrefersDark() ? 'dark' : 'light';
+  }
+
+  function applyTheme(pref) {
+    st.themePref = (pref === 'dark' || pref === 'light') ? pref : 'auto';
+    if (st.themePref === 'auto') {
+      document.documentElement.removeAttribute('data-theme');
+    } else {
+      document.documentElement.dataset.theme = st.themePref;
     }
-    lastFocusEl = null;
+    try {
+      if (st.themePref === 'auto') localStorage.removeItem('ut_theme');
+      else localStorage.setItem('ut_theme', st.themePref);
+    } catch (_) {}
+  }
+
+  function applyDrawerWidth(px, persist) {
+    const clamped = Math.round(Math.max(300, Math.min(540, Number(px) || DEFAULT_DRAWER_W)));
+    document.documentElement.style.setProperty('--drawer-w', clamped + 'px');
+    const sp = $('#ut-splitter');
+    if (sp) {
+      sp.setAttribute('aria-valuenow', String(clamped));
+      sp.setAttribute('aria-valuetext', clamped + ' 像素');
+    }
+    if (persist) {
+      try { localStorage.setItem('ut_drawer_w', String(clamped)); } catch (_) {}
+    }
+    return clamped;
+  }
+
+  function themeIconSvg(pref) {
+    if (pref === 'auto') {
+      return '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" stroke="none"/></svg>';
+    }
+    return pref === 'dark'
+      ? '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 14.4A8.5 8.5 0 1 1 9.6 3.8a6.8 6.8 0 0 0 10.6 10.6Z"/></svg>'
+      : '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.3M12 19.2v2.3M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.3M19.2 12h2.3M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></svg>';
+  }
+
+  function themeButtonLabel() {
+    if (st.themePref === 'auto') return '外观：跟随系统（点击切换）';
+    return st.themePref === 'dark' ? '外观：深色模式（点击切换）' : '外观：浅色模式（点击切换）';
+  }
+
+  function syncThemeButtonInPlace() {
+    const btn = $('#ut-theme-btn');
+    if (!btn) return;
+    const lbl = themeButtonLabel();
+    btn.title = lbl;
+    btn.setAttribute('aria-label', lbl);
+    btn.innerHTML = themeIconSvg(st.themePref);
+  }
+
+  function toggleTheme(btnEl) {
+    const osDark = osPrefersDark();
+    let next = 'auto';
+    if (st.themePref === 'auto') {
+      next = osDark ? 'light' : 'dark';
+    } else if (st.themePref === (osDark ? 'light' : 'dark')) {
+      next = osDark ? 'dark' : 'light';
+    } else {
+      next = 'auto';
+    }
+    applyTheme(next);
+    syncThemeButtonInPlace();
+    const target = $('#ut-theme-btn') || btnEl;
+    if (target) {
+      const svg = target.querySelector('svg');
+      animRun(svg || target, [
+        { transform: 'rotate(-24deg) scale(0.86)' },
+        { transform: 'rotate(0deg) scale(1)' }
+      ], MOTION.tUi, MOTION.out);
+    }
+    toast(next === 'auto' ? '外观已恢复跟随系统' : next === 'dark' ? '已切换为深色外观' : '已切换为浅色外观');
+  }
+
+  function initThemeAndDrawer() {
+    try {
+      const savedTheme = localStorage.getItem('ut_theme');
+      if (savedTheme === 'dark' || savedTheme === 'light') applyTheme(savedTheme);
+      const savedW = Number(localStorage.getItem('ut_drawer_w'));
+      if (Number.isFinite(savedW) && savedW >= 300 && savedW <= 540) {
+        applyDrawerWidth(savedW, false);
+      }
+    } catch (_) {}
+    if (window.matchMedia) {
+      const mqDark = window.matchMedia('(prefers-color-scheme: dark)');
+      if (mqDark.addEventListener) {
+        mqDark.addEventListener('change', () => {
+          if (st.themePref === 'auto' && shellMounted) syncThemeButtonInPlace();
+        });
+      }
+      const mqReduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+      if (mqReduce.addEventListener) {
+        mqReduce.addEventListener('change', () => {
+          if (mqReduce.matches) finishAllAnims();
+        });
+      }
+    }
   }
 
   function fmtTtlShort(secs) {
@@ -111,48 +302,151 @@
       if (!ms) return '—';
       const d = new Date(Number(ms));
       return d.toTimeString().slice(0, 8);
+    },
+    // Unified file-job status classifier (#13): matches exact server commit/cancel/fail states without false positives.
+    jobState(j) {
+      const stage = String((j && j.stage) || '');
+      const commit = String((j && j.commit_state) || '');
+      const tot = Number((j && j.total_bytes) || 0);
+      const done = Number((j && j.done_bytes) || 0);
+      const isFailed = stage.startsWith('上传失败')
+        || stage.startsWith('拉取失败')
+        || stage.startsWith('已取消')
+        || stage.startsWith('取消请求已发出（已中止任务）');
+      const isDone = !isFailed && (
+        !!(j && j.ready_for_browser_download)
+        || commit === '节点已接收完成'
+        || commit === '已提交至私有暂存区'
+        || stage === '上传已完成'
+        || stage === '控制端已备妥'
+        || stage === '已提交，取消未生效'
+        || stage === '已提交至暂存区，取消未生效'
+      );
+      const isTerminal = isDone || isFailed;
+      let pct = null;
+      if (isDone) pct = 100;
+      else if (tot > 0) pct = Math.min(99, Math.max(0, Math.floor((done / tot) * 100)));
+      return {
+        isDone,
+        isFailed,
+        isTerminal,
+        pct,
+        canCancel: !isTerminal && !(j && j.cancel_requested),
+        canClear: isTerminal
+      };
     }
   };
 
-  function clearToast() {
+  function isNodeOnline(nodeId) {
+    return !!(nodeId && (st.nodes || []).some((n) => n.id === nodeId));
+  }
+
+  function clearToast(animate = true) {
     clearTimeout(toastTimer);
+    clearTimeout(toastHideTimer);
     st.toast = '';
-    const t = $('#ut-toast');
-    if (t) t.textContent = '';
+    const el = $('#ut-toast');
+    if (!el) return;
+    if (!el.classList.contains('is-open')) {
+      el.classList.remove('is-closing');
+      el.textContent = '';
+      return;
+    }
+    if (!animate || MOTION.reduced()) {
+      el.classList.remove('is-open', 'is-closing');
+      el.textContent = '';
+      return;
+    }
+    el.classList.remove('is-open');
+    el.classList.add('is-closing');
+    toastHideTimer = setTimeout(() => {
+      el.classList.remove('is-closing');
+      if (!st.toast) el.textContent = '';
+    }, MOTION.tMicro);
   }
 
   function toast(msg) {
+    if (!msg) return;
     st.toast = msg;
     const el = $('#ut-toast');
-    if (el) el.textContent = msg;
+    if (el) {
+      clearTimeout(toastHideTimer);
+      const wasOpen = el.classList.contains('is-open');
+      el.textContent = msg;
+      el.classList.remove('is-closing');
+      if (wasOpen) {
+        animRun(el, [
+          { transform: 'scale(0.97)' },
+          { transform: 'scale(1.02)', offset: 0.55 },
+          { transform: 'scale(1)' }
+        ], MOTION.tMicro, MOTION.spring);
+      } else {
+        requestAnimationFrame(() => {
+          if (st.toast === msg) el.classList.add('is-open');
+        });
+      }
+    }
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      st.toast = '';
-      const t = $('#ut-toast');
-      if (t) t.textContent = '';
-    }, 3200);
+    toastTimer = setTimeout(() => { clearToast(true); }, 3200);
   }
 
-  function disarm() {
+  // Full identity snapshot for 2-step arming (#11): covers tunnels, listeners, dials, allowlist, capabilities.
+  function armedSnapshotSig(snap, tunnels, allow, sess) {
+    const s = snap || {};
+    const a = allow || {};
+    const caps = ((sess && sess.capabilities) || []).filter((c) => c.allowed).map((c) => c.name).sort();
+    return JSON.stringify({
+      t: (tunnels || []).map((t) => [t.id, t.node_id, t.kind, t.source_label, t.target_label]),
+      l: (s.listeners || []).map((l) => [l.id, l.local_addr, l.protocol]),
+      d: (s.active_dials || []).map((d) => [d.id, d.target_addr, d.protocol]),
+      al: [!!a.enforced, (a.items || []).map((i) => [i.ip, i.owner])],
+      c: caps
+    });
+  }
+
+  function syncArmedButtons() {
+    $$('[data-armed-label]').forEach((btn) => {
+      const act = btn.dataset.act || '';
+      const target = btn.dataset.target || '';
+      const key = (act.startsWith('stop-fwd:') || act.startsWith('stop-bwd:')) ? (act + '|' + target) : act;
+      const armed = !!st.armedAct && st.armedAct === key;
+      const wasArmed = btn.classList.contains('armed');
+      btn.classList.toggle('armed', armed);
+      btn.textContent = armed ? (btn.dataset.armedLabel || '再按确认') : (btn.dataset.label || btn.textContent);
+      if (armed && !wasArmed) {
+        animRun(btn, [
+          { transform: 'scale(0.95)' },
+          { transform: 'scale(1.03)', offset: 0.6 },
+          { transform: 'scale(1)' }
+        ], MOTION.tMicro, MOTION.spring);
+      }
+    });
+  }
+
+  function disarm(clearArmToast = true) {
     if (!st.armedAct) return;
     st.armedAct = '';
+    armExpiresAt = 0;
+    armSnapshotSig = '';
     clearTimeout(armTimer);
+    syncArmedButtons();
+    if (clearArmToast && st.toast === ARM_TOAST_TEXT) clearToast(true);
   }
 
-  // 2-step inline arming for reversible stops (prevents accidental misclick without heavy popups)
+  // 2-step inline arming (#01, #11): explicit expiry check + full identity binding + zero DOM rebuild.
   function checkArmed(actKey) {
-    if (st.armedAct === actKey) {
-      disarm();
+    const now = Date.now();
+    if (st.armedAct === actKey && now <= armExpiresAt) {
+      disarm(true);
       return true;
     }
     st.armedAct = actKey;
+    armExpiresAt = now + ARM_TTL_MS;
+    armSnapshotSig = armedSnapshotSig(st.snapshot, st.tunnels, st.allowlist, st.session);
     clearTimeout(armTimer);
-    armTimer = setTimeout(() => {
-      st.armedAct = '';
-      if (!isUserInteracting()) render();
-    }, 4000);
-    render();
-    toast('再点一次确认执行（4 秒内有效，按 Esc 取消）');
+    armTimer = setTimeout(() => { disarm(true); }, ARM_TTL_MS);
+    syncArmedButtons();
+    toast(ARM_TOAST_TEXT);
     return false;
   }
 
@@ -171,9 +465,21 @@
         if (!ok) throw new Error('copy_failed');
       }
       if (btnEl) {
-        const orig = btnEl.textContent;
+        if (!btnEl.dataset.origLabel) btnEl.dataset.origLabel = btnEl.textContent;
         btnEl.textContent = '已复制 ✓';
-        setTimeout(() => { if (btnEl.isConnected) btnEl.textContent = orig; }, 1400);
+        btnEl.classList.add('copied');
+        animRun(btnEl, [
+          { transform: 'scale(0.95)' },
+          { transform: 'scale(1.03)', offset: 0.6 },
+          { transform: 'scale(1)' }
+        ], MOTION.tMicro, MOTION.spring);
+        clearTimeout(copyTimers.get(btnEl));
+        copyTimers.set(btnEl, setTimeout(() => {
+          if (btnEl.isConnected) {
+            btnEl.textContent = btnEl.dataset.origLabel || '复制';
+            btnEl.classList.remove('copied');
+          }
+        }, 1400));
       }
       toast('已复制到剪贴板');
     } catch (_) {
@@ -181,9 +487,8 @@
     }
   }
 
-  // Never interrupt an active modal, terminal, memo edit, text input, or queued file selection!
   function isUserInteracting() {
-    if (st.modal || st.terminal || st.editingMemo) return true;
+    if (st.modal || st.terminal || st.editingMemo || isDraggingSplitter) return true;
     const ae = document.activeElement;
     if (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return true;
     const fi = $('#ft-file');
@@ -194,7 +499,7 @@
   function flushPendingRender() {
     if (st.pendingRender && !isUserInteracting()) {
       st.pendingRender = false;
-      render();
+      render({ source: 'sse' });
     }
   }
 
@@ -211,20 +516,23 @@
     return rawAddr;
   }
 
-  async function withBusy(btnEl, fn) {
+  // Non-jitter busy helper (#03, #06): supports per-modal busy state and custom finally state recomputation.
+  async function withBusy(btnEl, fn, onFinally) {
     if (!btnEl || btnEl.dataset.busy === '1') return;
-    const orig = btnEl.textContent;
     btnEl.dataset.busy = '1';
     btnEl.disabled = true;
-    btnEl.textContent = '处理中…';
+    btnEl.classList.add('is-busy');
+    btnEl.setAttribute('aria-busy', 'true');
     try {
       await fn();
     } finally {
       if (btnEl.isConnected) {
-        btnEl.disabled = false;
-        btnEl.textContent = orig;
+        btnEl.classList.remove('is-busy');
+        btnEl.removeAttribute('aria-busy');
         delete btnEl.dataset.busy;
+        btnEl.disabled = false;
       }
+      if (typeof onFinally === 'function') onFinally(btnEl);
     }
   }
 
@@ -262,6 +570,7 @@
 
   async function refreshAll(forceRender = false) {
     const mySeq = ++refreshSeq;
+    refreshInFlight = true;
     try {
       const [sess, snap, nodesRes, tunRes, jobsRes, allowRes] = await Promise.all([
         apiFetch('/api/v1/session'),
@@ -271,25 +580,24 @@
         apiFetch('/api/v1/jobs'),
         apiFetch('/api/v1/allowlist')
       ]);
-      if (mySeq !== refreshSeq) return; // P1-12: drop stale out-of-order response
+      if (mySeq !== refreshSeq) return;
       let auditRes = st.audit;
       if (!st.auditPaused) {
         auditRes = await apiFetch('/api/v1/audit?limit=50');
         if (mySeq !== refreshSeq) return;
       }
-      // P0-07: If tunnel/listener list changed while an inline 2-step confirmation is armed,
-      // disarm immediately so stale confirmations never land on a shifted target.
-      const prevTunnelsSig = JSON.stringify((st.tunnels || []).map((t) => [t.id, t.source_label]));
-      const nextTunnelsSig = JSON.stringify((tunRes.items || []).map((t) => [t.id, t.source_label]));
-      const prevLsSig = JSON.stringify(((st.snapshot && st.snapshot.listeners) || []).map((l) => l.id));
-      const nextLsSig = JSON.stringify((snap.listeners || []).map((l) => l.id));
-      if (st.armedAct && (prevTunnelsSig !== nextTunnelsSig || prevLsSig !== nextLsSig)) {
-        disarm();
+      const nextNodes = nodesRes.items || [];
+      const nextTunnels = tunRes.items || [];
+      // P0-07 + #11: disarm whenever ANY armed identity target or capability changed!
+      const nextSig = armedSnapshotSig(snap, nextTunnels, allowRes, sess);
+      if (st.armedAct && nextSig !== armSnapshotSig) {
+        disarm(true);
       }
+      st.booted = true;
       st.session = sess;
       st.snapshot = snap;
-      st.nodes = nodesRes.items || [];
-      st.tunnels = tunRes.items || [];
+      st.nodes = nextNodes;
+      st.tunnels = nextTunnels;
       st.desiredTunnels = tunRes.desired || [];
       st.jobs = jobsRes.items || [];
       st.jobsMeta = jobsRes;
@@ -297,24 +605,78 @@
       st.audit = auditRes;
       st.refreshFailed = false;
       st.lastRefreshOkMs = Date.now();
-      if (!forceRender && isUserInteracting()) {
+
+      // Prune stale hiddenDoneJobs keys (#13) so hidden map stays bounded to live job slots.
+      const liveJobIds = new Set((st.jobs || []).map((j) => String(j.id)));
+      for (const hid of Object.keys(st.hiddenDoneJobs)) {
+        if (!liveJobIds.has(hid)) delete st.hiddenDoneJobs[hid];
+      }
+
+      // Update file queue in place even if a file is selected in #ft-file (#06)!
+      const interacting = isUserInteracting();
+      if (!forceRender && interacting) {
         st.pendingRender = true;
+        renderHead(false);
+        renderFooterOnly();
+        if (st.tab === 'files' && !st.modal && !st.terminal) renderFileQueueOnly();
+      } else if (forceRender && (st.modal || st.terminal || (st.editingMemo && isNodeOnline(st.memoBaseNodeId)))) {
+        // #04 + #06: Never wipe active modal, terminal, or live online memo editor during a forced refresh!
+        st.pendingRender = true;
+        renderHead(false);
         renderFooterOnly();
       } else {
         st.pendingRender = false;
-        render();
+        render({ source: 'refresh' });
       }
     } catch (err) {
       if (mySeq !== refreshSeq) return;
       st.refreshFailed = true;
+      ensureShell();
+      if (!st.booted) {
+        const main = $('#ut-main');
+        if (main) {
+          main.innerHTML = `<section class="card"><div class="empty">
+            <h1>控制台初始化失败</h1>
+            <p class="sub">${esc(err.message || '无法连接控制端接口')}</p>
+            <button class="btn primary" data-act="refresh">重试加载</button>
+          </div></section>`;
+        }
+      }
       renderFooterOnly();
       toast(err.message || '刷新失败');
+    } finally {
+      if (mySeq === refreshSeq) {
+        refreshInFlight = false;
+        if (refreshQueued) {
+          refreshQueued = false;
+          scheduleSseRefresh();
+        }
+      }
     }
   }
 
+  // Non-starving coalesced SSE refresh (#10): single in-flight (checked inside fire too!) + 250ms debounce + 600ms ceiling.
   function scheduleSseRefresh() {
-    clearTimeout(sseDebounce);
-    sseDebounce = setTimeout(() => { refreshAll(false); }, 250);
+    if (refreshInFlight) {
+      refreshQueued = true;
+      return;
+    }
+    const fire = () => {
+      clearTimeout(sseTimer);
+      clearTimeout(sseMaxWaitTimer);
+      sseTimer = null;
+      sseMaxWaitTimer = null;
+      if (refreshInFlight) {
+        refreshQueued = true;
+        return;
+      }
+      refreshAll(false);
+    };
+    clearTimeout(sseTimer);
+    sseTimer = setTimeout(fire, 250);
+    if (!sseMaxWaitTimer) {
+      sseMaxWaitTimer = setTimeout(fire, 600);
+    }
   }
 
   function connectSse() {
@@ -332,31 +694,36 @@
   }
 
   function footerState() {
-    const rev = (st.snapshot && st.snapshot.revision) || '0';
+    const rev = String((st.snapshot && st.snapshot.revision) || '0');
     const ts = st.lastRefreshOkMs ? (' · 更新于 ' + h.fmtTime(st.lastRefreshOkMs)) : '';
     if (st.refreshFailed) {
-      return { cls: 'dot red', text: '最近刷新失败，状态可能已过期' + ts };
+      return { cls: 'dot red', text: '最近刷新失败，状态可能已过期' + ts, rev };
     }
     if (st.sseState === 'live') {
       return {
         cls: 'dot on',
         text: st.pendingRender
           ? ('已收到新状态 (#' + rev + ') · 完成当前操作后自动更新')
-          : ('实时同步中 · 状态 #' + rev + ts)
+          : ('实时同步中 · 状态 #' + rev + ts),
+        rev
       };
     }
-    return { cls: 'dot warn', text: '正在建立实时同步…' + ts };
+    return { cls: 'dot warn', text: '正在建立实时同步…' + ts, rev };
   }
 
   function renderFooterOnly() {
     const f = $('#ut-foot-status');
     if (!f) return;
     const info = footerState();
+    const revChanged = !!(lastRevision && info.rev !== '0' && info.rev !== lastRevision);
+    if (info.rev !== '0') lastRevision = info.rev;
     f.className = info.cls;
     f.textContent = info.text;
+    if (revChanged) {
+      animRun(f, [{ opacity: 0.5 }, { opacity: 1 }], MOTION.tPanel, MOTION.out);
+    }
   }
 
-  // P1-12: Tick live TTL countdown badges every second in place without re-rendering or interrupting drafts.
   setInterval(() => {
     const now = Date.now();
     let expiredAny = false;
@@ -370,60 +737,233 @@
     if (expiredAny && !isUserInteracting()) scheduleSseRefresh();
   }, 1000);
 
-  function renderHeader() {
-    const tabs = [
-      ['topology', '网络拓扑'],
-      ['mappings', '代理与映射'],
-      ['files', '文件传输'],
-      ['security', '安全与集群']
-    ];
-    const s = st.session || {};
-    const isViewer = s.is_shared || s.role === 'viewer' || s.mode === 'monitor';
-    const roleModeLabel = isViewer
-      ? '只读视角'
-      : s.role === 'operator'
-        ? '操作权限'
-        : s.mode === 'manage_exec'
-          ? '管理+终端'
-          : '管理模式';
-    return `<header class="head">
+  function ensureShell() {
+    if (shellMounted) return;
+    const app = $('#app');
+    if (!app) return;
+    app.innerHTML = `<header class="head" id="ut-head">
       <button class="brand" data-act="tab:topology"><span class="brand-mark">U</span><span>Undertow</span></button>
-      <nav class="nav" aria-label="主导航">
-        ${tabs.map(([id, label]) => `<button data-act="tab:${id}" ${st.tab === id ? 'aria-current="page"' : ''}>${label}</button>`).join('')}
+      <nav class="nav" id="ut-nav" aria-label="主导航">
+        <button data-act="tab:topology" data-tab="topology">网络拓扑</button>
+        <button data-act="tab:mappings" data-tab="mappings">代理与映射</button>
+        <button data-act="tab:files" data-tab="files">文件传输</button>
+        <button data-act="tab:security" data-tab="security">安全与集群</button>
+        <span class="nav-ink" id="ut-nav-ink" aria-hidden="true"></span>
       </nav>
-      <div class="head-right">
-        <span class="tag hide-sm ${s.is_https ? 'ok' : ''}">${s.is_https ? 'HTTPS · 安全连接' : '本地环回 HTTP'}</span>
-        <span class="tag hide-sm ${isViewer ? '' : 'blue'}">${roleModeLabel}</span>
-        <span class="tag">${esc((s.actor || '—') + ' · ' + (s.role || ''))}</span>
-        <button class="btn ghost sm" data-act="logout">退出</button>
-      </div>
-    </header>`;
+      <div class="head-right" id="ut-head-right"></div>
+    </header>
+    <main class="main" id="ut-main"></main>
+    <footer class="foot" id="ut-foot">
+      <span id="ut-foot-status" class="dot warn">正在建立实时同步…</span>
+      <span>Undertow 控制台</span>
+    </footer>
+    <div id="ut-modal-layer" class="layer"></div>
+    <div id="ut-term-layer" class="layer"></div>
+    <div id="ut-toast" class="toast" role="status" aria-live="polite"></div>`;
+    shellMounted = true;
   }
 
+  // WAI-ARIA modal background isolation (#09): mark shell background inert while dialog/terminal is open.
+  function syncOverlayInert() {
+    const active = !!(st.modal || st.terminal);
+    ['#ut-head', '#ut-main', '#ut-foot'].forEach((sel) => {
+      const node = $(sel);
+      if (!node) return;
+      if (active) node.setAttribute('inert', '');
+      else node.removeAttribute('inert');
+    });
+  }
+
+  function syncNavInk(animate) {
+    const nav = $('#ut-nav');
+    const ink = $('#ut-nav-ink');
+    if (!nav || !ink) return;
+    const active = nav.querySelector('button[aria-current="page"]');
+    if (!active) return;
+    const targetLeft = active.offsetLeft + 8;
+    const targetWidth = Math.max(12, active.offsetWidth - 16);
+    if (targetWidth <= 0) return;
+
+    // #16: Never interrupt an in-flight nav-ink animation on a passive SSE refresh to the same tab!
+    if (!animate && navInkAnim && navInkAnim.playState === 'running' && navInkPos
+      && Math.abs(navInkPos.left - targetLeft) < 0.5 && Math.abs(navInkPos.width - targetWidth) < 0.5) {
+      return;
+    }
+
+    let fromLeft = targetLeft;
+    let fromWidth = targetWidth;
+    if (navInkAnim && navInkAnim.playState === 'running') {
+      const navRect = nav.getBoundingClientRect();
+      const inkRect = ink.getBoundingClientRect();
+      fromLeft = inkRect.left - navRect.left + nav.scrollLeft;
+      fromWidth = Math.max(12, inkRect.width);
+      try { navInkAnim.cancel(); } catch (_) {}
+      navInkAnim = null;
+    } else if (navInkPos) {
+      fromLeft = navInkPos.left;
+      fromWidth = navInkPos.width;
+    }
+
+    const toTf = 'translateX(' + targetLeft + 'px) scaleX(' + targetWidth + ')';
+    ink.style.transform = toTf;
+    nav.classList.add('has-ink');
+
+    const moved = Math.abs(fromLeft - targetLeft) > 0.5 || Math.abs(fromWidth - targetWidth) > 0.5;
+    if (animate && navInkPos && moved && !MOTION.reduced() && ink.animate) {
+      const fromTf = 'translateX(' + fromLeft + 'px) scaleX(' + fromWidth + ')';
+      try {
+        const a = ink.animate([{ transform: fromTf }, { transform: toTf }], {
+          duration: MOTION.tUi,
+          easing: MOTION.out
+        });
+        navInkAnim = a;
+        const done = () => { if (navInkAnim === a) navInkAnim = null; };
+        a.addEventListener('finish', done, { once: true });
+        a.addEventListener('cancel', done, { once: true });
+      } catch (_) {}
+    }
+    navInkPos = { left: targetLeft, width: targetWidth };
+  }
+
+  function scheduleNavInk(animate) {
+    // #16: Preserve any active-switch animation intent across same-frame coalesced calls!
+    if (animate) navInkWantAnim = true;
+    if (navInkRaf) return;
+    navInkRaf = requestAnimationFrame(() => {
+      navInkRaf = 0;
+      const doAnim = navInkWantAnim;
+      navInkWantAnim = false;
+      syncNavInk(doAnim);
+    });
+  }
+
+  // Batched prepare -> measure -> write (#16, #18) with hidden thumb when no active option (custom ls-scope).
+  function syncSegThumbs(root, animateKey) {
+    if (!root) return;
+    const segs = $$('.seg', root);
+    const items = [];
+    for (const seg of segs) {
+      let thumb = seg.querySelector('.seg-thumb');
+      if (!thumb) {
+        thumb = document.createElement('span');
+        thumb.className = 'seg-thumb';
+        thumb.setAttribute('aria-hidden', 'true');
+        seg.insertBefore(thumb, seg.firstChild);
+      }
+      items.push({ seg, thumb, active: seg.querySelector('button[aria-pressed="true"]') });
+    }
+    const measured = items.map((it) => ({
+      ...it,
+      left: it.active ? it.active.offsetLeft : 0,
+      width: it.active ? it.active.offsetWidth : 0,
+      key: it.seg.dataset.seg || ''
+    }));
+    for (const m of measured) {
+      if (!m.active || m.width <= 0) {
+        m.seg.classList.remove('has-thumb');
+        continue;
+      }
+      const prev = m.key ? segPrevPos[m.key] : null;
+      const toTf = 'translateX(' + m.left + 'px) scaleX(' + m.width + ')';
+      m.thumb.style.transform = toTf;
+      m.seg.classList.add('has-thumb');
+      if (m.key && animateKey === m.key && prev && !MOTION.reduced()) {
+        const moved = Math.abs(prev.left - m.left) > 0.5 || Math.abs(prev.width - m.width) > 0.5;
+        if (moved) {
+          animRun(m.thumb, [
+            { transform: 'translateX(' + prev.left + 'px) scaleX(' + prev.width + ')' },
+            { transform: toTf }
+          ], MOTION.tUi, MOTION.out);
+        }
+      }
+      if (m.key) segPrevPos[m.key] = { left: m.left, width: m.width };
+    }
+  }
+
+  function captureSegRect(key) {
+    if (!key) return;
+    const seg = document.querySelector('.seg[data-seg="' + key + '"]');
+    if (!seg) return;
+    const thumb = seg.querySelector('.seg-thumb');
+    if (thumb && seg.classList.contains('has-thumb')) {
+      const segRect = seg.getBoundingClientRect();
+      const thRect = thumb.getBoundingClientRect();
+      if (thRect.width > 0) {
+        segPrevPos[key] = { left: thRect.left - segRect.left, width: thRect.width };
+        return;
+      }
+    }
+    const active = seg.querySelector('button[aria-pressed="true"]');
+    if (active && active.offsetWidth > 0) {
+      segPrevPos[key] = { left: active.offsetLeft, width: active.offsetWidth };
+    }
+  }
+
+  function renderHead(animateInk) {
+    ensureShell();
+    const nav = $('#ut-nav');
+    if (nav) {
+      $$('button[data-tab]', nav).forEach((b) => {
+        if (b.dataset.tab === st.tab) b.setAttribute('aria-current', 'page');
+        else b.removeAttribute('aria-current');
+      });
+    }
+    const right = $('#ut-head-right');
+    if (right) {
+      const s = st.session || {};
+      const isViewer = s.is_shared || s.role === 'viewer' || s.mode === 'monitor';
+      const roleModeLabel = isViewer
+        ? '只读视角'
+        : s.role === 'operator'
+          ? '操作权限'
+          : s.mode === 'manage_exec'
+            ? '管理+终端'
+            : '管理模式';
+      const key = `${!!s.is_https}|${roleModeLabel}|${s.actor || ''}|${s.role || ''}`;
+      if (key !== lastHeadRightKey) {
+        right.innerHTML = `<span class="tag hide-sm ${s.is_https ? 'ok' : ''}">${s.is_https ? 'HTTPS · 安全连接' : '本地环回 HTTP'}</span>
+          <span class="tag hide-sm ${isViewer ? '' : 'blue'}">${roleModeLabel}</span>
+          <span class="tag">${esc((s.actor || '—') + ' · ' + (s.role || ''))}</span>
+          <button class="theme-btn" id="ut-theme-btn" data-act="toggle-theme" title="${esc(themeButtonLabel())}" aria-label="${esc(themeButtonLabel())}">${themeIconSvg(st.themePref)}</button>
+          <button class="btn ghost sm" data-act="logout">退出</button>`;
+        lastHeadRightKey = key;
+      }
+    }
+    scheduleNavInk(!!animateInk);
+  }
+
+  // Offline-safe & busy-safe node picker (#02): NEVER silently hides or auto-substitutes an unavailable target node!
   function renderNodePicker(idAttr, selectedNodeId, markSocksBusy = false) {
-    if (st.nodes.length <= 1) return '';
+    const online = isNodeOnline(selectedNodeId);
     const socksNodes = markSocksBusy
       ? new Set((st.tunnels || []).filter((t) => t.kind === 'socks').map((t) => t.node_id))
       : new Set();
-    return `<div class="field"><label for="${idAttr}">所属节点</label>
-      <select id="${idAttr}" class="select">
-        ${st.nodes.map((n) => {
-          const busy = socksNodes.has(n.id);
-          return `<option value="${esc(n.id)}" ${n.id === selectedNodeId ? 'selected' : ''} ${busy ? 'disabled' : ''}>#${esc(n.numeric_id)} ${esc(n.hostname || n.id)}${n.memo ? ' · ' + esc(n.memo) : ''}${busy ? '（已有代理）' : ''}</option>`;
-        }).join('')}
-      </select>
-    </div>`;
+    const selBusy = markSocksBusy && online && socksNodes.has(selectedNodeId);
+    const unavailable = !online || selBusy;
+    if (!unavailable && st.nodes.length <= 1) return '';
+    return `${!online ? `<div class="notice red">原目标节点（<code>${esc(selectedNodeId || '—')}</code>）已离线，请先重新选择在线节点后再提交。</div>` : selBusy ? `<div class="notice warn">原目标节点（<code>${esc(selectedNodeId)}</code>）已开启代理，请重新选择其他空闲节点。</div>` : ''}
+      <div class="field"><label for="${idAttr}">所属节点</label>
+        <select id="${idAttr}" class="select">
+          ${unavailable ? `<option value="" selected disabled>目标节点（${esc(selectedNodeId || '—')}）${!online ? '已离线' : '已有代理'}，请重新选择…</option>` : ''}
+          ${st.nodes.map((n) => {
+            const busy = socksNodes.has(n.id);
+            return `<option value="${esc(n.id)}" ${n.id === selectedNodeId && !busy ? 'selected' : ''} ${busy ? 'disabled' : ''}>#${esc(n.numeric_id)} ${esc(n.hostname || n.id)}${n.memo ? ' · ' + esc(n.memo) : ''}${busy ? '（已有代理）' : ''}</option>`;
+          }).join('')}
+        </select>
+      </div>`;
   }
 
   function nodeHumanLabel(nodeId) {
     const nd = (st.nodes || []).find((n) => n.id === nodeId);
-    if (!nd) return nodeId || '—';
+    if (!nd) return (nodeId || '—') + '（已离线）';
     return `#${nd.numeric_id} ${nd.hostname || nd.id}${nd.memo ? ' · ' + nd.memo : ''}`;
   }
 
-  function renderModal() {
+  function buildModalParts() {
     const m = st.modal;
-    if (!m) return '';
+    if (!m) return null;
+    const busyAttr = m.busy ? 'disabled' : '';
+    const busyCls = m.busy ? ' is-busy' : '';
     let title = '', body = '', foot = '';
 
     if (m.type === 'onboard') {
@@ -436,7 +976,7 @@
           ? m.addrDraft
           : smartConnectAddr((picked && picked.local_addr) || (listeners[0] && listeners[0].local_addr) || '');
         const isLoopAddr = /^(?:127\.|localhost:|\[::1\]:)/i.test(defaultAddr.trim());
-        const ttlVal = String(m.ttl || '600');
+        const ttlVal = String(m.ttl !== undefined ? m.ttl : '600');
         body = `<div class="notice">系统自动签发一次性接入令牌并生成默认开启断线重连的 <code>node.toml</code>，节点启动后自动上线。</div>
           ${listeners.length ? `<div class="field"><label for="ob-listener">接入端口（自动匹配对应协议）</label>
             <select id="ob-listener" class="select">
@@ -460,7 +1000,7 @@
               <option value="86400" ${ttlVal === '86400' ? 'selected' : ''}>24 小时</option>
             </select>
           </div>`;
-        foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="ob-issue">生成配置与令牌</button>`;
+        foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="ob-issue" ${busyAttr}>生成配置与令牌</button>`;
       } else {
         const r = m.result;
         body = `<div class="notice warn">${esc(r.security_note)}</div>
@@ -479,7 +1019,7 @@
       const showDomain = proto === 'raw_tls' || proto === 'wss' || proto === 'quic';
       const defPort = proto === 'raw' ? '9000' : proto === 'quic' ? '8443' : '9443';
       const defBind = m.bindDraft !== undefined ? m.bindDraft : ('127.0.0.1:' + defPort);
-      const scope = /^0\.0\.0\.0:/.test(defBind) ? 'all' : /^127\.0\.0\.1:/.test(defBind) ? 'loop' : 'custom';
+      const scope = /^0\.0\.0\.0:/.test(defBind.trim()) ? 'all' : /^127\.0\.0\.1:/.test(defBind.trim()) ? 'loop' : 'custom';
       title = '新增控制端监听端口';
       body = `<div class="notice">免重启立即生效，自动沿用当前 V3 证书安全策略。默认仅监听本机回环；需要外部节点连入时请显式切到「所有网卡」或填指定网卡 IP。</div>
         <div class="field"><label for="ls-proto">传输协议</label>
@@ -493,7 +1033,7 @@
         </div>
         <div class="field">
           <label for="ls-bind">监听地址 (ip:port)</label>
-          <div class="seg">
+          <div class="seg" data-seg="ls-scope">
             <button data-act="ls-scope:loop" aria-pressed="${scope === 'loop'}">仅本机 127.0.0.1</button>
             <button data-act="ls-scope:all" aria-pressed="${scope === 'all'}">所有网卡 0.0.0.0</button>
           </div>
@@ -508,7 +1048,7 @@
             ${showDomain ? `<div class="field"><label for="ls-domain">TLS SNI 域名（可选）</label><input id="ls-domain" class="input mono" value="${esc(m.domainDraft || '')}" placeholder="edge.example.com"></div>` : ''}
           </div>
         </details>`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="ls-submit">开启监听</button>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="ls-submit" ${busyAttr}>开启监听</button>`;
     } else if (m.type === 'add_dial') {
       const proto = m.proto || 'raw';
       title = '主动连入被动根节点';
@@ -523,25 +1063,26 @@
             <option value="quic" ${proto === 'quic' ? 'selected' : ''}>quic (UDP)</option>
           </select>
         </div>
-        <label class="row"><input id="dl-auto" type="checkbox" checked><span>控制端重启后自动重连</span></label>`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="dl-submit">开始连接</button>`;
+        <label class="row"><input id="dl-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动重连</span></label>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="dl-submit" ${busyAttr}>开始连接</button>`;
     } else if (m.type === 'acl') {
       const a = m.acl || {};
       const en = m.aclEnabled !== undefined ? m.aclEnabled : !!a.enabled;
+      const dis = en ? '' : 'disabled';
       title = '代理目标出口 ACL（SSRF 防护）';
       body = `${a.load_error ? `<div class="notice red">${esc(a.load_error)}。重新保存有效策略后将恢复正常状态。</div>` : ''}
         <div class="notice">作用于所有新建的 SOCKS5 / HTTP 代理连接与正向映射（不中断既有连接）。对 IP 字面量实时生效；域名按名称规则匹配，若需防止 DNS 解析至受限 IP，请同时在出口节点开启 <code>--sandbox</code>。禁止规则优先于允许规则。${a.persistent === false ? ' 当前为仅内存模式（未配置持久化路径），重启后不会保留。' : ''}</div>
         <label class="row"><input id="acl-en" type="checkbox" ${en ? 'checked' : ''}><span><b>启用目标出口拦截</b></span></label>
-        <div id="acl-sub-rules" class="stack ${en ? '' : 'disabled-group'}">
-          <label class="row"><input id="acl-meta" type="checkbox" ${a.block_cloud_metadata ? 'checked' : ''}><span>禁止访问云厂商元数据（169.254.169.254 / 100.100.100.200）</span></label>
-          <label class="row"><input id="acl-loop" type="checkbox" ${a.block_loopback ? 'checked' : ''}><span>禁止访问本机回环地址（127.0.0.0/8 / ::1 / localhost）</span></label>
-          <label class="row"><input id="acl-lan" type="checkbox" ${a.block_private_lan ? 'checked' : ''}><span>禁止访问私网段（10.0.0.0/8 / 172.16.0.0/12 / 192.168.0.0/16）</span></label>
-          <div class="field"><label for="acl-allow">仅允许访问的目标（每行一条 CIDR/IP/域名，留空表示不限）</label><textarea id="acl-allow" class="textarea mono">${esc((a.allow_rules || []).join('\n'))}</textarea></div>
-          <div class="field"><label for="acl-deny">明确禁止的目标（每行一条，优先于允许规则）</label><textarea id="acl-deny" class="textarea mono">${esc((a.deny_rules || []).join('\n'))}</textarea></div>
+        <div id="acl-sub-rules" class="stack ${en ? '' : 'disabled-group'}" ${en ? '' : 'inert'}>
+          <label class="row"><input id="acl-meta" type="checkbox" ${a.block_cloud_metadata ? 'checked' : ''} ${dis}><span>禁止访问云厂商元数据（169.254.169.254 / 100.100.100.200）</span></label>
+          <label class="row"><input id="acl-loop" type="checkbox" ${a.block_loopback ? 'checked' : ''} ${dis}><span>禁止访问本机回环地址（127.0.0.0/8 / ::1 / localhost）</span></label>
+          <label class="row"><input id="acl-lan" type="checkbox" ${a.block_private_lan ? 'checked' : ''} ${dis}><span>禁止访问私网段（10.0.0.0/8 / 172.16.0.0/12 / 192.168.0.0/16）</span></label>
+          <div class="field"><label for="acl-allow">仅允许访问的目标（每行一条 CIDR/IP/域名，留空表示不限）</label><textarea id="acl-allow" class="textarea mono" ${dis}>${esc((a.allow_rules || []).join('\n'))}</textarea></div>
+          <div class="field"><label for="acl-deny">明确禁止的目标（每行一条，优先于允许规则）</label><textarea id="acl-deny" class="textarea mono" ${dis}>${esc((a.deny_rules || []).join('\n'))}</textarea></div>
         </div>`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="acl-submit">${en ? '保存并启用' : '保存（保持关闭）'}</button>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="acl-submit" ${busyAttr}>${en ? '保存并启用' : '保存（保持关闭）'}</button>`;
     } else if (m.type === 'issue_cert') {
-      const ttlVal = String(m.ttl || '2592000');
+      const ttlVal = String(m.ttl !== undefined ? m.ttl : '2592000');
       title = '离线签发节点 V3 证书包';
       body = `<div class="notice">在离线内网节点运行 <code>undertow-node --init-identity node.id</code> 获取 64 位公钥，粘贴到下方即可签发证书包。</div>
         <div class="field"><label for="ic-pub">节点公钥（64 位十六进制）</label><input id="ic-pub" class="input mono" value="${esc(m.pubDraft || '')}" placeholder="粘贴 64 位 hex 公钥"></div>
@@ -555,7 +1096,7 @@
         </div>
         ${m.result ? `<div class="notice ok">已签发节点 UUID <code>${esc(m.result.uuid)}</code> · 证书序号 <code>${esc(m.result.serial)}</code></div>
           <a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(m.result.bundle_delivery_id)}">下载 node-${esc(m.result.uuid)}.bundle（仅限一次）</a>` : ''}`;
-      foot = `<button class="btn" data-act="close-modal">关闭</button><button class="btn primary" data-act="ic-submit">签发证书包</button>`;
+      foot = `<button class="btn" data-act="close-modal">关闭</button><button class="btn primary${busyCls}" data-act="ic-submit" ${busyAttr}>签发证书包</button>`;
     } else if (m.type === 'export_snapshot') {
       const r = m.result || {};
       title = '导出机密冷备快照';
@@ -566,9 +1107,10 @@
     } else if (m.type === 'map') {
       const ttlVal = Number(m.ttl || 0);
       const autoPort = m.autoPort !== false;
+      const targetOk = isNodeOnline(m.nodeId);
       title = '新建端口映射';
       body = `${renderNodePicker('mm-node', m.nodeId)}
-        <div class="seg">
+        <div class="seg" data-seg="mm-kind">
           <button data-act="mm-kind:forward" aria-pressed="${m.kind === 'forward'}">正向：控制端 → 节点内网</button>
           <button data-act="mm-kind:backward" aria-pressed="${m.kind === 'backward'}">反向：节点侧 → 控制端</button>
         </div>
@@ -576,11 +1118,11 @@
         ${m.kind === 'forward' ? `
           <div class="field">
             <label>控制端入口端口</label>
-            <div class="seg">
+            <div class="seg" data-seg="mm-portmode">
               <button data-act="mm-portmode:auto" aria-pressed="${autoPort}">自动分配空闲端口（推荐）</button>
               <button data-act="mm-portmode:custom" aria-pressed="${!autoPort}">指定监听地址</button>
             </div>
-            ${!autoPort ? `<input id="mm-src" class="input mono mt-xs" value="${esc(m.fwdSrc || '127.0.0.1:8080')}" placeholder="例如 127.0.0.1:8080">` : ''}
+            ${!autoPort ? `<input id="mm-src" class="input mono mt-xs" value="${esc(m.fwdSrc !== undefined ? m.fwdSrc : '127.0.0.1:8080')}" placeholder="例如 127.0.0.1:8080">` : ''}
           </div>
           <div class="field"><label for="mm-dst">节点内网目标地址</label><input id="mm-dst" class="input mono" value="${esc(m.fwdDst || '')}" placeholder="例如 172.16.0.10:80"></div>
         ` : `
@@ -596,21 +1138,22 @@
           </select>
         </div>
         ${ttlVal > 0 ? `<p class="xs">临时映射到期后自动停止并断开连接，不会跨重启恢复。</p>` : `<label class="row"><input id="mm-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复</span></label>`}`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="mm-submit">立即创建</button>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="mm-submit" ${(!targetOk || m.busy) ? 'disabled' : ''}>立即创建</button>`;
     } else if (m.type === 'socks') {
       const ttlVal = Number(m.ttl || 0);
       const genPw = m.genPw !== false;
       const autoPort = m.autoPort !== false;
+      const targetOk = isNodeOnline(m.nodeId) && !st.tunnels.some((t) => t.node_id === m.nodeId && t.kind === 'socks');
       title = '新建 SOCKS5 / HTTP 代理';
       body = `<div class="notice">单端口自动兼容 SOCKS5 (TCP/UDP) 与 HTTP CONNECT，客户端无需区分端口。</div>
         ${renderNodePicker('sk-node', m.nodeId, true)}
         <div class="field">
           <label>控制端入口端口</label>
-          <div class="seg">
+          <div class="seg" data-seg="sk-portmode">
             <button data-act="sk-portmode:auto" aria-pressed="${autoPort}">自动分配空闲端口（推荐）</button>
             <button data-act="sk-portmode:custom" aria-pressed="${!autoPort}">指定监听地址</button>
           </div>
-          ${!autoPort ? `<input id="sk-bind" class="input mono mt-xs" value="${esc(m.bindDraft || '127.0.0.1:10808')}" placeholder="例如 127.0.0.1:10808">` : ''}
+          ${!autoPort ? `<input id="sk-bind" class="input mono mt-xs" value="${esc(m.bindDraft !== undefined ? m.bindDraft : '127.0.0.1:10808')}" placeholder="例如 127.0.0.1:10808">` : ''}
         </div>
         <div class="field"><label for="sk-user">认证用户名（${genPw ? '留空自动设为 ut' : '留空表示无认证'}）</label><input id="sk-user" class="input" value="${esc(m.userDraft || '')}" placeholder="${genPw ? '留空自动使用 ut' : '留空表示无密码认证'}"></div>
         <label class="row"><input id="sk-gen" type="checkbox" ${genPw ? 'checked' : ''}><span>自动生成高强度随机密码（仅展示一次，加密保存）</span></label>
@@ -624,8 +1167,9 @@
           </select>
         </div>
         ${ttlVal > 0 ? `<p class="xs">临时代理到期后自动停止并清理连接，不会跨重启恢复。</p>` : `<label class="row"><input id="sk-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复</span></label>`}`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="sk-submit">开启代理</button>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="sk-submit" ${(!targetOk || m.busy) ? 'disabled' : ''}>开启代理</button>`;
     } else if (m.type === 'cascade') {
+      const targetOk = isNodeOnline(m.nodeId);
       const ndLabel = nodeHumanLabel(m.nodeId);
       const shortNd = (st.nodes || []).find((n) => n.id === m.nodeId);
       const shortTag = shortNd ? ('#' + shortNd.numeric_id) : m.nodeId;
@@ -640,7 +1184,8 @@
         : m.mode === 'connect'
           ? `令 ${shortTag} 主动连接`
           : '通过 SSH 级联';
-      body = `<div class="seg">
+      body = `${!targetOk ? `<div class="notice red">目标节点（<code>${esc(m.nodeId)}</code>）已离线，无法执行级联操作。</div>` : ''}
+        <div class="seg" data-seg="cas-mode">
           <button data-act="cas-mode:listen" aria-pressed="${m.mode === 'listen'}">等待下级连入</button>
           <button data-act="cas-mode:connect" aria-pressed="${m.mode === 'connect'}">主动连被动节点</button>
           <button data-act="cas-mode:sshtunnel" aria-pressed="${m.mode === 'sshtunnel'}">SSH 隧道级联</button>
@@ -665,12 +1210,13 @@
             </div>
           </details>
         ` : `<div class="field"><label for="cas-addr">被动节点地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.connectAddr || '')}" placeholder="10.0.0.9:9009"></div>`}`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="cas-submit">${esc(submitVerb)}</button>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="cas-submit" ${(!targetOk || m.busy) ? 'disabled' : ''}>${esc(submitVerb)}</button>`;
     } else if (m.type === 'revoke') {
       const ndLabel = nodeHumanLabel(m.nodeId);
       title = m.report ? '节点吊销结果报告' : '危险操作：永久吊销节点身份';
       if (!m.report) {
         const pv = m.preview || {};
+        const canConfirm = !!(m.acked && m.preview && !m.busy);
         body = `<dl class="kv">
           <dt>目标节点</dt><dd><b>${esc(ndLabel)}</b></dd>
           <dt>节点 UUID</dt><dd class="mono">${esc(m.nodeId)}</dd>
@@ -678,8 +1224,8 @@
           <dt>证书序号</dt><dd class="mono">${esc(pv.cert_serial || '无')}</dd>
           <dt>受影响下级</dt><dd>${esc(pv.affected_descendants || 0)} 台（下级身份保留，仅链路断开）</dd>
         </dl>
-        <label class="check-confirm"><input id="rev-ack" type="checkbox" ${m.acked ? 'checked' : ''}><span>我确认永久吊销 <b>${esc(ndLabel)}</b> 的证书：将立即断开其连接并拒绝后续重连，此操作不可撤销。</span></label>`;
-        foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn danger" id="rev-confirm-btn" data-act="rev-confirm" ${m.acked ? '' : 'disabled'}>永久吊销身份</button>`;
+        <label class="check-confirm"><input id="rev-ack" type="checkbox" ${m.acked ? 'checked' : ''} ${m.busy ? 'disabled' : ''}><span>我确认永久吊销 <b>${esc(ndLabel)}</b> 的证书：将立即断开其连接并拒绝后续重连，此操作不可撤销。</span></label>`;
+        foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn danger${busyCls}" id="rev-confirm-btn" data-act="rev-confirm" ${canConfirm ? '' : 'disabled'}>永久吊销身份</button>`;
       } else {
         const r = m.report;
         body = `<div class="notice ${r.state === 'completed' ? 'ok' : 'warn'}">${esc(r.message)}</div>
@@ -694,14 +1240,16 @@
         foot = `<button class="btn primary" data-act="close-modal">关闭</button>`;
       }
     } else if (m.type === 'shutdown') {
+      const targetOk = isNodeOnline(m.nodeId);
       title = '优雅下线节点 · ' + nodeHumanLabel(m.nodeId);
-      body = `<div class="notice warn">仅通知目标节点退出进程，不会吊销其证书；后续需要时仍可重新拉起接入。</div>`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn danger" data-act="shutdown-confirm">确认发送下线指令</button>`;
+      body = `${!targetOk ? `<div class="notice red">目标节点已离线，无需再次下线。</div>` : `<div class="notice warn">仅通知目标节点退出进程，不会吊销其证书；后续需要时仍可重新拉起接入。</div>`}`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn danger${busyCls}" data-act="shutdown-confirm" ${(!targetOk || m.busy) ? 'disabled' : ''}>确认发送下线指令</button>`;
     } else if (m.type === 'restore_grant') {
-      const ttlVal = String(m.ttl || '3600');
+      const ttlVal = String(m.ttl !== undefined ? m.ttl : '3600');
+      const defUuid = m.uuidDraft !== undefined ? m.uuidDraft : (st.selectedId && st.selectedId !== 'ctrl' ? st.selectedId : '');
       title = '签发节点监听恢复授权';
-      body = `<div class="field"><label for="rg-uuid">节点 UUID</label><input id="rg-uuid" class="input mono" value="${esc(st.selectedId && st.selectedId !== 'ctrl' ? st.selectedId : '')}"></div>
-        <div class="field"><label for="rg-listen">授权恢复监听地址</label><input id="rg-listen" class="input mono" placeholder="0.0.0.0:9001"></div>
+      body = `<div class="field"><label for="rg-uuid">节点 UUID</label><input id="rg-uuid" class="input mono" value="${esc(defUuid)}"></div>
+        <div class="field"><label for="rg-listen">授权恢复监听地址</label><input id="rg-listen" class="input mono" value="${esc(m.listenDraft || '')}" placeholder="0.0.0.0:9001"></div>
         <div class="field"><label for="rg-ttl">授权有效期</label>
           <select id="rg-ttl" class="select">
             <option value="3600" ${ttlVal === '3600' ? 'selected' : ''}>1 小时（推荐）</option>
@@ -711,20 +1259,24 @@
           </select>
         </div>
         ${m.deliveryId ? `<a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(m.deliveryId)}">下载 restore-grant.txt（仅限一次）</a>` : ''}`;
-      foot = `<button class="btn" data-act="close-modal">关闭</button><button class="btn primary" data-act="rg-submit">签发授权</button>`;
+      foot = `<button class="btn" data-act="close-modal">关闭</button><button class="btn primary${busyCls}" data-act="rg-submit" ${busyAttr}>签发授权</button>`;
     } else if (m.type === 'snapshot') {
       const hasConflicts = !!(m.preview && Number(m.preview.binding_conflicts || 0) > 0);
+      const previewValid = !!(m.preview && m.previewSeq === (m.snContentSeq || 0) && !m.snReading);
+      const canImport = previewValid && !hasConflicts && !m.busy;
       title = '导入冷备快照';
       body = `<div class="notice warn">导入前将先使用本机信任根只读验签，预览差异并与当前内容摘要绑定后再正式合并（单次上限 12 MiB）。</div>
+        ${m.snReadError ? `<div class="notice red" role="alert">${esc(m.snReadError)}</div>` : ''}
+        ${m.snReading ? `<div class="notice" role="status">正在读取所选快照文件…</div>` : ''}
         <div class="field"><label for="sn-file">方式一：直接选择导出的冷备快照文件（推荐，选完自动验签预览）</label><input id="sn-file" class="input" type="file" accept=".hex,.txt"></div>
         <div class="field"><label for="sn-hex">方式二：或手动粘贴快照十六进制内容</label><textarea id="sn-hex" class="textarea mono">${esc(m.hex || '')}</textarea></div>
-        ${m.preview ? `<dl class="kv">
+        ${previewValid ? `<dl class="kv">
           <dt>修订号变更</dt><dd class="mono">#${esc(m.preview.local_revision)} → #${esc(m.preview.snapshot_revision)}</dd>
           <dt>快照节点 / 新增 / 冲突</dt><dd>${esc(m.preview.snapshot_nodes)} / +${esc(m.preview.new_nodes)} / 冲突 ${esc(m.preview.binding_conflicts)}</dd>
           <dt>吊销记录合并</dt><dd>+${esc(m.preview.added_revocations)} 条</dd>
           <dt>已核验内容摘要</dt><dd class="mono">${esc((m.previewSha256 || '').slice(0, 16))}…</dd>
         </dl>${hasConflicts ? `<div class="notice red">检测到 ${esc(m.preview.binding_conflicts)} 处节点身份绑定冲突，已禁用导入按钮。请先排查冲突节点。</div>` : ''}` : ''}`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn" data-act="sn-preview">1. 验签预览</button>${m.preview ? `<button class="btn primary" data-act="sn-import" ${hasConflicts ? 'disabled' : ''}>2. 确认导入</button>` : ''}`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn${m.busy ? ' is-busy' : ''}" data-act="sn-preview" ${(m.busy || m.snReading) ? 'disabled' : ''}>1. 验签预览</button>${previewValid ? `<button class="btn primary${m.busy ? ' is-busy' : ''}" data-act="sn-import" ${canImport ? '' : 'disabled'}>2. 确认导入</button>` : ''}`;
     } else if (m.type === 'info') {
       title = m.title;
       body = `<div class="notice">${esc(m.text)}</div>
@@ -733,21 +1285,313 @@
       foot = `<button class="btn primary" data-act="close-modal">知道了</button>`;
     }
 
-    return `<div class="backdrop" data-act="backdrop"><div class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}">
-      <div class="modal-head"><h2>${esc(title)}</h2><button class="btn ghost sm" data-act="close-modal">关闭</button></div>
-      <div class="modal-body">${body}</div>
-      <div class="modal-foot">${foot}</div>
-    </div></div>`;
+    return { title, body, foot };
   }
 
+  function getFocusableIn(container) {
+    if (!container) return [];
+    return [...container.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], summary, [tabindex]:not([tabindex="-1"])')]
+      .filter((el) => {
+        if (el.closest('[inert]') || el.hasAttribute('hidden') || el.classList.contains('is-hidden')) return false;
+        const det = el.closest('details:not([open])');
+        if (det && !el.closest('summary')) return false;
+        return true;
+      });
+  }
+
+  function focusDialogDefault(container, preferSel) {
+    if (!container) return;
+    if (preferSel) {
+      const pref = container.querySelector(preferSel);
+      if (pref && !pref.disabled && !pref.closest('[inert]')) {
+        try { pref.focus(); } catch (_) {}
+        return;
+      }
+    }
+    const items = getFocusableIn(container);
+    const preferred = items.find((el) => /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) || items[0];
+    if (preferred) {
+      try { preferred.focus(); } catch (_) {}
+    }
+  }
+
+  function captureFocusRef() {
+    const ae = document.activeElement;
+    if (!ae || ae === document.body) return null;
+    return {
+      el: ae,
+      act: ae.dataset && ae.dataset.act ? ae.dataset.act : '',
+      id: ae.id || ''
+    };
+  }
+
+  function restoreFocusFrom(ref) {
+    if (st.modal || st.terminal) return;
+    const ae = document.activeElement;
+    if (ae && ae !== document.body && !ae.closest('#ut-modal-layer') && !ae.closest('#ut-term-layer')) {
+      return; // User already moved focus elsewhere — never steal it (#09)!
+    }
+    if (ref && ref.el && ref.el.isConnected && !ref.el.disabled && !ref.el.closest('[inert]')) {
+      try { ref.el.focus(); return; } catch (_) {}
+    }
+    if (ref && ref.id) {
+      const byId = document.getElementById(ref.id);
+      if (byId && !byId.disabled) { try { byId.focus(); return; } catch (_) {} }
+    }
+    if (ref && ref.act) {
+      const byAct = document.querySelector('[data-act="' + CSS.escape(ref.act) + '"]');
+      if (byAct && !byAct.disabled) { try { byAct.focus(); return; } catch (_) {} }
+    }
+    const activeTabBtn = $('#ut-nav button[aria-current="page"]');
+    if (activeTabBtn) { try { activeTabBtn.focus(); } catch (_) {} }
+  }
+
+  function renderModalLayer(opts = {}) {
+    ensureShell();
+    syncOverlayInert();
+    const layer = $('#ut-modal-layer');
+    if (!layer) return;
+    if (!st.modal) {
+      if (!layer.querySelector('.backdrop.is-closing')) layer.innerHTML = '';
+      return;
+    }
+    const parts = buildModalParts();
+    if (!parts) return;
+    const gen = ++modalCloseGen;
+
+    const existingBd = layer.querySelector('.backdrop');
+    const existingModal = existingBd && existingBd.querySelector('.modal');
+    if (existingBd && existingModal && existingBd.classList.contains('is-open')) {
+      existingBd.classList.remove('is-closing');
+      existingBd.removeAttribute('inert');
+      existingModal.setAttribute('aria-label', parts.title);
+      const h2 = existingModal.querySelector('.modal-head h2');
+      const bodyEl = existingModal.querySelector('.modal-body');
+      const footEl = existingModal.querySelector('.modal-foot');
+      if (h2) h2.textContent = parts.title;
+      if (bodyEl) {
+        bodyEl.innerHTML = parts.body;
+        if (opts.animateBody) {
+          animRun(bodyEl, [
+            { opacity: 0.4, transform: 'translateY(4px)' },
+            { opacity: 1, transform: 'translateY(0)' }
+          ], MOTION.tMicro, MOTION.out);
+        }
+      }
+      if (footEl) footEl.innerHTML = parts.foot;
+      requestAnimationFrame(() => {
+        if (gen !== modalCloseGen || !st.modal) return;
+        syncSegThumbs(existingModal, opts.segKey || null);
+        if (opts.focusSel) {
+          focusDialogDefault(existingModal, opts.focusSel);
+        } else if (!existingModal.contains(document.activeElement)) {
+          // #09: Replacing modal body/footer dropped focus to body — pull focus safely inside dialog!
+          focusDialogDefault(existingModal, '[data-act="close-modal"]');
+        }
+      });
+      return;
+    }
+
+    layer.innerHTML = `<div class="backdrop" data-act="backdrop"><div class="modal" role="dialog" aria-modal="true" aria-label="${esc(parts.title)}">
+      <div class="modal-head"><h2>${esc(parts.title)}</h2><button class="btn ghost sm" data-act="close-modal">关闭</button></div>
+      <div class="modal-body">${parts.body}</div>
+      <div class="modal-foot">${parts.foot}</div>
+    </div></div>`;
+    const bd = layer.querySelector('.backdrop');
+    const modalEl = layer.querySelector('.modal');
+    // Double-rAF entrance (#17) guarantees initial opacity:0 frame paints before transitioning to .is-open.
+    requestAnimationFrame(() => {
+      if (gen !== modalCloseGen || !st.modal) return;
+      syncSegThumbs(modalEl, null);
+      requestAnimationFrame(() => {
+        if (gen !== modalCloseGen || !st.modal) return;
+        if (bd) bd.classList.add('is-open');
+        focusDialogDefault(modalEl, opts.focusSel || null);
+      });
+    });
+  }
+
+  function openModal(modalObj, triggerRef) {
+    if (st.terminal) return; // #09: Enforce single active overlay — never stack under active terminal.
+    if (!st.modal) lastFocusRef = triggerRef || captureFocusRef();
+    modalReqSeq += 1;
+    modalCloseGen += 1;
+    const wasOpen = !!st.modal;
+    st.modal = Object.assign({ busy: false }, modalObj);
+    renderModalLayer({ animateBody: wasOpen });
+  }
+
+  // #06: Synchronize modal footer busy/disabled state even if footer was rebuilt while request was in flight!
+  function syncModalBusyUI(mRef) {
+    if (st.modal !== mRef) return;
+    const footEl = $('#ut-modal-layer .modal-foot');
+    const parts = buildModalParts();
+    if (footEl && parts) {
+      footEl.innerHTML = parts.foot;
+    }
+    if (mRef.type === 'revoke') {
+      const ackEl = $('#rev-ack');
+      if (ackEl) ackEl.disabled = !!mRef.busy;
+    }
+  }
+
+  function closeModal() {
+    if (!st.modal) return;
+    modalReqSeq += 1;
+    const gen = ++modalCloseGen;
+    st.modal = null;
+    syncOverlayInert();
+    const layer = $('#ut-modal-layer');
+    const bd = layer && layer.querySelector('.backdrop');
+    const focusRef = lastFocusRef;
+    lastFocusRef = null;
+
+    const finish = () => {
+      if (gen !== modalCloseGen) return;
+      if (layer) layer.innerHTML = '';
+      flushPendingRender();
+      restoreFocusFrom(focusRef);
+    };
+
+    const closeDur = MOTION.dur(MOTION.tMicro);
+    if (!bd || closeDur === 0) {
+      finish();
+      return;
+    }
+    bd.setAttribute('inert', '');
+    bd.classList.remove('is-open');
+    bd.classList.add('is-closing');
+    setTimeout(finish, closeDur);
+  }
+
+  function bindTermInput() {
+    const termIn = $('#term-in');
+    if (!termIn || termIn.dataset.bound === '1') return;
+    termIn.dataset.bound = '1';
+    if (!termIn.disabled) termIn.focus();
+    termIn.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') { e.preventDefault(); sendTerminalInput(); }
+      else if (e.key === 'ArrowUp' && st.terminal && st.terminal.history.length) {
+        e.preventDefault();
+        st.terminal.histIdx = Math.max(0, st.terminal.histIdx - 1);
+        termIn.value = st.terminal.history[st.terminal.histIdx] || '';
+      } else if (e.key === 'ArrowDown' && st.terminal && st.terminal.history.length) {
+        e.preventDefault();
+        st.terminal.histIdx = Math.min(st.terminal.history.length, st.terminal.histIdx + 1);
+        termIn.value = st.terminal.history[st.terminal.histIdx] || '';
+      }
+    });
+  }
+
+  function flushTermOutput() {
+    termOutRaf = 0;
+    const out = $('#term-out');
+    if (!out || !st.terminal) return;
+    const nearBottom = (out.scrollHeight - out.scrollTop - out.clientHeight) <= 36;
+    out.textContent = st.terminal.output;
+    if (nearBottom) out.scrollTop = out.scrollHeight;
+  }
+
+  function renderTermLayer(animateBody) {
+    ensureShell();
+    syncOverlayInert();
+    const layer = $('#ut-term-layer');
+    if (!layer) return;
+    if (!st.terminal) {
+      if (!layer.querySelector('.backdrop.is-closing')) layer.innerHTML = '';
+      return;
+    }
+    const gen = ++termCloseGen;
+    const html = window.UTViews.terminal(st, h);
+    const existingBd = layer.querySelector('.backdrop');
+    if (existingBd && existingBd.classList.contains('is-open')) {
+      existingBd.classList.remove('is-closing');
+      existingBd.removeAttribute('inert');
+      const tmp = document.createElement('div');
+      tmp.innerHTML = html;
+      const nextModal = tmp.querySelector('.modal');
+      const curModal = existingBd.querySelector('.modal');
+      if (curModal && nextModal) {
+        curModal.innerHTML = nextModal.innerHTML;
+        const bodyEl = curModal.querySelector('.modal-body');
+        if (animateBody && bodyEl) {
+          animRun(bodyEl, [
+            { opacity: 0.45, transform: 'translateY(4px)' },
+            { opacity: 1, transform: 'translateY(0)' }
+          ], MOTION.tMicro, MOTION.out);
+        }
+        const out = $('#term-out');
+        if (out) out.scrollTop = out.scrollHeight;
+        bindTermInput();
+        focusDialogDefault(curModal, st.terminal.awaitingSsh ? '#ssh-addr' : (st.terminal.connected ? '#term-in' : '[data-act="term:close"]'));
+        return;
+      }
+    }
+
+    layer.innerHTML = html;
+    const bd = layer.querySelector('.backdrop');
+    const modalEl = layer.querySelector('.modal');
+    requestAnimationFrame(() => {
+      if (gen !== termCloseGen || !st.terminal) return;
+      requestAnimationFrame(() => {
+        if (gen !== termCloseGen || !st.terminal) return;
+        if (bd) bd.classList.add('is-open');
+        const out = $('#term-out');
+        if (out) out.scrollTop = out.scrollHeight;
+        bindTermInput();
+        focusDialogDefault(modalEl, st.terminal.awaitingSsh ? '#ssh-addr' : (st.terminal.connected ? '#term-in' : '[data-act="term:close"]'));
+      });
+    });
+  }
+
+  function ancestorEdgeSet(selectedId) {
+    const set = new Set();
+    if (!selectedId) return set;
+    const byId = Object.fromEntries((st.nodes || []).map((n) => [n.id, n]));
+    if (selectedId === 'ctrl') {
+      (st.nodes || []).forEach((n) => {
+        if (!n.parent_id || n.parent_id === 'ctrl') set.add('ctrl->' + n.id);
+      });
+      return set;
+    }
+    let cur = byId[selectedId];
+    const seen = new Set();
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      const pid = cur.parent_id || 'ctrl';
+      set.add(pid + '->' + cur.id);
+      if (pid === 'ctrl') break;
+      cur = byId[pid];
+    }
+    return set;
+  }
+
+  function syncWireHot() {
+    const svg = $('#ut-wires');
+    if (!svg) return;
+    const hotEdges = ancestorEdgeSet(st.selectedId);
+    let anyHot = false;
+    $$('.wire', svg).forEach((p) => {
+      const isHot = hotEdges.has(p.dataset.edge || '');
+      p.classList.toggle('hot', isHot);
+      if (isHot) anyHot = true;
+    });
+    svg.classList.toggle('has-hot', anyHot);
+  }
+
+  // Reuses existing SVG <path> elements when topology edges are unchanged (#18).
   function drawWires() {
     const board = $('#ut-board');
     const svg = $('#ut-wires');
     if (!board || !svg) return;
     const bRect = board.getBoundingClientRect();
+    if (bRect.width <= 0 || bRect.height <= 0) return;
     const rects = {};
     $$('.node-card', board).forEach((el) => { rects[el.dataset.node] = el.getBoundingClientRect(); });
-    const paths = [];
+    const hotEdges = ancestorEdgeSet(st.selectedId);
+    const edges = [];
+    let anyHot = false;
     $$('.node-card[data-parent]', board).forEach((el) => {
       const id = el.dataset.node;
       const pid = el.dataset.parent;
@@ -756,64 +1600,382 @@
       const x1 = p.right - bRect.left, y1 = (p.top + p.bottom) / 2 - bRect.top;
       const x2 = c.left - bRect.left, y2 = (c.top + c.bottom) / 2 - bRect.top;
       const xm = (x1 + x2) / 2;
-      const hot = id === st.selectedId || pid === st.selectedId;
-      paths.push(`<path class="wire ${hot ? 'hot' : ''}" d="M${x1} ${y1} C${xm} ${y1}, ${xm} ${y2}, ${x2} ${y2}"/>`);
+      const edgeKey = pid + '->' + id;
+      const hot = hotEdges.has(edgeKey);
+      if (hot) anyHot = true;
+      edges.push({
+        key: edgeKey,
+        hot,
+        d: `M${x1.toFixed(1)} ${y1.toFixed(1)} C${xm.toFixed(1)} ${y1.toFixed(1)}, ${xm.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`
+      });
     });
-    svg.innerHTML = paths.join('');
+    svg.classList.toggle('has-hot', anyHot);
+    const existing = $$('.wire', svg);
+    const canReuse = existing.length === edges.length && edges.every((e, i) => existing[i].dataset.edge === e.key);
+    if (canReuse) {
+      for (let i = 0; i < edges.length; i++) {
+        existing[i].setAttribute('d', edges[i].d);
+        existing[i].classList.toggle('hot', edges[i].hot);
+      }
+    } else {
+      svg.innerHTML = edges.map((e) => `<path class="wire${e.hot ? ' hot' : ''}" data-edge="${esc(e.key)}" d="${e.d}"/>`).join('');
+    }
   }
 
-  function render() {
-    const viewFn = window.UTViews[st.tab] || window.UTViews.topology;
-    const app = $('#app');
-    const foot = footerState();
-    app.innerHTML = renderHeader()
-      + `<main class="main">${viewFn(st, h)}</main>`
-      + `<footer class="foot"><span id="ut-foot-status" class="${foot.cls}">${esc(foot.text)}</span><span>Undertow 控制台</span></footer>`
-      + renderModal()
-      + window.UTViews.terminal(st, h)
-      + `<div id="ut-toast" class="toast" role="status">${esc(st.toast)}</div>`;
-    requestAnimationFrame(drawWires);
+  function scheduleWires() {
+    if (wiresRaf) return;
+    wiresRaf = requestAnimationFrame(() => {
+      wiresRaf = 0;
+      drawWires();
+    });
+  }
+
+  function observeBoard() {
+    if (boardResizeObs) {
+      boardResizeObs.disconnect();
+      boardResizeObs = null;
+    }
+    const board = $('#ut-board');
+    if (board && window.ResizeObserver) {
+      boardResizeObs = new ResizeObserver(() => scheduleWires());
+      boardResizeObs.observe(board);
+    }
+  }
+
+  function bindMemoInput() {
+    const memoIn = $('#memo-input');
+    if (!memoIn || memoIn.dataset.bound === '1') return;
+    memoIn.dataset.bound = '1';
+    let composing = false;
+    if (!st.memoConflict) {
+      memoIn.focus();
+      memoIn.setSelectionRange(memoIn.value.length, memoIn.value.length);
+    }
+    memoIn.addEventListener('compositionstart', () => { composing = true; });
+    memoIn.addEventListener('compositionend', () => { composing = false; });
+    memoIn.addEventListener('input', (e) => { st.memoDraft = e.target.value; memoDraftVer += 1; });
+    memoIn.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229 || composing) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (st.memoConflict) {
+          toast('请先核对上方他人修改内容，确认无误后点击「覆盖保存」');
+          return;
+        }
+        const saveBtn = $('[data-act="memo:save"]');
+        if (saveBtn) withBusy(saveBtn, () => saveMemo(false));
+        else saveMemo(false);
+      } else if (e.key === 'Escape') {
+        memoEditSeq += 1;
+        st.editingMemo = false;
+        st.memoConflict = null;
+        renderDrawerOnly(false);
+        flushPendingRender();
+      }
+    });
+  }
+
+  function renderDrawerOnly(animate) {
+    const slot = $('#ut-drawer-slot');
+    if (!slot) return;
+    if (!st.drawerOpen) {
+      slot.innerHTML = '';
+      return;
+    }
+    slot.innerHTML = window.UTViews.topologyDrawer(st, h);
+    if (animate) {
+      const aside = slot.firstElementChild;
+      animRun(aside, [
+        { opacity: 0.45, transform: 'translateY(4px)' },
+        { opacity: 1, transform: 'translateY(0)' }
+      ], MOTION.tMicro, MOTION.out);
+    }
+    bindMemoInput();
+  }
+
+  function toggleDrawerInPlace(open) {
+    if (!open && st.editingMemo) {
+      toast('请先保存或取消当前备注编辑');
+      shakeEl($('#memo-input'));
+      return;
+    }
+    const split = $('#ut-topo-split');
+    const slot = $('#ut-drawer-slot');
+    if (!split || !slot) {
+      st.drawerOpen = open;
+      renderMain({});
+      return;
+    }
+    const gen = ++drawerAnimGen;
+    st.drawerOpen = open;
+    const openBtn = $('#ut-drawer-open-btn');
+    if (openBtn) openBtn.classList.toggle('is-hidden', open);
+    const stacked = window.innerWidth <= 1100;
+
+    if (open) {
+      split.classList.remove('no-drawer');
+      slot.innerHTML = window.UTViews.topologyDrawer(st, h);
+      const aside = slot.firstElementChild;
+      animRun(aside, stacked
+        ? [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'translateY(0)' }]
+        : [{ opacity: 0, transform: 'translateX(12px)' }, { opacity: 1, transform: 'translateX(0)' }],
+        MOTION.tUi, MOTION.out);
+      bindMemoInput();
+      scheduleWires();
+      return;
+    }
+
+    const aside = slot.firstElementChild;
+    const dur = MOTION.dur(MOTION.tMicro);
+    if (!aside || dur === 0) {
+      slot.innerHTML = '';
+      split.classList.add('no-drawer');
+      scheduleWires();
+      return;
+    }
+    aside.setAttribute('inert', '');
+    const finishClose = () => {
+      if (gen !== drawerAnimGen || st.drawerOpen) return;
+      slot.innerHTML = '';
+      split.classList.add('no-drawer');
+      scheduleWires();
+    };
+    const a = animRun(aside, stacked
+      ? [{ opacity: 1, transform: 'translateY(0)' }, { opacity: 0, transform: 'translateY(6px)' }]
+      : [{ opacity: 1, transform: 'translateX(0)' }, { opacity: 0, transform: 'translateX(10px)' }],
+      dur, MOTION.exit);
+    if (a) {
+      a.addEventListener('finish', finishClose, { once: true });
+      a.addEventListener('cancel', finishClose, { once: true });
+    } else {
+      setTimeout(finishClose, dur);
+    }
+  }
+
+  function selectNodeInPlace(nodeId) {
+    if (st.editingMemo && st.selectedId !== nodeId) {
+      toast('请先保存或取消当前备注编辑');
+      shakeEl($('#memo-input'));
+      return;
+    }
+    if (st.selectedId === nodeId && st.drawerOpen) return;
+    const prevId = st.selectedId;
+    st.selectedId = nodeId;
+    const body = $('#ut-topo-body');
+    if (body) {
+      if (prevId) {
+        const prevBtn = body.querySelector('[data-act="select:' + CSS.escape(prevId) + '"]');
+        if (prevBtn) prevBtn.setAttribute('aria-pressed', 'false');
+      }
+      const nextBtn = body.querySelector('[data-act="select:' + CSS.escape(nodeId) + '"]');
+      if (nextBtn) nextBtn.setAttribute('aria-pressed', 'true');
+    }
+    syncWireHot();
+    if (!st.drawerOpen) {
+      toggleDrawerInPlace(true);
+    } else {
+      renderDrawerOnly(true);
+    }
+    // #14: On stacked narrow/mobile layout, scroll drawer into view gently so details aren't off-screen.
+    if (window.innerWidth <= 1100) {
+      const slot = $('#ut-drawer-slot');
+      if (slot && slot.scrollIntoView) {
+        slot.scrollIntoView({ behavior: MOTION.reduced() ? 'auto' : 'smooth', block: 'nearest' });
+      }
+    }
+    if (st.pendingRender && !isUserInteracting()) {
+      queueMicrotask(() => flushPendingRender());
+    }
+  }
+
+  function renderTopoBodyOnly(animate) {
+    const body = $('#ut-topo-body');
+    if (!body) return;
+    lastRenderedSearch = st.search;
+    body.innerHTML = window.UTViews.topologyBody(st, h);
+    if (animate) {
+      animRun(body, [
+        { opacity: 0.45, transform: 'translateY(4px)' },
+        { opacity: 1, transform: 'translateY(0)' }
+      ], MOTION.tMicro, MOTION.out);
+    }
+    observeBoard();
+    scheduleWires();
+  }
+
+  function renderFileQueueOnly() {
+    const q = $('#ut-file-queue');
+    if (!q || !window.UTViews.fileQueue) return;
+    q.innerHTML = window.UTViews.fileQueue(st, h);
+    syncProgressBars();
+  }
+
+  // Idempotent splitter drag release (#08): safe across main rebuild, blur, narrow resize, pointercancel.
+  function cancelSplitterDrag(persist = true) {
+    if (!isDraggingSplitter) return;
+    isDraggingSplitter = false;
+    const pid = activeDragPointerId;
+    activeDragPointerId = null;
+    if (dragRaf) { cancelAnimationFrame(dragRaf); dragRaf = 0; }
+    if (dragCleanupFallback) { dragCleanupFallback(); dragCleanupFallback = null; }
+    document.body.classList.remove('is-resizing');
+    const sp = $('#ut-splitter');
+    if (sp) {
+      sp.classList.remove('dragging');
+      if (pid !== null) {
+        try { sp.releasePointerCapture(pid); } catch (_) {}
+      }
+    }
+    if (persist) applyDrawerWidth(dragLatestW, true);
+    scheduleWires();
+    flushPendingRender();
+  }
+
+  function bindSplitter() {
+    const sp = $('#ut-splitter');
+    const split = $('#ut-topo-split');
+    if (!sp || !split || sp.dataset.bound === '1') return;
+    sp.dataset.bound = '1';
+    const initRaw = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--drawer-w'));
+    if (Number.isFinite(initRaw)) {
+      const r = Math.round(initRaw);
+      sp.setAttribute('aria-valuenow', String(r));
+      sp.setAttribute('aria-valuetext', r + ' 像素');
+    }
+
+    let startX = 0;
+    let startW = DEFAULT_DRAWER_W;
+
+    const currentW = () => {
+      const slot = $('#ut-drawer-slot');
+      if (slot && slot.offsetWidth >= 280) return slot.offsetWidth;
+      const raw = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--drawer-w'));
+      return Number.isFinite(raw) ? raw : DEFAULT_DRAWER_W;
+    };
+
+    sp.addEventListener('pointerdown', (e) => {
+      if (isDraggingSplitter) return;
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (window.innerWidth <= 1100 || !st.drawerOpen) return;
+      e.preventDefault();
+      isDraggingSplitter = true;
+      activeDragPointerId = e.pointerId;
+      startX = e.clientX;
+      startW = currentW();
+      dragLatestW = startW;
+      const splitW = split.getBoundingClientRect().width;
+      dragMaxW = Math.max(320, Math.min(540, splitW - 360));
+      sp.classList.add('dragging');
+      document.body.classList.add('is-resizing');
+      try {
+        sp.setPointerCapture(e.pointerId);
+      } catch (_) {
+        const onWinUp = (we) => { if (we.pointerId === activeDragPointerId) cancelSplitterDrag(true); };
+        window.addEventListener('pointerup', onWinUp);
+        window.addEventListener('pointercancel', onWinUp);
+        dragCleanupFallback = () => {
+          window.removeEventListener('pointerup', onWinUp);
+          window.removeEventListener('pointercancel', onWinUp);
+        };
+      }
+    });
+
+    sp.addEventListener('pointermove', (e) => {
+      if (!isDraggingSplitter || e.pointerId !== activeDragPointerId) return;
+      dragLatestW = Math.max(300, Math.min(dragMaxW, startW + (startX - e.clientX)));
+      if (!dragRaf) {
+        dragRaf = requestAnimationFrame(() => {
+          dragRaf = 0;
+          applyDrawerWidth(dragLatestW, false);
+          scheduleWires();
+        });
+      }
+    });
+
+    sp.addEventListener('pointerup', (e) => {
+      if (e.pointerId === activeDragPointerId) cancelSplitterDrag(true);
+    });
+    sp.addEventListener('pointercancel', (e) => {
+      if (e.pointerId === activeDragPointerId) cancelSplitterDrag(true);
+    });
+    sp.addEventListener('lostpointercapture', (e) => {
+      if (e.pointerId === activeDragPointerId && $('#ut-splitter') === sp) cancelSplitterDrag(true);
+    });
+
+    sp.addEventListener('dblclick', () => {
+      applyDrawerWidth(DEFAULT_DRAWER_W, true);
+      scheduleWires();
+      toast('详情面板宽度已复位');
+    });
+
+    sp.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); applyDrawerWidth(currentW() + 24, true); scheduleWires(); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); applyDrawerWidth(currentW() - 24, true); scheduleWires(); }
+      else if (e.key === 'Home') { e.preventDefault(); applyDrawerWidth(DEFAULT_DRAWER_W, true); scheduleWires(); }
+    });
+  }
+
+  function syncProgressBars() {
+    const liveIds = new Set((st.jobs || []).map((j) => String(j.id)));
+    for (const k of Object.keys(prevJobPct)) {
+      if (!liveIds.has(k)) delete prevJobPct[k];
+    }
+    $$('[data-job-prog]').forEach((bar) => {
+      const id = bar.dataset.jobProg || '';
+      const pct = Math.max(0, Math.min(100, Number(bar.dataset.pct || 0)));
+      const prev = Object.prototype.hasOwnProperty.call(prevJobPct, id) ? prevJobPct[id] : pct;
+      prevJobPct[id] = pct;
+      const toTf = 'scaleX(' + (pct / 100) + ')';
+      bar.style.transform = toTf;
+      if (!MOTION.reduced() && prev !== pct) {
+        animRun(bar, [
+          { transform: 'scaleX(' + (prev / 100) + ')' },
+          { transform: toTf }
+        ], MOTION.tPanel, MOTION.out);
+      }
+    });
+  }
+
+  function bindMainView(opts = {}) {
+    const main = $('#ut-main');
+    if (!main) return;
+    requestAnimationFrame(() => syncSegThumbs(main, opts.segKey || null));
+    syncProgressBars();
+    observeBoard();
+    scheduleWires();
+    bindSplitter();
+    bindMemoInput();
 
     const search = $('#topo-search');
-    if (search) {
+    if (search && search.dataset.bound !== '1') {
+      search.dataset.bound = '1';
+      let composing = false;
+      let searchRaf = 0;
+      const commitSearch = () => {
+        if (searchRaf) cancelAnimationFrame(searchRaf);
+        searchRaf = requestAnimationFrame(() => {
+          searchRaf = 0;
+          if (st.search !== lastRenderedSearch) renderTopoBodyOnly(false);
+        });
+      };
+      search.addEventListener('compositionstart', () => { composing = true; });
+      search.addEventListener('compositionend', (e) => {
+        composing = false;
+        st.search = e.target.value;
+        commitSearch();
+      });
       search.addEventListener('input', (e) => {
         st.search = e.target.value;
-        render();
-        const s2 = $('#topo-search');
-        if (s2) { s2.focus(); s2.setSelectionRange(s2.value.length, s2.value.length); }
+        if (!composing) commitSearch();
+      });
+      search.addEventListener('focusout', () => {
+        setTimeout(() => flushPendingRender(), 0);
       });
     }
-    const memoIn = $('#memo-input');
-    if (memoIn) {
-      memoIn.focus();
-      memoIn.addEventListener('compositionstart', () => { isComposingMemo = true; });
-      memoIn.addEventListener('compositionend', () => { isComposingMemo = false; });
-      memoIn.addEventListener('input', (e) => { st.memoDraft = e.target.value; });
-      memoIn.addEventListener('keydown', (e) => {
-        if (e.isComposing || e.keyCode === 229 || isComposingMemo) return;
-        if (e.key === 'Enter') { e.preventDefault(); saveMemo(); }
-        else if (e.key === 'Escape') { st.editingMemo = false; st.memoConflict = null; render(); flushPendingRender(); }
-      });
-    }
-    const termIn = $('#term-in');
-    if (termIn) {
-      termIn.focus();
-      termIn.addEventListener('keydown', (e) => {
-        if (e.isComposing || e.keyCode === 229) return;
-        if (e.key === 'Enter') { e.preventDefault(); sendTerminalInput(); }
-        else if (e.key === 'ArrowUp' && st.terminal && st.terminal.history.length) {
-          e.preventDefault();
-          st.terminal.histIdx = Math.max(0, st.terminal.histIdx - 1);
-          termIn.value = st.terminal.history[st.terminal.histIdx] || '';
-        } else if (e.key === 'ArrowDown' && st.terminal && st.terminal.history.length) {
-          e.preventDefault();
-          st.terminal.histIdx = Math.min(st.terminal.history.length, st.terminal.histIdx + 1);
-          termIn.value = st.terminal.history[st.terminal.histIdx] || '';
-        }
-      });
-    }
+
     const dz = $('#ft-dropzone');
-    if (dz) {
+    if (dz && dz.dataset.bound !== '1') {
+      dz.dataset.bound = '1';
       dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('over'); });
       dz.addEventListener('dragleave', () => { dz.classList.remove('over'); });
       dz.addEventListener('drop', (e) => {
@@ -825,13 +1987,56 @@
           dt.items.add(e.dataTransfer.files[0]);
           fi.files = dt.files;
           fi.dispatchEvent(new Event('change', { bubbles: true }));
+          dz.classList.add('dropped');
+          clearTimeout(dropTimers.get(dz));
+          dropTimers.set(dz, setTimeout(() => { if (dz.isConnected) dz.classList.remove('dropped'); }, 550));
           toast('已选定文件：' + e.dataTransfer.files[0].name);
         }
       });
     }
   }
 
-  // Track user edits cleanly without interrupting typing (P0-09, P0-10, P1-18, P1-19).
+  function renderMain(opts = {}) {
+    cancelSplitterDrag(false);
+    ensureShell();
+    const main = $('#ut-main');
+    if (!main) return;
+    const viewFn = window.UTViews[st.tab] || window.UTViews.topology;
+    lastRenderedSearch = st.search;
+    main.innerHTML = viewFn(st, h);
+    if (opts.tabFrom && opts.tabFrom !== st.tab && !MOTION.reduced()) {
+      const fromIdx = TAB_ORDER.indexOf(opts.tabFrom);
+      const toIdx = TAB_ORDER.indexOf(st.tab);
+      const dir = toIdx >= fromIdx ? 1 : -1;
+      animRun(main, [
+        { opacity: 0.35, transform: 'translateX(' + (dir * 10) + 'px)' },
+        { opacity: 1, transform: 'translateX(0)' }
+      ], MOTION.tUi, MOTION.out);
+    }
+    bindMainView(opts);
+  }
+
+  function render(opts = {}) {
+    ensureShell();
+    renderHead(!!opts.animateInk);
+    renderMain(opts);
+    renderFooterOnly();
+    renderModalLayer(opts);
+    renderTermLayer(false);
+  }
+
+  // Smooth reveal for native <details class="details-box"> disclosures
+  document.addEventListener('toggle', (e) => {
+    const el = e.target;
+    if (!el || el.tagName !== 'DETAILS' || !el.classList.contains('details-box') || !el.open) return;
+    const body = el.querySelector('.details-body');
+    animRun(body, [
+      { opacity: 0, transform: 'translateY(-4px)' },
+      { opacity: 1, transform: 'translateY(0)' }
+    ], MOTION.tMicro, MOTION.out);
+  }, true);
+
+  // Track ALL user form edits cleanly without interrupting typing (#05, #07, P0-09, P0-10, P1-18).
   document.addEventListener('input', (e) => {
     const el = e.target;
     if (!el || !el.id) return;
@@ -839,42 +2044,111 @@
       delete el.dataset.autofilled;
       st.fileUploadAuto = false;
       st.fileUploadRemote = el.value;
+      fileUploadFormVer += 1;
     } else if (el.id === 'ft-dl-remote') {
       st.fileDownloadRemote = el.value;
+      fileDownloadFormVer += 1;
     } else if (el.id === 'ssh-addr' && st.terminal) {
       st.terminal.sshAddr = el.value;
     } else if (el.id === 'ssh-user' && st.terminal) {
       st.terminal.sshUser = el.value;
-    } else if (el.id === 'ls-bind' && st.modal && st.modal.type === 'add_listener') {
+    } else if (!st.modal) {
+      return;
+    } else if (el.id === 'ls-bind' && st.modal.type === 'add_listener') {
       st.modal.bindDraft = el.value;
       st.modal.bindUserEdited = true;
-    } else if (el.id === 'ob-addr' && st.modal && st.modal.type === 'onboard') {
+      // #05: Sync ls-scope buttons and pill in place without losing input focus!
+      const v = el.value.trim();
+      const scope = /^0\.0\.0\.0:/.test(v) ? 'all' : /^127\.0\.0\.1:/.test(v) ? 'loop' : 'custom';
+      const seg = document.querySelector('.seg[data-seg="ls-scope"]');
+      if (seg) {
+        captureSegRect('ls-scope');
+        $$('button', seg).forEach((b) => {
+          const want = (scope === 'loop' && b.dataset.act === 'ls-scope:loop') || (scope === 'all' && b.dataset.act === 'ls-scope:all');
+          b.setAttribute('aria-pressed', want ? 'true' : 'false');
+        });
+        syncSegThumbs(seg.parentElement || document, 'ls-scope');
+      }
+    } else if (el.id === 'ls-name' && st.modal.type === 'add_listener') {
+      st.modal.nameDraft = el.value;
+    } else if (el.id === 'ls-wspath' && st.modal.type === 'add_listener') {
+      st.modal.wsPathDraft = el.value;
+    } else if (el.id === 'ls-domain' && st.modal.type === 'add_listener') {
+      st.modal.domainDraft = el.value;
+    } else if (el.id === 'sk-bind' && st.modal.type === 'socks') {
+      st.modal.bindDraft = el.value;
+    } else if (el.id === 'sk-user' && st.modal.type === 'socks') {
+      st.modal.userDraft = el.value;
+    } else if (el.id === 'sk-pass' && st.modal.type === 'socks') {
+      st.modal.passDraft = el.value;
+    } else if (el.id === 'mm-src' && st.modal.type === 'map') {
+      if (st.modal.kind === 'forward') st.modal.fwdSrc = el.value;
+      else st.modal.bwdSrc = el.value;
+    } else if (el.id === 'mm-dst' && st.modal.type === 'map') {
+      if (st.modal.kind === 'forward') st.modal.fwdDst = el.value;
+      else st.modal.bwdDst = el.value;
+    } else if (el.id === 'dl-target' && st.modal.type === 'add_dial') {
+      st.modal.targetDraft = el.value;
+    } else if (el.id === 'cas-addr' && st.modal.type === 'cascade') {
+      if (st.modal.mode === 'listen') st.modal.listenAddr = el.value;
+      else st.modal.connectAddr = el.value;
+    } else if (el.id === 'cas-ssh' && st.modal.type === 'cascade') {
+      st.modal.sshAddr = el.value;
+    } else if (el.id === 'cas-port' && st.modal.type === 'cascade') {
+      st.modal.sshPort = el.value;
+    } else if (el.id === 'cas-user' && st.modal.type === 'cascade') {
+      st.modal.sshUser = el.value;
+    } else if (el.id === 'ob-addr' && st.modal.type === 'onboard') {
       st.modal.addrDraft = el.value;
-    } else if (el.id === 'ic-pub' && st.modal && st.modal.type === 'issue_cert') {
+    } else if (el.id === 'ic-pub' && st.modal.type === 'issue_cert') {
       st.modal.pubDraft = el.value;
-    } else if (el.id === 'sn-hex' && st.modal && st.modal.type === 'snapshot') {
+    } else if (el.id === 'rg-uuid' && st.modal.type === 'restore_grant') {
+      st.modal.uuidDraft = el.value;
+    } else if (el.id === 'rg-listen' && st.modal.type === 'restore_grant') {
+      st.modal.listenDraft = el.value;
+    } else if (el.id === 'sn-hex' && st.modal.type === 'snapshot') {
       st.modal.hex = el.value;
+      st.modal.snContentSeq = (st.modal.snContentSeq || 0) + 1;
+      st.modal.snReading = false;
+      st.modal.snReadError = '';
       if (st.modal.preview) {
         st.modal.preview = null;
         st.modal.previewSha256 = '';
         st.modal.previewLocalRev = '';
-        render();
-        const sn = $('#sn-hex');
-        if (sn) { sn.focus(); sn.setSelectionRange(sn.value.length, sn.value.length); }
+        st.modal.previewSeq = -1;
+        renderModalLayer({ animateBody: false, focusSel: '#sn-hex' });
       }
     }
   });
 
-  // Dynamic reactive form controls (change events) — keeps forms smart without extra clicks!
+  // Flush pending SSE renders cleanly when file transfer inputs lose focus (#10).
+  document.addEventListener('focusout', (e) => {
+    const el = e.target;
+    if (el && (el.id === 'ft-remote' || el.id === 'ft-dl-remote' || el.id === 'ft-node')) {
+      setTimeout(() => flushPendingRender(), 0);
+    }
+  });
+
+  // Dynamic reactive form controls (change events) — preserves all drafts & checkboxes (#05, #07).
   document.addEventListener('change', (e) => {
     const el = e.target;
     if (!el || !el.id) return;
     if (el.id === 'ft-node') {
       st.fileTargetNode = el.value;
+      fileUploadFormVer += 1;
+      fileDownloadFormVer += 1;
+      // Enable/disable submit buttons immediately without destroying #ft-file selection!
+      const ok = isNodeOnline(el.value);
+      const upBtn = $('[data-act="do-upload"]');
+      const dlBtn = $('[data-act="do-download"]');
+      if (upBtn) upBtn.disabled = !ok;
+      if (dlBtn) dlBtn.disabled = !ok;
+      const warnBox = $('#ut-main .card .notice.red');
+      if (ok && warnBox) warnBox.remove();
       return;
     }
-    // P1-18: File upload auto-fills remote path ONLY if blank or still system-autofilled!
     if (el.id === 'ft-file' && el.files && el.files[0]) {
+      fileUploadFormVer += 1;
       const rem = $('#ft-remote');
       if (rem && (!rem.value.trim() || st.fileUploadAuto)) {
         rem.value = '/tmp/' + el.files[0].name;
@@ -885,31 +2159,94 @@
       return;
     }
     if (!st.modal) return;
+    if (el.id === 'ls-auto' && st.modal.type === 'add_listener') {
+      st.modal.auto = el.checked;
+      return;
+    }
+    if (el.id === 'dl-auto' && st.modal.type === 'add_dial') {
+      st.modal.auto = el.checked;
+      return;
+    }
+    if (el.id === 'dl-proto' && st.modal.type === 'add_dial') {
+      st.modal.proto = el.value;
+      return;
+    }
+    if (el.id === 'sk-auto' && st.modal.type === 'socks') {
+      st.modal.auto = el.checked;
+      return;
+    }
+    if (el.id === 'mm-auto' && st.modal.type === 'map') {
+      st.modal.auto = el.checked;
+      return;
+    }
+    if (el.id === 'cas-method' && st.modal.type === 'cascade') {
+      st.modal.listenMethod = Number(el.value || 0);
+      return;
+    }
+    if (el.id === 'ob-ttl' && st.modal.type === 'onboard') {
+      st.modal.ttl = el.value;
+      return;
+    }
+    if (el.id === 'ob-scene' && st.modal.type === 'onboard') {
+      st.modal.scene = el.value;
+      return;
+    }
+    if (el.id === 'ic-ttl' && st.modal.type === 'issue_cert') {
+      st.modal.ttl = el.value;
+      return;
+    }
+    if (el.id === 'rg-ttl' && st.modal.type === 'restore_grant') {
+      st.modal.ttl = el.value;
+      return;
+    }
     if (el.id === 'acl-en' && st.modal.type === 'acl') {
       st.modal.aclEnabled = el.checked;
       const grp = $('#acl-sub-rules');
-      if (grp) grp.classList.toggle('disabled-group', !el.checked);
+      if (grp) {
+        grp.classList.toggle('disabled-group', !el.checked);
+        if (el.checked) grp.removeAttribute('inert');
+        else grp.setAttribute('inert', '');
+        $$('input, textarea, select', grp).forEach((ctl) => { ctl.disabled = !el.checked; });
+      }
       const subBtn = $('[data-act="acl-submit"]');
       if (subBtn) subBtn.textContent = el.checked ? '保存并启用' : '保存（保持关闭）';
       return;
     }
     if (el.id === 'sn-file' && st.modal.type === 'snapshot' && el.files && el.files[0]) {
       const f = el.files[0];
+      const targetModal = st.modal;
+      // #07: Immediately invalidate old preview, hash, and import eligibility BEFORE size check or async read!
+      targetModal.snContentSeq = (targetModal.snContentSeq || 0) + 1;
+      const expectedSeq = targetModal.snContentSeq;
+      targetModal.preview = null;
+      targetModal.previewSha256 = '';
+      targetModal.previewLocalRev = '';
+      targetModal.previewSeq = -1;
+      targetModal.snReadError = '';
       if (f.size > 12 * 1024 * 1024) {
-        toast('所选快照文件超过 12 MiB 上限，请改用 CLI `fleet-snapshot` 恢复');
+        targetModal.snReading = false;
+        targetModal.snReadError = '所选快照文件超过 12 MiB 上限，请改用 CLI `fleet-snapshot` 恢复（旧预览已失效）';
+        renderModalLayer({ animateBody: false });
+        toast('所选快照文件超过 12 MiB 上限');
         return;
       }
+      targetModal.snReading = true;
+      renderModalLayer({ animateBody: false });
       const reader = new FileReader();
+      reader.onerror = reader.onabort = () => {
+        if (st.modal !== targetModal || targetModal.snContentSeq !== expectedSeq) return;
+        targetModal.snReading = false;
+        targetModal.snReadError = '读取快照文件失败，请重新选择或手动粘贴内容';
+        renderModalLayer({ animateBody: false });
+        toast('读取快照文件失败');
+      };
       reader.onload = () => {
+        if (st.modal !== targetModal || targetModal.snContentSeq !== expectedSeq) return;
         const hex = String(reader.result || '').trim();
-        if (!st.modal || st.modal.type !== 'snapshot') return;
-        st.modal.hex = hex;
-        st.modal.preview = null;
-        st.modal.previewSha256 = '';
-        st.modal.previewLocalRev = '';
-        render();
-        const pvBtn = $('[data-act="sn-preview"]');
-        if (pvBtn) pvBtn.click();
+        targetModal.snReading = false;
+        targetModal.hex = hex;
+        renderModalLayer({ animateBody: false });
+        runSnapshotPreview(targetModal, expectedSeq);
       };
       reader.readAsText(f);
       return;
@@ -919,105 +2256,175 @@
       const listeners = (st.snapshot && st.snapshot.listeners) || [];
       const picked = listeners.find((l) => l.id === el.value);
       st.modal.addrDraft = picked ? smartConnectAddr(picked.local_addr) : (($('#ob-addr') && $('#ob-addr').value) || '');
-      st.modal.ttl = ($('#ob-ttl') && $('#ob-ttl').value) || '600';
-      render();
+      if ($('#ob-ttl')) st.modal.ttl = $('#ob-ttl').value;
+      renderModalLayer({ animateBody: false, focusSel: '#ob-listener' });
     } else if (el.id === 'ls-proto' && st.modal.type === 'add_listener') {
       st.modal.proto = el.value;
-      st.modal.nameDraft = ($('#ls-name') && $('#ls-name').value) || '';
-      st.modal.wsPathDraft = ($('#ls-wspath') && $('#ls-wspath').value) || '';
-      st.modal.domainDraft = ($('#ls-domain') && $('#ls-domain').value) || '';
-      st.modal.auto = !!($('#ls-auto') && $('#ls-auto').checked);
-      // P0-10: NEVER overwrite user-edited bind address or widen loopback to 0.0.0.0!
+      if ($('#ls-name')) st.modal.nameDraft = $('#ls-name').value;
+      if ($('#ls-wspath')) st.modal.wsPathDraft = $('#ls-wspath').value;
+      if ($('#ls-domain')) st.modal.domainDraft = $('#ls-domain').value;
+      if ($('#ls-auto')) st.modal.auto = $('#ls-auto').checked;
       if (!st.modal.bindUserEdited) {
         const defPort = el.value === 'raw' ? '9000' : el.value === 'quic' ? '8443' : '9443';
         st.modal.bindDraft = '127.0.0.1:' + defPort;
-      } else {
-        st.modal.bindDraft = ($('#ls-bind') && $('#ls-bind').value) || st.modal.bindDraft;
+      } else if ($('#ls-bind')) {
+        st.modal.bindDraft = $('#ls-bind').value;
       }
-      render();
+      renderModalLayer({ animateBody: false, focusSel: '#ls-proto' });
     } else if ((el.id === 'sk-gen' || el.id === 'sk-ttl' || el.id === 'sk-node') && st.modal.type === 'socks') {
-      st.modal.nodeId = ($('#sk-node') && $('#sk-node').value) || st.modal.nodeId;
-      st.modal.bindDraft = ($('#sk-bind') && $('#sk-bind').value) || '127.0.0.1:0';
-      st.modal.userDraft = ($('#sk-user') && $('#sk-user').value) || '';
-      st.modal.passDraft = ($('#sk-pass') && $('#sk-pass').value) || '';
-      st.modal.genPw = !!($('#sk-gen') && $('#sk-gen').checked);
-      st.modal.ttl = Number(($('#sk-ttl') && $('#sk-ttl').value) || 0);
-      st.modal.auto = $('#sk-auto') ? $('#sk-auto').checked : st.modal.auto;
-      render();
+      if (el.id === 'sk-node' && el.value) st.modal.nodeId = el.value;
+      if ($('#sk-bind')) st.modal.bindDraft = $('#sk-bind').value;
+      if ($('#sk-user')) st.modal.userDraft = $('#sk-user').value;
+      if ($('#sk-pass')) st.modal.passDraft = $('#sk-pass').value;
+      if ($('#sk-gen')) st.modal.genPw = $('#sk-gen').checked;
+      if ($('#sk-ttl')) st.modal.ttl = Number($('#sk-ttl').value || 0);
+      if ($('#sk-auto')) st.modal.auto = $('#sk-auto').checked;
+      renderModalLayer({ animateBody: false, focusSel: '#' + el.id });
     } else if ((el.id === 'mm-ttl' || el.id === 'mm-node') && st.modal.type === 'map') {
-      st.modal.nodeId = ($('#mm-node') && $('#mm-node').value) || st.modal.nodeId;
+      if (el.id === 'mm-node' && el.value) st.modal.nodeId = el.value;
       if (st.modal.kind === 'forward') {
-        st.modal.fwdSrc = ($('#mm-src') && $('#mm-src').value) || '';
-        st.modal.fwdDst = ($('#mm-dst') && $('#mm-dst').value) || '';
+        if ($('#mm-src')) st.modal.fwdSrc = $('#mm-src').value;
+        if ($('#mm-dst')) st.modal.fwdDst = $('#mm-dst').value;
       } else {
-        st.modal.bwdSrc = ($('#mm-src') && $('#mm-src').value) || '';
-        st.modal.bwdDst = ($('#mm-dst') && $('#mm-dst').value) || '';
+        if ($('#mm-src')) st.modal.bwdSrc = $('#mm-src').value;
+        if ($('#mm-dst')) st.modal.bwdDst = $('#mm-dst').value;
       }
-      st.modal.ttl = Number(($('#mm-ttl') && $('#mm-ttl').value) || 0);
-      st.modal.auto = $('#mm-auto') ? $('#mm-auto').checked : st.modal.auto;
-      render();
+      if ($('#mm-ttl')) st.modal.ttl = Number($('#mm-ttl').value || 0);
+      if ($('#mm-auto')) st.modal.auto = $('#mm-auto').checked;
+      renderModalLayer({ animateBody: false, focusSel: '#' + el.id });
     } else if (el.id === 'rev-ack' && st.modal.type === 'revoke') {
       st.modal.acked = el.checked;
       const btn = $('#rev-confirm-btn');
-      if (btn) btn.disabled = !el.checked;
+      if (btn) btn.disabled = !(st.modal.acked && st.modal.preview && !st.modal.busy);
     }
   });
 
-  // Global keyboard handler: IME-safe Escape dismissal + Tab focus trap inside modal (P1-19, P2-02).
+  // Global keyboard handler (#01, #09): block key-repeat on 2-step arming buttons + strict focus trap + IME-safe Esc.
   document.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Tab' && st.modal) {
-      const m = $('.modal');
+    if (e.repeat && (e.key === 'Enter' || e.key === ' ') && e.target && e.target.closest && e.target.closest('[data-armed-label]')) {
+      e.preventDefault();
+      return;
+    }
+    if (e.key === 'Tab' && (st.modal || st.terminal)) {
+      const m = st.terminal ? $('#ut-term-layer .modal') : $('#ut-modal-layer .modal');
       if (m) {
-        const items = [...m.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]')];
+        const items = getFocusableIn(m);
         if (items.length) {
           const first = items[0], last = items[items.length - 1];
-          if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-          else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+          const inside = m.contains(document.activeElement);
+          if (!inside) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+          } else if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
         }
       }
       return;
     }
     if (e.key !== 'Escape') return;
-    if (st.modal) {
-      closeModal();
-    } else if (st.terminal) {
+    if (st.terminal) {
       if (st.terminal.connected) {
         toast('终端会话活跃中，为防误断请点右上角「关闭并断开」');
       } else {
         closeTerminal();
       }
+    } else if (st.modal) {
+      closeModal();
     } else if (st.armedAct) {
-      disarm();
-      render();
+      disarm(true);
     }
   });
 
-  async function saveMemo() {
+  // Memo save (#04): shared request lock + editSeq + draftVer guard + readOnly input during flight.
+  async function saveMemo(useRemoteEtag = false) {
+    if (memoSaving || !st.editingMemo) return;
+    const seq = memoEditSeq;
+    const dVer = memoDraftVer;
     const nodeId = st.memoBaseNodeId || st.selectedId;
-    const baseEtag = st.memoBaseEtag;
+    const baseEtag = useRemoteEtag && st.memoConflict ? st.memoConflict.remoteEtag : st.memoBaseEtag;
+    const draft = st.memoDraft;
     if (!nodeId || !baseEtag) return;
+    memoSaving = true;
+    const memoIn = $('#memo-input');
+    if (memoIn) memoIn.readOnly = true;
     try {
       await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/memo', {
         method: 'PUT',
         headers: { 'If-Match': baseEtag, 'Idempotency-Key': 'memo-' + Date.now() },
-        json: { text: st.memoDraft }
+        json: { text: draft }
       });
+      if (seq !== memoEditSeq || !st.editingMemo || st.memoBaseNodeId !== nodeId) return;
+      if (dVer !== memoDraftVer) {
+        // User somehow edited draft mid-flight: preserve newer draft and advance baseline ETag!
+        try {
+          const latest = await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/memo');
+          if (seq === memoEditSeq && st.editingMemo && st.memoBaseNodeId === nodeId && latest.etag) {
+            st.memoBaseEtag = latest.etag;
+          }
+        } catch (_) {}
+        toast('先前的版本已保存，你后续修改仍在输入框中');
+        return;
+      }
       st.editingMemo = false;
       st.memoConflict = null;
       toast('备注已保存');
       await refreshAll(true);
     } catch (err) {
+      if (seq !== memoEditSeq || !st.editingMemo || st.memoBaseNodeId !== nodeId) return;
       if (err.status === 412) {
-        // P0-11: Preserve draft, fetch latest server memo for comparison, advance baseline ONLY for explicit overwrite.
         try {
           const latest = await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/memo');
+          if (seq !== memoEditSeq || !st.editingMemo || st.memoBaseNodeId !== nodeId) return;
           st.memoConflict = { remoteText: latest.text || '', remoteEtag: latest.etag || '' };
-          if (latest.etag) st.memoBaseEtag = latest.etag;
-          render();
+          renderDrawerOnly(false);
         } catch (_) {}
       }
       toast(err.message);
+    } finally {
+      memoSaving = false;
+      const curIn = $('#memo-input');
+      if (curIn && curIn.isConnected) curIn.readOnly = false;
+    }
+  }
+
+  // Snapshot preview helper (#07): decoupled from button click, strict content-version & busy tracking.
+  async function runSnapshotPreview(mRef, expectedSeq) {
+    if (!mRef || st.modal !== mRef || mRef.type !== 'snapshot' || mRef.snReading) return;
+    const hex = String(mRef.hex || '').trim();
+    if (!hex) { shakeEl($('#sn-hex')); toast('请先选择快照文件或粘贴十六进制内容'); return; }
+    const reqSeq = (mRef.previewReqSeq || 0) + 1;
+    mRef.previewReqSeq = reqSeq;
+    mRef.busy = true;
+    mRef.snReadError = '';
+    syncModalBusyUI(mRef);
+    const modalSeq = modalReqSeq;
+    try {
+      const res = await apiFetch('/api/v1/fleet/snapshot/preview', { method: 'POST', json: { snapshot_hex: hex } });
+      if (modalSeq === modalReqSeq && st.modal === mRef && (mRef.snContentSeq || 0) === expectedSeq && mRef.previewReqSeq === reqSeq) {
+        mRef.preview = res.preview;
+        mRef.previewSha256 = res.snapshot_sha256 || '';
+        mRef.previewLocalRev = (res.preview && res.preview.local_revision) || '';
+        mRef.previewSeq = expectedSeq;
+        mRef.busy = false;
+        renderModalLayer({ animateBody: true, focusSel: '[data-act="sn-import"]' });
+      }
+    } catch (err) {
+      if (st.modal === mRef && mRef.previewReqSeq === reqSeq) {
+        mRef.busy = false;
+        syncModalBusyUI(mRef);
+      }
+      toast(err.message || '快照验签预览失败');
+    } finally {
+      if (mRef.previewReqSeq === reqSeq) {
+        mRef.busy = false;
+        syncModalBusyUI(mRef);
+      }
     }
   }
 
@@ -1027,7 +2434,7 @@
     const ws = new WebSocket(`${proto}//${window.location.host}/api/v1/nodes/${encodeURIComponent(nodeId)}/terminal?kind=${mode}`);
     termWs = ws;
     ws.onmessage = (ev) => {
-      if (ws !== termWs || !st.terminal) return; // P1-19: ignore stale closed WS messages
+      if (ws !== termWs || !st.terminal) return;
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'await_ssh_auth') {
@@ -1036,47 +2443,67 @@
             sshCreds = null;
           } else if (!st.terminal.awaitingSsh) {
             st.terminal.awaitingSsh = true;
-            render();
+            st.terminal.phase = 'awaiting_ssh';
+            renderTermLayer(true);
           }
         } else if (msg.type === 'ready') {
           st.terminal.awaitingSsh = false;
           st.terminal.connected = true;
+          st.terminal.error = false;
+          st.terminal.phase = 'ready';
           st.terminal.statusMsg = msg.note || '终端已就绪';
-          render();
+          renderTermLayer(true);
         } else if (msg.type === 'output') {
-          st.terminal.output += msg.data || '';
-          const out = $('#term-out');
-          if (out) { out.textContent = st.terminal.output; out.scrollTop = out.scrollHeight; }
+          let nextOut = st.terminal.output + (msg.data || '');
+          if (nextOut.length > MAX_TERM_CHARS) nextOut = nextOut.slice(nextOut.length - MAX_TERM_CHARS);
+          st.terminal.output = nextOut;
+          if (!termOutRaf) termOutRaf = requestAnimationFrame(flushTermOutput);
         } else if (msg.type === 'exited') {
           st.terminal.connected = false;
+          st.terminal.phase = 'exited';
           st.terminal.statusMsg = '远端会话已结束。';
-          render();
+          renderTermLayer(false);
         } else if (msg.type === 'error') {
           st.terminal.awaitingSsh = false;
           st.terminal.connected = false;
           st.terminal.error = true;
+          st.terminal.phase = 'error';
           st.terminal.statusMsg = msg.message || '终端异常';
-          render();
+          renderTermLayer(false);
         }
       } catch (_) {}
     };
     ws.onclose = () => {
       if (ws !== termWs) return;
-      if (st.terminal && st.terminal.connected) {
+      termWs = null;
+      if (!st.terminal) return;
+      // #12: Handle pre-ready disconnect cleanly so UI never sticks on "正在连接"!
+      if (st.terminal.phase === 'connecting') {
         st.terminal.connected = false;
+        st.terminal.error = true;
+        st.terminal.phase = 'error';
+        st.terminal.statusMsg = '连接建立失败或被远端中断，请检查节点状态后重试。';
+        renderTermLayer(false);
+      } else if (st.terminal.connected) {
+        st.terminal.connected = false;
+        st.terminal.phase = 'exited';
         st.terminal.statusMsg = '连接已断开';
-        render();
+        renderTermLayer(false);
       }
     };
   }
 
   function openTerminal(nodeId, kind) {
+    if (st.modal) closeModal();
+    if (!st.terminal) lastTermFocusRef = captureFocusRef();
     const mode = kind === 'ssh' ? 'ssh' : 'shell';
     const nd = st.nodes.find((n) => n.id === nodeId);
     if (termWs) { termWs.close(); termWs = null; }
+    termCloseGen += 1;
     st.terminal = {
       nodeId,
       kind: mode,
+      phase: mode === 'ssh' ? 'awaiting_ssh' : 'connecting',
       awaitingSsh: mode === 'ssh',
       sshAddr: '',
       sshUser: '',
@@ -1088,8 +2515,7 @@
       statusMsg: mode === 'ssh' ? '请填写目标 SSH 登录信息' : '正在连接远端 Shell…',
       output: ''
     };
-    render();
-    // For SSH, wait until user clicks "连接 SSH" so we NEVER suffer a 30s idle WebSocket timeout!
+    renderTermLayer(false);
     if (mode === 'shell') {
       connectTerminalWs(nodeId, 'shell', null);
     }
@@ -1097,16 +2523,20 @@
 
   function submitSshConnect() {
     if (!st.terminal) return;
-    const addr = ($('#ssh-addr') && $('#ssh-addr').value.trim()) || '';
-    const username = ($('#ssh-user') && $('#ssh-user').value.trim()) || '';
+    const addrEl = $('#ssh-addr');
+    const userEl = $('#ssh-user');
+    const addr = (addrEl && addrEl.value.trim()) || '';
+    const username = (userEl && userEl.value.trim()) || '';
     const password = ($('#ssh-pass') && $('#ssh-pass').value) || '';
-    if (!addr || !username) { toast('请填写目标 SSH 地址和用户名'); return; }
+    if (!addr) { shakeEl(addrEl); toast('请填写目标 SSH 地址'); return; }
+    if (!username) { shakeEl(userEl); toast('请填写 SSH 用户名'); return; }
     st.terminal.sshAddr = addr;
     st.terminal.sshUser = username;
     st.terminal.awaitingSsh = false;
     st.terminal.error = false;
+    st.terminal.phase = 'connecting';
     st.terminal.statusMsg = '正在经节点建立 SSH 连接…';
-    render();
+    renderTermLayer(true);
     connectTerminalWs(st.terminal.nodeId, 'ssh', { addr, username, password });
   }
 
@@ -1115,10 +2545,10 @@
     if (!inp || !termWs || termWs.readyState !== 1) return;
     const val = inp.value;
     if (st.terminal && val.trim()) {
-      const h = st.terminal.history;
-      if (!h.length || h[h.length - 1] !== val) h.push(val);
-      if (h.length > 50) h.shift();
-      st.terminal.histIdx = h.length;
+      const hist = st.terminal.history;
+      if (!hist.length || hist[hist.length - 1] !== val) hist.push(val);
+      if (hist.length > 50) hist.shift();
+      st.terminal.histIdx = hist.length;
     }
     inp.value = '';
     termWs.send(JSON.stringify({ type: 'input', data: val + '\n' }));
@@ -1132,31 +2562,85 @@
       termWs.close();
       termWs = null;
     }
+    if (!st.terminal) return;
+    const gen = ++termCloseGen;
     st.terminal = null;
-    render();
-    flushPendingRender();
+    syncOverlayInert();
+    const layer = $('#ut-term-layer');
+    const bd = layer && layer.querySelector('.backdrop');
+    const focusRef = lastTermFocusRef;
+    lastTermFocusRef = null;
+
+    const finish = () => {
+      if (gen !== termCloseGen) return;
+      if (layer) layer.innerHTML = '';
+      flushPendingRender();
+      restoreFocusFrom(focusRef);
+    };
+
+    const closeDur = MOTION.dur(MOTION.tMicro);
+    if (!bd || closeDur === 0) {
+      finish();
+      return;
+    }
+    bd.setAttribute('inert', '');
+    bd.classList.remove('is-open');
+    bd.classList.add('is-closing');
+    setTimeout(finish, closeDur);
+  }
+
+  function switchTab(nextTab) {
+    if (!TAB_ORDER.includes(nextTab)) return;
+    const prevTab = st.tab;
+    // #04: Early return BEFORE touching editingMemo so clicking current tab never discards active edit!
+    if (prevTab === nextTab) {
+      if (!st.editingMemo) flushPendingRender();
+      return;
+    }
+    if (st.editingMemo) {
+      toast('请先保存或取消当前备注编辑');
+      shakeEl($('#memo-input'));
+      return;
+    }
+    disarm(true);
+    clearToast(true);
+    st.tab = nextTab;
+    st.pendingRender = false; // renderMain already uses latest state (#10: no double render!)
+    renderHead(true);
+    renderMain({ tabFrom: prevTab });
+    renderFooterOnly();
   }
 
   document.addEventListener('click', async (e) => {
     const dlEl = e.target.closest('[data-one-time-dl]');
     if (dlEl) {
+      // #15: Synchronously lock one-time link on first click so rapid double-click has 0ms window!
+      if (dlEl.dataset.consumed === '1' || dlEl.getAttribute('aria-disabled') === 'true') {
+        e.preventDefault();
+        return;
+      }
+      dlEl.dataset.consumed = '1';
+      dlEl.setAttribute('aria-disabled', 'true');
+      dlEl.classList.add('consumed');
       setTimeout(() => {
         if (dlEl.isConnected) {
-          dlEl.classList.add('consumed');
+          dlEl.removeAttribute('href');
+          dlEl.setAttribute('tabindex', '-1');
           dlEl.textContent = '已开始下载（本次链接已失效）';
         }
-      }, 60);
+      }, 0);
       return;
     }
 
     const copyEl = e.target.closest('[data-copy]');
     if (copyEl) {
+      if (copyEl.closest('.is-closing') || copyEl.closest('[inert]')) return;
       await copyText(copyEl.dataset.copy, copyEl);
       return;
     }
 
     const el = e.target.closest('[data-act]');
-    if (!el) return;
+    if (!el || el.closest('.is-closing') || el.closest('[inert]')) return;
     const act = el.dataset.act;
     if (act === 'noop') return;
     if (act === 'backdrop' && e.target !== el) return;
@@ -1167,9 +2651,18 @@
 
     const parts = act.split(':');
     const k = parts[0], v = parts[1], v2 = parts[2];
+    const modalActions = new Set([
+      'sk-portmode', 'sk-submit', 'mm-portmode', 'mm-kind', 'mm-submit',
+      'cas-mode', 'cas-submit', 'ls-scope', 'ls-submit', 'dl-submit',
+      'acl-submit', 'ic-submit', 'ob-issue', 'rev-confirm', 'shutdown-confirm',
+      'rg-submit', 'sn-preview', 'sn-import'
+    ]);
+    if (modalActions.has(k) && !st.modal) return;
+    if (k === 'term' && !st.terminal) return;
 
     try {
-      if (k === 'tab') { disarm(); clearToast(); st.tab = v; st.editingMemo = false; st.memoConflict = null; render(); flushPendingRender(); }
+      if (k === 'tab') { switchTab(v); }
+      else if (k === 'toggle-theme') { toggleTheme(el); }
       else if (k === 'refresh') { await withBusy(el, () => refreshAll(true)); if (!st.refreshFailed) toast('状态已刷新'); }
       else if (k === 'logout') {
         if (st.session && st.session.mode !== 'monitor') {
@@ -1179,27 +2672,45 @@
         }
         window.location.href = '/login';
       }
-      else if (k === 'topo-view') { st.topoView = v; render(); }
-      else if (k === 'drawer') { st.drawerOpen = (v === 'open'); render(); }
-      else if (k === 'select') {
-        if (st.editingMemo && st.selectedId !== v) { toast('请先保存或取消当前备注编辑'); return; }
-        st.selectedId = v; st.drawerOpen = true; render();
+      else if (k === 'topo-view') {
+        if (st.topoView === v) return;
+        captureSegRect('topo-view');
+        st.topoView = v;
+        const seg = document.querySelector('.seg[data-seg="topo-view"]');
+        if (seg) {
+          $$('button', seg).forEach((b) => {
+            b.setAttribute('aria-pressed', b.dataset.act === ('topo-view:' + v) ? 'true' : 'false');
+          });
+          syncSegThumbs(seg.parentElement || document, 'topo-view');
+        }
+        renderTopoBodyOnly(true);
       }
+      else if (k === 'drawer') { toggleDrawerInPlace(v === 'open'); }
+      else if (k === 'select') { selectNodeInPlace(v); }
       else if (k === 'memo') {
         if (v === 'edit') {
           const nd = st.nodes.find((n) => n.id === st.selectedId);
+          if (!nd) return;
+          memoEditSeq += 1;
           st.editingMemo = true;
-          st.memoDraft = (nd && nd.memo) || '';
-          st.memoBaseNodeId = (nd && nd.id) || '';
-          st.memoBaseEtag = (nd && nd.memo_etag) || '';
+          st.memoDraft = nd.memo || '';
+          st.memoBaseNodeId = nd.id;
+          st.memoBaseEtag = nd.memo_etag || '';
           st.memoConflict = null;
-          render();
-        } else if (v === 'cancel') { st.editingMemo = false; st.memoConflict = null; render(); flushPendingRender(); }
-        else if (v === 'save') { await withBusy(el, saveMemo); }
+          renderDrawerOnly(false);
+        } else if (v === 'cancel') {
+          memoEditSeq += 1;
+          st.editingMemo = false;
+          st.memoConflict = null;
+          renderDrawerOnly(false);
+          flushPendingRender();
+        } else if (v === 'save') {
+          await withBusy(el, () => saveMemo(!!st.memoConflict));
+        }
       }
       else if (k === 'quick-socks') {
         const ex = st.tunnels.find((t) => t.node_id === v && t.kind === 'socks');
-        if (ex) { st.tab = 'mappings'; st.mapFilterNode = v; st.mapFilterKind = 'socks'; render(); }
+        if (ex) { st.mapFilterNode = v; st.mapFilterKind = 'socks'; switchTab('mappings'); }
         else { openModal({ type: 'socks', nodeId: v, autoPort: true, genPw: true, ttl: 0, auto: true }); }
       }
       else if (k === 'open-socks-modal') {
@@ -1209,17 +2720,28 @@
         openModal({ type: 'socks', nodeId: selFree ? st.selectedId : firstFree.id, autoPort: true, genPw: true, ttl: 0, auto: true });
       }
       else if (k === 'sk-portmode') {
+        captureSegRect('sk-portmode');
+        if ($('#sk-bind')) st.modal.bindDraft = $('#sk-bind').value;
+        if ($('#sk-auto')) st.modal.auto = $('#sk-auto').checked;
         st.modal.autoPort = (v === 'auto');
-        if (!st.modal.autoPort && !st.modal.bindDraft) st.modal.bindDraft = '127.0.0.1:10808';
-        render();
+        if (!st.modal.autoPort && st.modal.bindDraft === undefined) st.modal.bindDraft = '127.0.0.1:10808';
+        renderModalLayer({ animateBody: false, segKey: 'sk-portmode', focusSel: '[data-act="sk-portmode:' + v + '"]' });
       }
       else if (k === 'sk-submit') {
+        const selEl = $('#sk-node');
+        const nodeId = selEl ? selEl.value : st.modal.nodeId;
+        if (!isNodeOnline(nodeId) || nodeId !== st.modal.nodeId) {
+          toast('目标节点已离线或未选定，请重新选择在线节点');
+          renderModalLayer({ animateBody: false });
+          return;
+        }
+        const mRef = st.modal;
+        mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
-          const nodeId = ($('#sk-node') && $('#sk-node').value) || st.modal.nodeId;
           const ttl = Number(($('#sk-ttl') && $('#sk-ttl').value) || 0);
           const genPw = !!($('#sk-gen') && $('#sk-gen').checked);
-          const bindAddr = st.modal.autoPort !== false ? '127.0.0.1:0' : (($('#sk-bind') && $('#sk-bind').value.trim()) || '127.0.0.1:0');
+          const bindAddr = mRef.autoPort !== false ? '127.0.0.1:0' : (($('#sk-bind') && $('#sk-bind').value.trim()) || '127.0.0.1:0');
           const res = await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/socks', {
             method: 'POST',
             json: {
@@ -1234,7 +2756,6 @@
           toast('SOCKS5 / HTTP 代理已开启：' + res.listen_addr);
           if (seq === modalReqSeq) {
             if (res.generated_password_once) {
-              // P1-07: Separate secret credential from command template (placeholders only in curl).
               openModal({
                 type: 'info',
                 title: '代理已开启（密码仅展示本次）',
@@ -1246,51 +2767,70 @@
               closeModal();
             }
           }
-          await refreshAll(true);
-        });
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
       }
       else if (k === 'open-map-modal') { openModal({ type: 'map', nodeId: v, kind: 'forward', autoPort: true, fwdSrc: '127.0.0.1:8080', fwdDst: '', bwdSrc: '', bwdDst: '', ttl: 0, auto: true }); }
       else if (k === 'mm-portmode') {
+        captureSegRect('mm-portmode');
+        if ($('#mm-src')) st.modal.fwdSrc = $('#mm-src').value;
+        if ($('#mm-dst')) st.modal.fwdDst = $('#mm-dst').value;
+        if ($('#mm-auto')) st.modal.auto = $('#mm-auto').checked;
         st.modal.autoPort = (v === 'auto');
-        render();
+        renderModalLayer({ animateBody: false, segKey: 'mm-portmode', focusSel: '[data-act="mm-portmode:' + v + '"]' });
       }
       else if (k === 'mm-kind') {
+        if (st.modal.kind === v) return;
+        captureSegRect('mm-kind');
         if (st.modal.kind === 'forward') {
           if ($('#mm-src')) st.modal.fwdSrc = $('#mm-src').value;
-          st.modal.fwdDst = ($('#mm-dst') && $('#mm-dst').value) || '';
+          if ($('#mm-dst')) st.modal.fwdDst = $('#mm-dst').value;
         } else {
-          st.modal.bwdSrc = ($('#mm-src') && $('#mm-src').value) || '';
-          st.modal.bwdDst = ($('#mm-dst') && $('#mm-dst').value) || '';
+          if ($('#mm-src')) st.modal.bwdSrc = $('#mm-src').value;
+          if ($('#mm-dst')) st.modal.bwdDst = $('#mm-dst').value;
         }
+        if ($('#mm-auto')) st.modal.auto = $('#mm-auto').checked;
         st.modal.kind = v;
-        render();
+        renderModalLayer({ animateBody: true, segKey: 'mm-kind', focusSel: '[data-act="mm-kind:' + v + '"]' });
       }
       else if (k === 'mm-submit') {
+        const selEl = $('#mm-node');
+        const nodeId = selEl ? selEl.value : st.modal.nodeId;
+        if (!isNodeOnline(nodeId) || nodeId !== st.modal.nodeId) {
+          toast('目标节点已离线或未选定，请重新选择在线节点');
+          renderModalLayer({ animateBody: false });
+          return;
+        }
+        const srcEl = $('#mm-src');
+        const dstEl = $('#mm-dst');
+        const src = (st.modal.kind === 'forward' && st.modal.autoPort !== false)
+          ? '127.0.0.1:0'
+          : ((srcEl && srcEl.value.trim()) || '');
+        const dst = (dstEl && dstEl.value.trim()) || '';
+        if (!src) { shakeEl(srcEl); toast(st.modal.kind === 'forward' ? '请填写控制端监听地址' : '请填写节点侧监听端口'); return; }
+        if (!dst) { shakeEl(dstEl); toast(st.modal.kind === 'forward' ? '请填写节点内网目标地址' : '请填写控制端目标地址'); return; }
+        const mRef = st.modal;
+        mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
-          const nodeId = ($('#mm-node') && $('#mm-node').value) || st.modal.nodeId;
-          const src = (st.modal.kind === 'forward' && st.modal.autoPort !== false)
-            ? '127.0.0.1:0'
-            : (($('#mm-src') && $('#mm-src').value.trim()) || '');
-          const dst = ($('#mm-dst') && $('#mm-dst').value.trim()) || '';
           const ttl = Number(($('#mm-ttl') && $('#mm-ttl').value) || 0);
           const auto = ttl > 0 ? false : !!($('#mm-auto') && $('#mm-auto').checked);
-          if (st.modal.kind === 'forward') {
+          if (mRef.kind === 'forward') {
             await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/forwards', { method: 'POST', json: { local_bind: src, remote_addr: dst, auto_restore: auto, ttl_secs: ttl > 0 ? ttl : null } });
           } else {
             await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/backwards', { method: 'POST', json: { rport: src, lport: dst, auto_restore: auto, ttl_secs: ttl > 0 ? ttl : null } });
           }
           if (seq === modalReqSeq) closeModal();
           toast('端口映射已创建');
-          await refreshAll(true);
-        });
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
       }
       else if (k === 'stop-socks') {
         if (!checkArmed(act)) return;
         await withBusy(el, async () => {
           await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/socks', { method: 'DELETE' });
           toast('已停止 SOCKS5 / HTTP 代理');
-          await refreshAll(true);
+          await refreshAll(false);
         });
       }
       else if (k === 'stop-fwd') {
@@ -1301,7 +2841,7 @@
           const qs = targetAddr ? ('?addr=' + encodeURIComponent(targetAddr)) : '';
           await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/forwards/' + encodeURIComponent(v2) + qs, { method: 'DELETE' });
           toast('已停止正向映射');
-          await refreshAll(true);
+          await refreshAll(false);
         });
       }
       else if (k === 'stop-bwd') {
@@ -1312,14 +2852,14 @@
           const qs = targetPort ? ('?rport=' + encodeURIComponent(targetPort)) : '';
           await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/backwards/' + encodeURIComponent(v2) + qs, { method: 'DELETE' });
           toast('已停止反向映射');
-          await refreshAll(true);
+          await refreshAll(false);
         });
       }
       else if (k === 'toggle-auto') {
         await withBusy(el, async () => {
           await apiFetch('/api/v1/desired-tunnels/' + encodeURIComponent(v), { method: 'PATCH', json: { auto_restore: v2 === '1' } });
           toast(v2 === '1' ? '已设为常驻（重启自动恢复）' : '已改为仅本次会话');
-          await refreshAll(true);
+          await refreshAll(false);
         });
       }
       else if (k === 'snippet') {
@@ -1336,46 +2876,74 @@
       }
       else if (k === 'open-cascade') { openModal({ type: 'cascade', nodeId: v, mode: 'listen', listenMethod: 0, listenAddr: '', connectAddr: '', sshAddr: '', sshPort: '', sshUser: '' }); }
       else if (k === 'cas-mode') {
+        if (st.modal.mode === v) return;
+        captureSegRect('cas-mode');
         if (st.modal.mode === 'listen') {
-          st.modal.listenMethod = Number(($('#cas-method') && $('#cas-method').value) || 0);
-          st.modal.listenAddr = ($('#cas-addr') && $('#cas-addr').value) || '';
+          if ($('#cas-method')) st.modal.listenMethod = Number($('#cas-method').value || 0);
+          if ($('#cas-addr')) st.modal.listenAddr = $('#cas-addr').value;
         } else if (st.modal.mode === 'connect') {
-          st.modal.connectAddr = ($('#cas-addr') && $('#cas-addr').value) || '';
+          if ($('#cas-addr')) st.modal.connectAddr = $('#cas-addr').value;
         } else {
-          st.modal.sshAddr = ($('#cas-ssh') && $('#cas-ssh').value) || '';
-          st.modal.sshPort = ($('#cas-port') && $('#cas-port').value) || '';
-          st.modal.sshUser = ($('#cas-user') && $('#cas-user').value) || '';
+          if ($('#cas-ssh')) st.modal.sshAddr = $('#cas-ssh').value;
+          if ($('#cas-port')) st.modal.sshPort = $('#cas-port').value;
+          if ($('#cas-user')) st.modal.sshUser = $('#cas-user').value;
         }
         st.modal.mode = v;
-        render();
+        renderModalLayer({ animateBody: true, segKey: 'cas-mode', focusSel: '[data-act="cas-mode:' + v + '"]' });
       }
       else if (k === 'cas-submit') {
+        if (!isNodeOnline(st.modal.nodeId)) {
+          toast('目标节点已离线，无法执行级联操作');
+          renderModalLayer({ animateBody: false });
+          return;
+        }
+        if (st.modal.mode === 'sshtunnel') {
+          if (!$('#cas-ssh').value.trim()) { shakeEl($('#cas-ssh')); toast('请填写 SSH 跳板地址'); return; }
+          if (!$('#cas-port').value.trim()) { shakeEl($('#cas-port')); toast('请填写目标被动节点端口'); return; }
+          if (!$('#cas-user').value.trim()) { shakeEl($('#cas-user')); toast('请填写 SSH 用户名'); return; }
+        } else if (!$('#cas-addr').value.trim()) {
+          shakeEl($('#cas-addr'));
+          toast(st.modal.mode === 'listen' ? '请填写监听地址' : '请填写被动节点地址');
+          return;
+        }
+        const mRef = st.modal;
+        mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
-          const nid = encodeURIComponent(st.modal.nodeId);
-          if (st.modal.mode === 'listen') {
+          const nid = encodeURIComponent(mRef.nodeId);
+          if (mRef.mode === 'listen') {
             const method = Number(($('#cas-method') && $('#cas-method').value) || 0);
             await apiFetch('/api/v1/nodes/' + nid + '/listen', { method: 'POST', json: { method, addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '' } });
-          } else if (st.modal.mode === 'connect') {
+          } else if (mRef.mode === 'connect') {
             await apiFetch('/api/v1/nodes/' + nid + '/connect', { method: 'POST', json: { addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '' } });
           } else {
             await apiFetch('/api/v1/nodes/' + nid + '/sshtunnel', { method: 'POST', json: { ssh_addr: $('#cas-ssh').value.trim(), agent_port: $('#cas-port').value.trim(), username: $('#cas-user').value.trim(), password: $('#cas-pass').value } });
           }
           if (seq === modalReqSeq) closeModal();
           toast('级联指令已执行');
-          await refreshAll(true);
-        });
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
       }
       else if (k === 'open-add-listener') { openModal({ type: 'add_listener', proto: 'wss', bindDraft: '127.0.0.1:9443', bindUserEdited: false, auto: true }); }
       else if (k === 'ls-scope') {
+        captureSegRect('ls-scope');
+        if ($('#ls-auto')) st.modal.auto = $('#ls-auto').checked;
+        if ($('#ls-name')) st.modal.nameDraft = $('#ls-name').value;
+        if ($('#ls-wspath')) st.modal.wsPathDraft = $('#ls-wspath').value;
+        if ($('#ls-domain')) st.modal.domainDraft = $('#ls-domain').value;
         const cur = ($('#ls-bind') && $('#ls-bind').value.trim()) || st.modal.bindDraft || '127.0.0.1:9443';
         const portMatch = cur.match(/:(\d+)$/);
         const p = portMatch ? portMatch[1] : (st.modal.proto === 'raw' ? '9000' : st.modal.proto === 'quic' ? '8443' : '9443');
         st.modal.bindDraft = (v === 'all' ? '0.0.0.0:' : '127.0.0.1:') + p;
         st.modal.bindUserEdited = true;
-        render();
+        renderModalLayer({ animateBody: false, segKey: 'ls-scope', focusSel: '[data-act="ls-scope:' + v + '"]' });
       }
       else if (k === 'ls-submit') {
+        const bindEl = $('#ls-bind');
+        const bindVal = (bindEl && bindEl.value.trim()) || '';
+        if (!bindVal) { shakeEl(bindEl); toast('请填写监听地址 (ip:port)'); return; }
+        const mRef = st.modal;
+        mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
           const rawP = ($('#ls-proto') && $('#ls-proto').value) || 'raw';
@@ -1385,7 +2953,7 @@
             method: 'POST',
             json: {
               name: ($('#ls-name') && $('#ls-name').value.trim()) || '',
-              bind_addr: ($('#ls-bind') && $('#ls-bind').value.trim()) || '',
+              bind_addr: bindVal,
               protocol,
               tls_enable,
               ws_path: ($('#ls-wspath') && $('#ls-wspath').value.trim()) || null,
@@ -1395,18 +2963,24 @@
           });
           if (seq === modalReqSeq) closeModal();
           toast('监听已开启：' + res.local_addr + ' (' + res.protocol.toUpperCase() + ')');
-          await refreshAll(true);
-        });
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
       }
       else if (k === 'del-listener') {
         if (!checkArmed(act)) return;
         await withBusy(el, async () => {
           await apiFetch('/api/v1/listeners/' + encodeURIComponent(v), { method: 'DELETE' });
-          toast('已停止该监听端口'); await refreshAll(true);
+          toast('已停止该监听端口');
+          await refreshAll(false);
         });
       }
-      else if (k === 'open-add-dial') { openModal({ type: 'add_dial', proto: 'raw' }); }
+      else if (k === 'open-add-dial') { openModal({ type: 'add_dial', proto: 'raw', auto: true }); }
       else if (k === 'dl-submit') {
+        const targetEl = $('#dl-target');
+        const targetVal = (targetEl && targetEl.value.trim()) || '';
+        if (!targetVal) { shakeEl(targetEl); toast('请填写被动节点地址 (ip:port)'); return; }
+        const mRef = st.modal;
+        mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
           const rawP = ($('#dl-proto') && $('#dl-proto').value) || 'raw';
@@ -1415,7 +2989,7 @@
           await apiFetch('/api/v1/dials', {
             method: 'POST',
             json: {
-              target_addr: ($('#dl-target') && $('#dl-target').value.trim()) || '',
+              target_addr: targetVal,
               protocol,
               tls_enable,
               auto_restore: !!($('#dl-auto') && $('#dl-auto').checked)
@@ -1423,30 +2997,31 @@
           });
           if (seq === modalReqSeq) closeModal();
           toast('已发起主动外连');
-          await refreshAll(true);
-        });
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
       }
       else if (k === 'del-dial') {
         if (!checkArmed(act)) return;
         await withBusy(el, async () => {
           await apiFetch('/api/v1/dials/' + encodeURIComponent(v), { method: 'DELETE' });
-          toast('已断开该主动外连'); await refreshAll(true);
+          toast('已断开该主动外连');
+          await refreshAll(false);
         });
       }
       else if (k === 'open-acl-modal') {
         const acl = (st.snapshot && st.snapshot.proxy_acl) || {};
-        // When invoked via "配置并启用" (currently disabled), pre-check master enable switch so
-        // clicking "保存并启用" actually enables the policy instead of silently leaving it off!
         openModal({ type: 'acl', acl, aclEnabled: true, aclVersion: acl.version || null });
       }
       else if (k === 'acl-submit') {
+        const mRef = st.modal;
+        mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
           const splitLines = (s) => (s || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
           await apiFetch('/api/v1/proxy-acl', {
             method: 'PUT',
             json: {
-              expected_version: st.modal.aclVersion || null,
+              expected_version: mRef.aclVersion || null,
               enabled: !!($('#acl-en') && $('#acl-en').checked),
               block_cloud_metadata: !!($('#acl-meta') && $('#acl-meta').checked),
               block_loopback: !!($('#acl-loop') && $('#acl-loop').checked),
@@ -1457,38 +3032,53 @@
           });
           if (seq === modalReqSeq) closeModal();
           toast('目标出口 ACL 已生效');
-          await refreshAll(true);
-        });
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
       }
-      else if (k === 'open-issue-cert') { openModal({ type: 'issue_cert', result: null }); }
+      else if (k === 'open-issue-cert') { openModal({ type: 'issue_cert', result: null, ttl: '2592000' }); }
       else if (k === 'ic-submit') {
+        const pubEl = $('#ic-pub');
+        const pubVal = (pubEl && pubEl.value.trim()) || '';
+        if (!pubVal) { shakeEl(pubEl); toast('请粘贴 64 位节点公钥'); return; }
+        const mRef = st.modal;
+        mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
           const ttlRaw = ($('#ic-ttl') && $('#ic-ttl').value.trim()) || '';
           const res = await apiFetch('/api/v1/fleet/issue-cert', {
             method: 'POST',
             json: {
-              node_pubkey: ($('#ic-pub') && $('#ic-pub').value.trim()) || '',
+              node_pubkey: pubVal,
               ttl_secs: ttlRaw ? Number(ttlRaw) : null,
               scopes: ['relay']
             }
           });
-          if (seq === modalReqSeq && st.modal) { st.modal.result = res; render(); }
+          if (seq === modalReqSeq && st.modal === mRef) {
+            mRef.result = res;
+            mRef.busy = false;
+            renderModalLayer({ animateBody: true, focusSel: '[data-one-time-dl]' });
+          }
           toast('证书包已签发');
-        });
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
       }
       else if (k === 'export-snapshot') {
+        const trigRef = captureFocusRef();
         await withBusy(el, async () => {
           const seq = ++modalReqSeq;
           const res = await apiFetch('/api/v1/fleet/snapshot/export', { method: 'POST' });
-          if (seq === modalReqSeq) openModal({ type: 'export_snapshot', result: res });
+          if (seq === modalReqSeq && !st.terminal) openModal({ type: 'export_snapshot', result: res }, trigRef);
         });
       }
       else if (k === 'open-onboard') {
         const listeners = (st.snapshot && st.snapshot.listeners) || [];
-        openModal({ type: 'onboard', result: null, listenerId: listeners[0] ? listeners[0].id : '__manual__', scene: 'raw' });
+        openModal({ type: 'onboard', result: null, listenerId: listeners[0] ? listeners[0].id : '__manual__', scene: 'raw', ttl: '600' });
       }
       else if (k === 'ob-issue') {
+        const addrEl = $('#ob-addr');
+        const addrVal = (addrEl && addrEl.value.trim()) || '';
+        if (!addrVal) { shakeEl(addrEl); toast('请填写节点连接地址 (host:port)'); return; }
+        const mRef = st.modal;
+        mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
           const lidRaw = ($('#ob-listener') && $('#ob-listener').value) || '';
@@ -1498,110 +3088,187 @@
             json: {
               listener_id: lid,
               scene: ($('#ob-scene') && $('#ob-scene').value) || 'raw',
-              connect_addr: ($('#ob-addr') && $('#ob-addr').value.trim()) || '',
+              connect_addr: addrVal,
               ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
             }
           });
-          if (seq === modalReqSeq && st.modal) { st.modal.result = res; render(); }
-        });
+          if (seq === modalReqSeq && st.modal === mRef) {
+            mRef.result = res;
+            mRef.busy = false;
+            renderModalLayer({ animateBody: true, focusSel: '[data-one-time-dl]' });
+          }
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
       }
       else if (k === 'open-revoke') {
+        const trigRef = captureFocusRef();
         await withBusy(el, async () => {
           const seq = ++modalReqSeq;
           const preview = await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/revocation');
-          if (seq === modalReqSeq) openModal({ type: 'revoke', nodeId: v, preview, report: null, acked: false });
+          if (seq === modalReqSeq && !st.terminal) openModal({ type: 'revoke', nodeId: v, preview, report: null, acked: false }, trigRef);
         });
       }
       else if (k === 'rev-confirm') {
+        // #03: Derive confirmation & disabled state strictly from acked && preview && !busy, scoped to mRef!
+        if (!st.modal || st.modal.type !== 'revoke' || !st.modal.acked || !st.modal.preview || st.modal.busy) return;
+        const mRef = st.modal;
+        mRef.busy = true;
+        const ackEl = $('#rev-ack');
+        if (ackEl) ackEl.disabled = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
-          const rep = await apiFetch('/api/v1/nodes/' + encodeURIComponent(st.modal.nodeId) + '/revocation', {
+          const rep = await apiFetch('/api/v1/nodes/' + encodeURIComponent(mRef.nodeId) + '/revocation', {
             method: 'PUT',
-            headers: { 'If-Match': st.modal.preview.etag, 'Idempotency-Key': 'rev-' + Date.now() },
+            headers: { 'If-Match': mRef.preview.etag, 'Idempotency-Key': 'rev-' + Date.now() },
             json: { confirmed: true, reason: 'admin_web_revoke' }
           });
-          if (seq === modalReqSeq && st.modal) { st.modal.report = rep; render(); }
+          if (seq === modalReqSeq && st.modal === mRef) {
+            mRef.report = rep;
+            mRef.busy = false;
+            renderModalLayer({ animateBody: true, focusSel: '[data-act="close-modal"]' });
+          }
           await refreshAll(false);
+        }, () => {
+          mRef.busy = false;
+          if (st.modal !== mRef) return; // #03: Never touch a different newly-opened modal's checkbox/button!
+          syncModalBusyUI(mRef);
         });
       }
       else if (k === 'open-shutdown') { openModal({ type: 'shutdown', nodeId: v }); }
       else if (k === 'shutdown-confirm') {
+        if (!isNodeOnline(st.modal.nodeId)) {
+          toast('目标节点已离线');
+          renderModalLayer({ animateBody: false });
+          return;
+        }
+        const mRef = st.modal;
+        mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
-          const res = await apiFetch('/api/v1/nodes/' + encodeURIComponent(st.modal.nodeId) + '/shutdown', { method: 'POST', json: { confirmed: true } });
+          const res = await apiFetch('/api/v1/nodes/' + encodeURIComponent(mRef.nodeId) + '/shutdown', { method: 'POST', json: { confirmed: true } });
           if (seq === modalReqSeq) closeModal();
           toast(res.message);
-          await refreshAll(true);
-        });
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
       }
       else if (k === 'open-term') { openTerminal(v, v2 || 'shell'); }
       else if (k === 'term') {
         if (v === 'send') sendTerminalInput();
         else if (v === 'ssh-connect') submitSshConnect();
+        else if (v === 'reconnect' && st.terminal) {
+          if (st.terminal.kind === 'ssh') {
+            st.terminal.awaitingSsh = true;
+            st.terminal.error = false;
+            st.terminal.phase = 'awaiting_ssh';
+            st.terminal.statusMsg = '请重新确认 SSH 登录信息';
+            renderTermLayer(true);
+          } else {
+            st.terminal.error = false;
+            st.terminal.phase = 'connecting';
+            st.terminal.statusMsg = '正在重新连接远端 Shell…';
+            renderTermLayer(true);
+            connectTerminalWs(st.terminal.nodeId, 'shell', null);
+          }
+        }
         else if (v === 'clear' && st.terminal) { st.terminal.output = ''; const o = $('#term-out'); if (o) o.textContent = ''; }
         else if (v === 'close') closeTerminal();
       }
       else if (k === 'clear-done-jobs') {
         (st.jobs || []).forEach((j) => {
-          const tot = Number(j.total_bytes || 0);
-          const done = Number(j.done_bytes || 0);
-          if ((tot > 0 && done >= tot) || j.ready_for_browser_download || /完成|已取消|失败/.test(String(j.stage || ''))) {
+          if ((st.fileFilterNode === 'all' || j.node_id === st.fileFilterNode) && h.jobState(j).canClear) {
             st.hiddenDoneJobs[j.id] = true;
           }
         });
-        render();
+        renderFileQueueOnly();
       }
-      else if (k === 'jump-maps') { st.tab = 'mappings'; st.mapFilterNode = v; st.mapFilterKind = 'all'; render(); }
-      else if (k === 'jump-files') { st.tab = 'files'; st.fileFilterNode = v; render(); }
-      else if (k === 'map-kind') { st.mapFilterKind = v; render(); }
-      else if (k === 'map-kind-toggle') { st.mapFilterKind = st.mapFilterKind === v ? 'all' : v; render(); }
-      else if (k === 'map-node') { st.mapFilterNode = v; render(); }
-      else if (k === 'toggle-allow-guide') { st.showAllowGuide = !st.showAllowGuide; render(); }
-      else if (k === 'file-tab') { st.fileTab = v; render(); }
-      else if (k === 'file-node') { st.fileFilterNode = v; render(); }
+      else if (k === 'jump-maps') { st.mapFilterNode = v; st.mapFilterKind = 'all'; switchTab('mappings'); }
+      else if (k === 'jump-files') { st.fileFilterNode = v; switchTab('files'); }
+      else if (k === 'map-kind') {
+        if (st.mapFilterKind === v) return;
+        captureSegRect('map-kind');
+        st.mapFilterKind = v;
+        renderMain({ segKey: 'map-kind' });
+      }
+      else if (k === 'map-kind-toggle') {
+        captureSegRect('map-kind');
+        st.mapFilterKind = st.mapFilterKind === v ? 'all' : v;
+        renderMain({ segKey: 'map-kind' });
+      }
+      else if (k === 'map-node') { st.mapFilterNode = v; renderMain({}); }
+      else if (k === 'toggle-allow-guide') { st.showAllowGuide = !st.showAllowGuide; renderMain({}); }
+      else if (k === 'file-tab') {
+        if (st.fileTab === v) return;
+        captureSegRect('file-tab');
+        st.fileTab = v;
+        renderMain({ segKey: 'file-tab' });
+      }
+      else if (k === 'file-node') { st.fileFilterNode = v; renderFileQueueOnly(); }
       else if (k === 'do-upload') {
+        const nid = ($('#ft-node') && $('#ft-node').value) || '';
+        const fileIn = $('#ft-file');
+        const remEl = $('#ft-remote');
+        const remote = remEl.value.trim();
+        if (!nid || !isNodeOnline(nid) || nid !== st.fileTargetNode) {
+          shakeEl($('#ft-node'));
+          toast('目标节点已离线或未确认，请重新选择在线节点');
+          return;
+        }
+        if (!fileIn.files.length) { shakeEl(fileIn); toast('请先选择或拖入要上传的文件'); return; }
+        if (!remote) { shakeEl(remEl); toast('请填写节点保存路径'); return; }
+        const chosen = fileIn.files[0];
+        const startVer = fileUploadFormVer;
         await withBusy(el, async () => {
-          const nid = $('#ft-node').value;
-          const fileIn = $('#ft-file');
-          const remote = $('#ft-remote').value.trim();
-          if (!nid) { toast('请先选择在线目标节点'); return; }
-          if (!fileIn.files.length || !remote) { toast('请先选择文件并填写目标路径'); return; }
           const fd = new FormData();
           fd.append('remote_path', remote);
-          fd.append('file', fileIn.files[0]);
+          fd.append('file', chosen);
           await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/files/upload', { method: 'POST', body: fd });
-          fileIn.value = '';
-          st.fileUploadRemote = '';
-          st.fileUploadAuto = false;
+          // #06: Only clear file input & remote path if form version hasn't changed while uploading!
+          if (fileUploadFormVer === startVer) {
+            const curIn = $('#ft-file');
+            if (curIn) curIn.value = '';
+            st.fileUploadRemote = '';
+            st.fileUploadAuto = false;
+            const curRem = $('#ft-remote');
+            if (curRem) curRem.value = '';
+          }
           toast('已加入上传队列');
-          await refreshAll(true);
+          await refreshAll(false);
         });
       }
       else if (k === 'do-download') {
+        const nid = ($('#ft-node') && $('#ft-node').value) || '';
+        const remEl = $('#ft-dl-remote');
+        const remote = remEl.value.trim();
+        if (!nid || !isNodeOnline(nid) || nid !== st.fileTargetNode) {
+          shakeEl($('#ft-node'));
+          toast('目标节点已离线或未确认，请重新选择在线节点');
+          return;
+        }
+        if (!remote) { shakeEl(remEl); toast('请填写节点上的文件完整路径'); return; }
+        const startVer = fileDownloadFormVer;
         await withBusy(el, async () => {
-          const nid = $('#ft-node').value;
-          const remote = $('#ft-dl-remote').value.trim();
-          if (!nid) { toast('请先选择在线目标节点'); return; }
-          if (!remote) { toast('请填写节点上的文件完整路径'); return; }
           await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/files/download', { method: 'POST', json: { remote_path: remote } });
-          st.fileDownloadRemote = '';
+          if (fileDownloadFormVer === startVer) {
+            st.fileDownloadRemote = '';
+            const curRem = $('#ft-dl-remote');
+            if (curRem) curRem.value = '';
+          }
           toast('开始从节点拉取文件');
-          await refreshAll(true);
+          await refreshAll(false);
         });
       }
       else if (k === 'cancel-job') {
         await withBusy(el, async () => {
           await apiFetch('/api/v1/jobs/' + encodeURIComponent(v) + '/cancel', { method: 'POST' });
           toast('已发送取消指令');
-          await refreshAll(true);
+          await refreshAll(false);
         });
       }
       else if (k === 'allowlist-policy') {
-        if (v === '0' && !checkArmed(act)) return; // P1-06: require 2-step confirmation to disable protection
+        if (v === '0' && !checkArmed(act)) return;
         await withBusy(el, async () => {
           await apiFetch('/api/v1/allowlist/policy', { method: 'PUT', json: { enforced: v === '1' } });
           toast(v === '1' ? '已开启入口动态 IP 加白拦截' : '已关闭入口强制加白');
-          await refreshAll(true);
+          await refreshAll(false);
         });
       }
       else if (k === 'allowlist-revoke') {
@@ -1609,58 +3276,91 @@
         await withBusy(el, async () => {
           await apiFetch('/api/v1/allowlist/' + encodeURIComponent(parts.slice(1).join(':')), { method: 'DELETE' });
           toast('已撤销该白名单 IP');
-          await refreshAll(true);
+          await refreshAll(false);
         });
       }
-      else if (k === 'open-restore-grant') { openModal({ type: 'restore_grant', deliveryId: null }); }
+      else if (k === 'open-restore-grant') { openModal({ type: 'restore_grant', deliveryId: null, ttl: '3600' }); }
       else if (k === 'rg-submit') {
+        const uuidEl = $('#rg-uuid');
+        const lsEl = $('#rg-listen');
+        if (!uuidEl.value.trim()) { shakeEl(uuidEl); toast('请填写节点 UUID'); return; }
+        if (!lsEl.value.trim()) { shakeEl(lsEl); toast('请填写授权恢复监听地址'); return; }
+        const mRef = st.modal;
+        mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
-          const res = await apiFetch('/api/v1/fleet/restore-grant', { method: 'POST', json: { node_uuid: $('#rg-uuid').value.trim(), listen_addr: $('#rg-listen').value.trim(), ttl_secs: Number($('#rg-ttl').value || 3600) } });
-          if (seq === modalReqSeq && st.modal) { st.modal.deliveryId = res.grant_delivery_id; render(); }
-          toast('恢复授权已签发');
-        });
-      }
-      else if (k === 'open-snapshot-modal') { openModal({ type: 'snapshot', hex: '', preview: null, previewSha256: '', previewLocalRev: '' }); }
-      else if (k === 'sn-preview') {
-        await withBusy(el, async () => {
-          const seq = modalReqSeq;
-          const hex = $('#sn-hex').value.trim();
-          const res = await apiFetch('/api/v1/fleet/snapshot/preview', { method: 'POST', json: { snapshot_hex: hex } });
-          if (seq === modalReqSeq && st.modal) {
-            st.modal.hex = hex;
-            st.modal.preview = res.preview;
-            st.modal.previewSha256 = res.snapshot_sha256 || '';
-            st.modal.previewLocalRev = (res.preview && res.preview.local_revision) || '';
-            render();
+          const res = await apiFetch('/api/v1/fleet/restore-grant', { method: 'POST', json: { node_uuid: uuidEl.value.trim(), listen_addr: lsEl.value.trim(), ttl_secs: Number($('#rg-ttl').value || 3600) } });
+          if (seq === modalReqSeq && st.modal === mRef) {
+            mRef.deliveryId = res.grant_delivery_id;
+            mRef.busy = false;
+            renderModalLayer({ animateBody: true, focusSel: '[data-one-time-dl]' });
           }
-        });
+          toast('恢复授权已签发');
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
+      }
+      else if (k === 'open-snapshot-modal') { openModal({ type: 'snapshot', hex: '', preview: null, previewSha256: '', previewLocalRev: '', snContentSeq: 0, previewSeq: -1, snReading: false, snReadError: '' }); }
+      else if (k === 'sn-preview') {
+        const mRef = st.modal;
+        const hexEl = $('#sn-hex');
+        if (hexEl) mRef.hex = hexEl.value;
+        await runSnapshotPreview(mRef, mRef.snContentSeq || 0);
       }
       else if (k === 'sn-import') {
+        const mRef = st.modal;
+        const expectedSeq = mRef.snContentSeq || 0;
+        // #07: Strictly require preview version === current content version, not reading, not busy, 0 conflicts!
+        if (!mRef.preview || mRef.previewSeq !== expectedSeq || mRef.snReading || mRef.busy || Number(mRef.preview.binding_conflicts || 0) > 0) return;
+        const hex = String(mRef.hex || '').trim();
+        const opSeq = (mRef.previewReqSeq || 0) + 1;
+        mRef.previewReqSeq = opSeq;
+        mRef.busy = true;
+        syncModalBusyUI(mRef);
         await withBusy(el, async () => {
           const seq = modalReqSeq;
-          const hex = $('#sn-hex').value.trim();
           const res = await apiFetch('/api/v1/fleet/snapshot/import', {
             method: 'POST',
             json: {
               snapshot_hex: hex,
               confirmed: true,
-              expected_sha256: st.modal.previewSha256 || '',
-              expected_local_revision: st.modal.previewLocalRev || ''
+              expected_sha256: mRef.previewSha256 || '',
+              expected_local_revision: mRef.previewLocalRev || ''
             }
           });
-          if (seq === modalReqSeq) closeModal();
+          if (seq === modalReqSeq && st.modal === mRef && (mRef.snContentSeq || 0) === expectedSeq && mRef.previewReqSeq === opSeq) closeModal();
           toast(res.message);
-          await refreshAll(true);
+          await refreshAll(seq === modalReqSeq);
+        }, () => {
+          if (mRef.previewReqSeq === opSeq) {
+            mRef.busy = false;
+            syncModalBusyUI(mRef);
+          }
         });
       }
-      else if (k === 'audit-view') { st.auditView = v; render(); }
-      else if (k === 'audit-pause') { st.auditPaused = !st.auditPaused; render(); }
+      else if (k === 'audit-view') {
+        if (st.auditView === v) return;
+        captureSegRect('audit-view');
+        st.auditView = v;
+        renderMain({ segKey: 'audit-view' });
+      }
+      else if (k === 'audit-pause') { st.auditPaused = !st.auditPaused; renderMain({}); }
     } catch (err) {
       toast(err.message || '操作失败');
     }
   });
 
-  window.addEventListener('resize', () => requestAnimationFrame(drawWires));
+  window.addEventListener('blur', () => cancelSplitterDrag(true));
+  window.addEventListener('resize', () => {
+    if (window.innerWidth <= 1100) cancelSplitterDrag(false);
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0;
+      scheduleWires();
+      syncNavInk(false);
+      syncSegThumbs(document, null);
+    });
+  });
+
+  initThemeAndDrawer();
+  ensureShell();
   refreshAll(true).then(connectSse);
 })();

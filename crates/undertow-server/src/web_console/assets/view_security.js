@@ -151,7 +151,7 @@ window.UTViews.security = function (st, h) {
       </div>
       ${canAuditDetail ? `<div class="row wrap">
         <button class="btn sm" data-act="audit-pause">${st.auditPaused ? '恢复自动刷新' : '暂停自动刷新'}</button>
-        <div class="seg">
+        <div class="seg" data-seg="audit-view">
           <button data-act="audit-view:summary" aria-pressed="${st.auditView === 'summary'}">摘要</button>
           <button data-act="audit-view:json" aria-pressed="${st.auditView === 'json'}">JSONL</button>
         </div>

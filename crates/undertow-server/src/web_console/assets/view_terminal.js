@@ -23,7 +23,7 @@ window.UTViews.terminal = function (st, h) {
           <div class="field"><label for="ssh-pass">密码</label><input id="ssh-pass" class="input" type="password"></div>
           <button class="btn primary" data-act="term:ssh-connect">连接 SSH</button>
         ` : `
-          ${term.statusMsg && (!term.connected || term.error) ? `<div class="notice ${term.error ? 'red' : 'ok'}">${esc(term.statusMsg)}</div>` : ''}
+          ${term.statusMsg && (!term.connected || term.error) ? `<div class="notice ${term.error ? 'red' : ''}" role="status">${esc(term.statusMsg)}</div>` : ''}
           <div class="term-out" id="term-out">${esc(term.output)}</div>
           <div class="term-in-row">
             <input id="term-in" class="term-in" placeholder="输入命令后按 Enter 发送（↑ / ↓ 翻历史命令）…" ${term.connected ? '' : 'disabled'}>
@@ -32,7 +32,8 @@ window.UTViews.terminal = function (st, h) {
         `}
       </div>
       <div class="modal-foot">
-        <span class="xs mr-auto">${term.connected ? '↑ / ↓ 翻历史命令 · Enter 发送 · 为防误断，活跃会话按 Esc 不会直接关闭' : '已断开会话，按 Esc 或右上角按钮可关闭窗口'}</span>
+        <span class="xs mr-auto">${term.connected ? '↑ / ↓ 翻历史命令 · Enter 发送 · 为防误断，活跃会话按 Esc 不会直接关闭' : term.phase === 'connecting' ? '正在握手连接中，可点右上角取消' : '会话未连接，按 Esc 或右上角按钮可关闭窗口'}</span>
+        ${!term.awaitingSsh && !term.connected && term.phase !== 'connecting' ? `<button class="btn sm" data-act="term:reconnect">${isSsh ? '重新填写 SSH' : '重新连接'}</button>` : ''}
         ${!term.awaitingSsh ? `<button class="btn ghost sm" data-act="term:clear">清屏</button>` : ''}
       </div>
     </div>
