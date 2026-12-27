@@ -29,6 +29,10 @@ fn assert_0600(path: &Path) {
         let m = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(m, 0o600, "expected 0600 on {}", path.display());
     }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 async fn start_test_controller(dir: &TestDir, audit: bool) -> Controller {

@@ -30,6 +30,10 @@ pub const HI_GREETING_PASSIVE: &str = "link-ack";
 /// Sentinel `FileStatReq::resume_offset` instructing the receiver to discard any `.undertow.part`
 /// staging file and start a fresh overwrite from byte `0` (used when prefix SHA-256 differs).
 pub const FILE_RESUME_FORCE_FRESH: u64 = u64::MAX;
+/// `FileErr.error` code cancelling only the peer's outgoing download stream (preserves incoming uploads).
+pub const FILE_ERR_CANCEL_DOWNLOAD: u16 = 2;
+/// `FileErr.error` code cancelling only the peer's incoming upload slot (preserves outgoing downloads).
+pub const FILE_ERR_CANCEL_UPLOAD: u16 = 3;
 
 pub mod msg_type {
     pub const HI: u16 = 0;

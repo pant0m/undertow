@@ -1291,7 +1291,7 @@ def scenario_port_reuse_and_gbk_shell(node_bin: Path, srv_bin: Path) -> None:
             gsrv.expect("Waiting for response", 15)
             gsrv.send(r"printf '\326\320\316\304\262\342\312\324\n'")
             gsrv.expect("中文测试", 15)
-            gsrv.send("head -c 8 | od -An -tx1 | tr -d ' \\t\\n'; echo _GBK_IN_OK")
+            gsrv.send("printf '%s_GBK_IN_OK\\n' \"$(head -c 8 | od -An -tx1 | tr -d ' \\t\\n')\"")
             gsrv.send("中文测试")
             gsrv.expect("d6d0cec4b2e2cad4_GBK_IN_OK", 15)
             gsrv.send("exit")
@@ -1531,7 +1531,13 @@ def scenario_deep_5tier_branching_heterogeneous_network(node_bin: Path, srv_bin:
         srv.run_expect("use 5", "Now using node 5", 10)
         srv.run_expect(f"connect 127.0.0.1:{p6}", "Connect command succeeded", 20)
         srv.run_expect("detail", "Connected nodes: 7", 15)
-        srv.run_expect("topo", "tier5A-core-db", 10)
+        deadline = time.time() + 10.0
+        while True:
+            topo_out = srv.run_expect("topo", "controller", 10)
+            if "tier5A-core-db" in topo_out:
+                break
+            assert time.time() < deadline, f"timed out waiting for tier5A-core-db MYINFO in topo:\n{topo_out}"
+            time.sleep(0.1)
         pass_step(
             "7-node, 5-tier + dual-branch heterogeneous tree online (`WS+TLS -> HTTP+TLS -> RAW+TLS -> WS+TLS -> HTTP+TLS`)"
         )

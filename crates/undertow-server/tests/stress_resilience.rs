@@ -490,3 +490,85 @@ async fn boundary_slice_sizes_and_compressible_vs_high_entropy_file_roundtrips()
     n1.shutdown();
     n0.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_download_immediately_followed_by_upload_has_zero_crosstalk() {
+    let (ctrl, n0, n1, n2, uuids) = build_three_hop_chain("dl-abort-then-upload-secret").await;
+    let leaf = &uuids[2];
+    let dir = TestDir::new("dl_abort_upload");
+
+    let remote_big = dir.join("remote_48m.bin");
+    std::fs::write(&remote_big, vec![0xbbu8; 48 * 1024 * 1024]).unwrap();
+
+    let mut up_bytes = vec![0u8; 2 * 1024 * 1024 + 555];
+    undertow_transport::fill_random(&mut up_bytes).unwrap();
+    let up_sha = sha256_hex_bytes(&up_bytes);
+    let local_up = dir.join("local_up_2m.bin");
+    std::fs::write(&local_up, &up_bytes).unwrap();
+    drop(up_bytes);
+
+    // Repeat 5 consecutive abort-download -> immediate-upload cycles so any racing `FileErr`
+    // from `DownloadMapGuard::drop` would clobber the subsequent incoming upload slot on the leaf.
+    for round in 0..5usize {
+        let saw_bytes = Arc::new(AtomicBool::new(false));
+        let saw_clone = saw_bytes.clone();
+        let (hit_tx, hit_rx) = tokio::sync::oneshot::channel::<()>();
+        let hit_slot = Arc::new(std::sync::Mutex::new(Some(hit_tx)));
+
+        let ctrl_dl = ctrl.clone();
+        let leaf_dl = leaf.clone();
+        let remote_big_s = remote_big.to_string_lossy().to_string();
+        let out_dl_s = dir
+            .join(&format!("aborted_dl_{round}.bin"))
+            .to_string_lossy()
+            .to_string();
+        let dl_handle = tokio::spawn(async move {
+            let _ = ctrl_dl
+                .download_with_progress(
+                    &leaf_dl,
+                    &remote_big_s,
+                    &out_dl_s,
+                    Some(Arc::new(move |ev| {
+                        if matches!(ev, FileProgress::Bytes { .. })
+                            && !saw_clone.swap(true, Ordering::SeqCst)
+                        {
+                            if let Some(tx) = hit_slot.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    })),
+                )
+                .await;
+        });
+
+        timeout(Duration::from_secs(15), hit_rx)
+            .await
+            .expect("download never emitted first Bytes progress")
+            .unwrap();
+        dl_handle.abort();
+        let _ = dl_handle.await;
+
+        let remote_up = dir.join(&format!("uploaded_ok_{round}.bin"));
+        timeout(
+            Duration::from_secs(20),
+            ctrl.upload(
+                leaf,
+                local_up.to_str().unwrap(),
+                remote_up.to_str().unwrap(),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: upload timed out after aborted download"))
+        .unwrap_or_else(|e| panic!("round {round}: upload failed after aborted download: {e}"));
+        assert_eq!(
+            sha256_hex_file(&remote_up),
+            up_sha,
+            "round {round}: uploaded file hash mismatch"
+        );
+    }
+
+    ctrl.shutdown();
+    n2.shutdown();
+    n1.shutdown();
+    n0.shutdown();
+}

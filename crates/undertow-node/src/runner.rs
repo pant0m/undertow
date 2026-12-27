@@ -11,7 +11,9 @@ use undertow_transport::endpoint::{EndpointConfig, UpstreamProxy, WireMode};
 use undertow_transport::parse_ed25519_pubkey_hex;
 
 use crate::cli::{resolve_secret, NodeArgs};
-use crate::config_file::{load_node_config_file, NodeFileConfig};
+use crate::config_file::NodeFileConfig;
+#[cfg(unix)]
+use crate::config_file::load_node_config_file;
 use crate::daemon::{
     acquire_pid_lock, cleanup_files, daemon_status, default_log_file, default_pid_file,
     spawn_daemon_child, stop_daemon, write_ready_file, DaemonLock,
@@ -463,10 +465,12 @@ pub async fn run_configured(
     daemon_guard: Option<(DaemonLock, Option<PathBuf>)>,
     reload_handle: Option<LogLevelReload>,
 ) -> Result<()> {
-    let ready_file = daemon_guard.as_ref().and_then(|(_, rf)| rf.clone());
-    let res = run_inner(args, toml_cfg, explicit, reload_handle).await;
+    let mut ready_file = daemon_guard.as_ref().and_then(|(_, rf)| rf.clone());
+    let res = run_inner(args, toml_cfg, explicit, reload_handle, &mut ready_file).await;
     if let Err(e) = &res {
-        write_ready_file(ready_file.as_deref(), &format!("err:{e:#}"));
+        if let Some(rf) = ready_file.take() {
+            write_ready_file(Some(&rf), &format!("err:{e:#}"));
+        }
     }
     // `daemon_guard` drops here, releasing flock and removing pid file cleanly.
     drop(daemon_guard);
@@ -478,15 +482,20 @@ async fn run_inner(
     toml_cfg: Option<NodeFileConfig>,
     explicit: BTreeSet<String>,
     reload_handle: Option<LogLevelReload>,
+    ready_file: &mut Option<PathBuf>,
 ) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = &reload_handle;
     let ttl_secs = toml_cfg
         .as_ref()
         .and_then(|t| t.lifecycle.as_ref())
         .and_then(|l| l.ttl_secs)
         .unwrap_or(0);
+    #[cfg(unix)]
     let cfg_path_for_sighup = args.config.clone();
     let is_daemon = args.daemon || args.daemon_child;
     let ready_file_arg = args.daemon_ready_file.clone();
+    #[cfg(unix)]
     let default_level_for_sighup = args
         .log_level
         .clone()
@@ -506,7 +515,11 @@ async fn run_inner(
 
     if is_daemon {
         let pid = std::process::id();
-        write_ready_file(ready_file_arg.as_deref(), &format!("ok:{pid}"));
+        if let Some(rf) = ready_file.take() {
+            write_ready_file(Some(&rf), &format!("ok:{pid}"));
+        } else {
+            write_ready_file(ready_file_arg.as_deref(), &format!("ok:{pid}"));
+        }
     }
 
     let ctx = handle.context();
@@ -561,9 +574,16 @@ async fn run_inner(
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
+    let mut exit_err: Option<anyhow::Error> = None;
+
     tokio::select! {
         res = &mut wait_fut => {
-            let _ = res;
+            if let Err(e) = res {
+                if !ctx.is_shutting_down() {
+                    tracing::error!(error = %e, "node runtime exited with error");
+                    exit_err = Some(e.into());
+                }
+            }
         }
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("SIGINT received; shutting down node gracefully");
@@ -593,5 +613,8 @@ async fn run_inner(
 
     #[cfg(unix)]
     sighup_task.abort();
+    if let Some(e) = exit_err {
+        return Err(e);
+    }
     Ok(())
 }

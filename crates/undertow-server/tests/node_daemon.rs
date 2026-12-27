@@ -30,6 +30,10 @@ fn mode0600(p: &Path) {
         let m = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(m, 0o600, "expected 0600 for {}, got {:o}", p.display(), m);
     }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+    }
 }
 
 fn write_toml(path: &Path, s: &str) {

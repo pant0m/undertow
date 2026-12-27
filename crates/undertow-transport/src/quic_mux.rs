@@ -11,9 +11,8 @@ use tokio::time::timeout;
 use undertow_crypto::{derive_bootstrap_key, AEAD_KEY_LEN};
 use undertow_protocol::{msg_type, E2eKeyring, Header, Message};
 
-use crate::channel::{
-    read_unsealed_wire_frame, ChannelSecurity, FrameObserver, FrameReader, FrameSender,
-};
+use crate::channel::{ChannelSecurity, FrameObserver, FrameReader, FrameSender};
+use crate::wire_io::read_unsealed_wire_frame;
 use crate::quic::QuicBiStream;
 use crate::{BoxStream, TransportError};
 

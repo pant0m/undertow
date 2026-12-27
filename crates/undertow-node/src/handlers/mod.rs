@@ -151,7 +151,7 @@ pub async fn dispatch_local(ctx: Arc<NodeContext>, header: Header, message: Mess
         #[cfg(feature = "file")]
         Message::FileData { data } => file::handle_file_data(ctx, header.sender, data).await,
         #[cfg(feature = "file")]
-        Message::FileErr { .. } => file::handle_file_err(ctx, header.sender),
+        Message::FileErr { error } => file::handle_file_err(ctx, header.sender, error),
         #[cfg(feature = "file")]
         Message::FileDownReq {
             file_path,

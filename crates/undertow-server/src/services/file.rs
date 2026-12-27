@@ -13,7 +13,9 @@ use undertow_core::file_transfer::{
     open_staging_destination, read_chunk, report, rewind_source, SliceWriter,
 };
 use undertow_core::{compute_slice_count, FileProgress, ProgressCallback, FILE_SLICE_SIZE};
-use undertow_protocol::{Message, FILE_RESUME_FORCE_FRESH};
+use undertow_protocol::{
+    Message, FILE_ERR_CANCEL_DOWNLOAD, FILE_ERR_CANCEL_UPLOAD, FILE_RESUME_FORCE_FRESH,
+};
 
 use crate::app::ControllerInner;
 
@@ -141,7 +143,12 @@ pub(crate) async fn upload_file(
             // Remote `.undertow.part` belonged to an older/modified source file (or invalid offset):
             // cancel the partial slot and transparently start a fresh overwrite from byte 0.
             let _ = inner
-                .send_to_node(node_uuid, &Message::FileErr { error: 1 })
+                .send_to_node(
+                    node_uuid,
+                    &Message::FileErr {
+                        error: FILE_ERR_CANCEL_UPLOAD,
+                    },
+                )
                 .await;
             if let Err(e) = rewind_source(&mut src.file).await {
                 report(&cb, FileProgress::Failed);
@@ -165,7 +172,12 @@ pub(crate) async fn upload_file(
             };
             if fresh.resume_offset != 0 {
                 let _ = inner
-                    .send_to_node(node_uuid, &Message::FileErr { error: 1 })
+                    .send_to_node(
+                        node_uuid,
+                        &Message::FileErr {
+                            error: FILE_ERR_CANCEL_UPLOAD,
+                        },
+                    )
                     .await;
                 report(&cb, FileProgress::Failed);
                 anyhow::bail!("node refused fresh upload reset after resume mismatch");
@@ -205,7 +217,12 @@ pub(crate) async fn upload_file(
             Err(e) => {
                 inner.files.cancel_upload_stat(node_uuid);
                 let _ = inner
-                    .send_to_node(node_uuid, &Message::FileErr { error: 1 })
+                    .send_to_node(
+                        node_uuid,
+                        &Message::FileErr {
+                            error: FILE_ERR_CANCEL_UPLOAD,
+                        },
+                    )
                     .await;
                 report(&cb, FileProgress::Failed);
                 return Err(e).context("local file read failed during upload");
@@ -235,7 +252,12 @@ pub(crate) async fn upload_file(
     if done != src.file_size {
         inner.files.cancel_upload_stat(node_uuid);
         let _ = inner
-            .send_to_node(node_uuid, &Message::FileErr { error: 1 })
+            .send_to_node(
+                node_uuid,
+                &Message::FileErr {
+                    error: FILE_ERR_CANCEL_UPLOAD,
+                },
+            )
             .await;
         report(&cb, FileProgress::Failed);
         anyhow::bail!(
@@ -379,6 +401,7 @@ pub(crate) async fn handle_download_stat_req(
             && compute_slice_count(file_size - resume_offset) == slice_num
     };
     if !valid_resume {
+        session.mark_remote_notified();
         session.set_status(DownloadStatus::Failed(
             "remote node returned invalid file slice count or unrequested resume offset".into(),
         ));
@@ -397,6 +420,7 @@ pub(crate) async fn handle_download_stat_req(
 
     if file_size == 0 && slice_num == 0 {
         if let Err(e) = commit_empty_destination(Path::new(&session.local_path)).await {
+            session.mark_remote_notified();
             session.set_status(DownloadStatus::Failed(format!(
                 "cannot create local file {}: {e}",
                 session.local_path
@@ -439,6 +463,7 @@ pub(crate) async fn handle_download_stat_req(
         match open_staging_destination(Path::new(&session.local_path), resume_offset).await {
             Ok(pair) => pair,
             Err(e) => {
+                session.mark_remote_notified();
                 session.set_status(DownloadStatus::Failed(format!(
                     "cannot create local staging file {}: {e}",
                     session.local_path
@@ -566,8 +591,14 @@ pub(crate) async fn handle_download_stat_req(
                             }
                             Err(e) => {
                                 writer.flush_partial().await;
+                                session.mark_remote_notified();
                                 let _ = inner
-                                    .send_to_node(&node_uuid, &Message::FileErr { error: 1 })
+                                    .send_to_node(
+                                        &node_uuid,
+                                        &Message::FileErr {
+                                            error: FILE_ERR_CANCEL_DOWNLOAD,
+                                        },
+                                    )
                                     .await;
                                 report(&session.progress_cb, FileProgress::Failed);
                                 session.set_status(DownloadStatus::Failed(format!(
@@ -634,6 +665,7 @@ pub(crate) fn handle_file_stat_res(
 
 pub(crate) fn fail_download_for_node(inner: &ControllerInner, node_uuid: &str, reason: &str) {
     if let Some(s) = inner.files.remove_download(node_uuid) {
+        s.mark_remote_notified();
         report(&s.progress_cb, FileProgress::Failed);
         s.set_status(DownloadStatus::Failed(reason.to_string()));
     }

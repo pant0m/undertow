@@ -221,8 +221,26 @@ async fn binary_server_exec_and_stdin_pipes_with_single_dash_node_flags() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn binary_nodes_ws_tls_and_rehost_flags_work_end_to_end() {
+    // Active node targeting an unreachable port without --reconnect must exit non-zero cleanly.
+    let dead_port = free_port();
+    let dead_out = timeout(
+        Duration::from_secs(10),
+        Command::new(node_bin())
+            .args(["-c", &format!("127.0.0.1:{dead_port}"), "-s", "wsbin-secret"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .expect("unreachable node timed out")
+    .unwrap();
+    assert!(
+        !dead_out.status.success(),
+        "active node without --reconnect must exit non-zero on connect refusal"
+    );
+
     let lport = free_port();
-    let cli = Command::new(server_bin())
+    let mut cli = Command::new(server_bin())
         .args([
             "-l",
             &format!("127.0.0.1:{lport}"),
@@ -241,6 +259,18 @@ async fn binary_nodes_ws_tls_and_rehost_flags_work_end_to_end() {
         .spawn()
         .unwrap();
 
+    // Wait until undertow-server binds the listener before dialing with a no-reconnect node.
+    let mut cli_stdout = BufReader::new(cli.stdout.take().unwrap());
+    let mut ready_line = String::new();
+    timeout(Duration::from_secs(10), cli_stdout.read_line(&mut ready_line))
+        .await
+        .expect("ws server startup line timeout")
+        .unwrap();
+    assert!(
+        ready_line.contains("listening on"),
+        "unexpected ws server startup stdout: {ready_line}"
+    );
+
     let mut node = Command::new(node_bin())
         .args([
             "-c",
@@ -256,16 +286,19 @@ async fn binary_nodes_ws_tls_and_rehost_flags_work_end_to_end() {
         .spawn()
         .unwrap();
 
-    let out = timeout(Duration::from_secs(20), cli.wait_with_output())
-        .await
-        .expect("ws binary cli timed out")
-        .unwrap();
+    let mut rest_stdout = String::new();
+    let out = timeout(Duration::from_secs(20), async {
+        cli_stdout.read_to_string(&mut rest_stdout).await.unwrap();
+        cli.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("ws binary cli timed out");
     assert!(
         out.status.success(),
         "ws cli failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let text = format!("{ready_line}{rest_stdout}");
     assert!(
         text.contains("Connected nodes: 1"),
         "ws binary output: {text}"
@@ -307,37 +340,6 @@ async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
         .kill_on_drop(true)
         .spawn()
         .expect("spawn undertow-server");
-
-    // 2. Start real root client node binary (`undertow-node -c`).
-    let mut n0_proc = Command::new(node_bin())
-        .args(["-c", &format!("127.0.0.1:{cport}"), "-s", "bin-ssh-secret"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn root undertow-node client");
-
-    // 3. Start real passive target node binary (`undertow-node -l 127.0.0.1:0`) to join via `sshtunnel`.
-    let mut n1_proc = Command::new(node_bin())
-        .args(["-l", "127.0.0.1:0", "-s", "bin-ssh-secret"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn passive target undertow-node");
-
-    let mut n1_stdout = BufReader::new(n1_proc.stdout.take().unwrap());
-    let mut n1_line = String::new();
-    timeout(Duration::from_secs(10), n1_stdout.read_line(&mut n1_line))
-        .await
-        .expect("passive node startup line")
-        .unwrap();
-    let n1_addr: std::net::SocketAddr = n1_line
-        .trim()
-        .trim_start_matches("node listening on ")
-        .parse()
-        .expect("parse passive node listen addr");
-    let n1_port = n1_addr.port();
 
     let mut cli_stdin = cli_proc.stdin.take().unwrap();
     let mut cli_stdout = cli_proc.stdout.take().unwrap();
@@ -381,6 +383,45 @@ async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
             )
         });
     }
+
+    expect_out(
+        &mut cli_stdout,
+        &mut out_acc,
+        &mut cursor,
+        "listening on",
+    )
+    .await;
+
+    // 2. Start real root client node binary (`undertow-node -c`).
+    let mut n0_proc = Command::new(node_bin())
+        .args(["-c", &format!("127.0.0.1:{cport}"), "-s", "bin-ssh-secret"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn root undertow-node client");
+
+    // 3. Start real passive target node binary (`undertow-node -l 127.0.0.1:0`) to join via `sshtunnel`.
+    let mut n1_proc = Command::new(node_bin())
+        .args(["-l", "127.0.0.1:0", "-s", "bin-ssh-secret"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn passive target undertow-node");
+
+    let mut n1_stdout = BufReader::new(n1_proc.stdout.take().unwrap());
+    let mut n1_line = String::new();
+    timeout(Duration::from_secs(10), n1_stdout.read_line(&mut n1_line))
+        .await
+        .expect("passive node startup line")
+        .unwrap();
+    let n1_addr: std::net::SocketAddr = n1_line
+        .trim()
+        .trim_start_matches("node listening on ")
+        .parse()
+        .expect("parse passive node listen addr");
+    let n1_port = n1_addr.port();
 
     expect_out(
         &mut cli_stdout,

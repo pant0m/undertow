@@ -4,7 +4,7 @@ use std::time::Duration;
 use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use tokio::time::timeout;
 use undertow_protocol::{Message, CONTROLLER_UUID};
-use undertow_transport::{active_handshake, BoxStream};
+use undertow_transport::{active_handshake_auto, BoxStream};
 
 use crate::context::NodeContext;
 use crate::handshake::handle_dialed_child_stream;
@@ -109,7 +109,7 @@ async fn start_ssh_tunnel(
     .map_err(|e| format!("direct-tcpip channel failed: {e}"))?;
 
     let mut stream: BoxStream = Box::new(channel.into_stream());
-    let outcome = active_handshake(
+    let outcome = active_handshake_auto(
         &mut stream,
         &ctx.config.downstream.secret,
         &ctx.config.downstream.handshake_auth,

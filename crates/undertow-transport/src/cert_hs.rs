@@ -567,6 +567,9 @@ where
             }
         };
         write_enroll_ct(stream, &reply_plain, ENROLL_AAD_S2C, &enc_key).await?;
+        // Signal end-of-stream so reliable transports (especially QUIC bi-streams) deliver the
+        // encrypted reply before connection close/drop tears down the session.
+        let _ = stream.shutdown().await;
         Ok(())
     })
     .await

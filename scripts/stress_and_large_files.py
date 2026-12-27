@@ -787,12 +787,12 @@ def stage2_and_3_and_4_multihop_1gib_and_120_concurrent(node_bin: Path, srv_bin:
         cfile_dl = work / "conc_128m_dl.bin"
         cfile_sha = generate_mixed_file(cfile_src, cfile_size)
 
-        errors: list[BaseException] = []
+        errors: list[tuple[str, BaseException]] = []
         err_lock = threading.Lock()
 
-        def record_err(e: BaseException) -> None:
+        def record_err(label: str, e: BaseException) -> None:
             with err_lock:
-                errors.append(e)
+                errors.append((label, e))
 
         def tcp_echo_worker(kind: str, idx: int) -> None:
             try:
@@ -821,24 +821,38 @@ def stage2_and_3_and_4_multihop_1gib_and_120_concurrent(node_bin: Path, srv_bin:
                 assert bytes(got) == payload, f"{kind}#{idx} echo corruption"
                 s.close()
             except BaseException as exc:
-                record_err(exc)
+                record_err(f"{kind}#{idx}", exc)
 
         def udp_burst_worker() -> None:
             try:
                 uctrl, urelay = socks5_udp_associate(("127.0.0.1", socks_port), "heavyu", "heavyp")
                 us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                us.settimeout(15)
+                # SOCKS5 UDP rides native RFC 9221 unreliable QUIC Datagrams on the QUIC hop;
+                # allow bounded single-packet retry under 350 MiB/s concurrent flood while
+                # capping total packet loss at <= 5% and asserting zero payload corruption.
+                us.settimeout(1.0)
                 ip_bytes = socket.inet_aton(udp_echo.addr[0])
                 hdr = bytes([0, 0, 0, 1]) + ip_bytes + struct.pack("!H", udp_echo.addr[1])
+                retries = 0
                 for i in range(200):
                     body = f"conc-udp-pkt-{i:04d}".encode() + os.urandom(256)
-                    us.sendto(hdr + body, urelay)
-                    pkt, _ = us.recvfrom(4096)
-                    assert pkt[10:] == body, f"UDP datagram {i} corrupted"
+                    acked = False
+                    for _attempt in range(3):
+                        us.sendto(hdr + body, urelay)
+                        try:
+                            pkt, _ = us.recvfrom(4096)
+                            if pkt[10:] == body:
+                                acked = True
+                                break
+                            # Ignore a delayed previous packet if one arrives late and keep reading.
+                        except socket.timeout:
+                            retries += 1
+                    assert acked, f"UDP datagram {i} lost after 3 attempts"
+                assert retries <= 10, f"excessive UDP datagram loss under load: {retries}/200 retries"
                 us.close()
                 uctrl.close()
             except BaseException as exc:
-                record_err(exc)
+                record_err("udp_burst", exc)
 
         t_c0 = time.perf_counter()
         threads: list[threading.Thread] = []

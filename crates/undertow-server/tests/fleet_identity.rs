@@ -445,7 +445,12 @@ async fn cold_standby_snapshot_revocation_serial_and_readonly_enforcement() {
     // Tampered snapshot signature rejected.
     let mut tampered = std::fs::read_to_string(&snap2_path).unwrap();
     let mid = tampered.len() / 2;
-    tampered.replace_range(mid..mid + 1, "0");
+    let repl = if tampered.as_bytes()[mid] == b'0' {
+        "1"
+    } else {
+        "0"
+    };
+    tampered.replace_range(mid..mid + 1, repl);
     let bad_path = dir.join("bad.hex");
     std::fs::write(&bad_path, &tampered).unwrap();
     #[cfg(unix)]

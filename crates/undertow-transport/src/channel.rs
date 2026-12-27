@@ -1,17 +1,15 @@
+mod reader;
+
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use undertow_crypto::{
-    decompress_adaptive, derive_bootstrap_key, DirectionalOpener, DirectionalSealer, AEAD_KEY_LEN,
-};
+use undertow_crypto::{derive_bootstrap_key, DirectionalOpener, DirectionalSealer, AEAD_KEY_LEN};
 use undertow_protocol::{
-    encode_message_frame_with_keyring, encode_passthrough_frame, is_bootstrap_envelope_allowed,
-    msg_type, open_bootstrap_envelope, open_payload_envelope, parse_wire_frame_parts, E2eKeyring,
-    Header, InboundFrame, Message, ProtocolError, ENVELOPE_BOOTSTRAP_PSK, MAX_PAYLOAD_LEN,
-    MAX_ROUTE_LEN,
+    encode_message_frame_with_keyring, encode_passthrough_frame, msg_type, E2eKeyring, Header,
+    Message, ProtocolError, MAX_PAYLOAD_LEN, MAX_ROUTE_LEN,
 };
 use zeroize::Zeroizing;
 
@@ -19,8 +17,10 @@ use zeroize::Zeroizing;
 use crate::quic_mux::{QuicMuxOut, QuicMuxStats};
 use crate::TransportError;
 
-const HOP_AAD: &[u8] = b"ut-v2-hop-frame";
-const MAX_ENCRYPTED_RECORD_LEN: usize = MAX_PAYLOAD_LEN + MAX_ROUTE_LEN + 1024;
+pub use reader::FrameReader;
+
+pub(super) const HOP_AAD: &[u8] = b"ut-v2-hop-frame";
+pub(super) const MAX_ENCRYPTED_RECORD_LEN: usize = MAX_PAYLOAD_LEN + MAX_ROUTE_LEN + 1024;
 const CTRL_QUEUE_CAPACITY: usize = 64;
 const MAX_CTRL_BURST: usize = 16;
 
@@ -41,7 +41,6 @@ fn is_priority_control_message(mt: u16) -> bool {
 }
 
 pub use crate::envelope::EnvelopeKeyResolver;
-pub(crate) use crate::wire_io::read_unsealed_wire_frame;
 
 pub type FrameObserver = Arc<dyn Fn(u16) + Send + Sync>;
 
@@ -258,246 +257,6 @@ impl FrameSender {
             .await
             .map_err(|_| TransportError::ChannelClosed)?;
         rx.await.map_err(|_| TransportError::ChannelClosed)
-    }
-}
-
-pub struct FrameReader<R> {
-    reader: R,
-    mux_rx: Option<mpsc::Receiver<Result<(Header, Bytes), TransportError>>>,
-    #[cfg(feature = "quic")]
-    quic_stats: Option<Arc<QuicMuxStats>>,
-    local_uuid: String,
-    bootstrap_key: Option<Arc<Zeroizing<[u8; AEAD_KEY_LEN]>>>,
-    keyring: Option<E2eKeyring>,
-    hop_opener: Option<DirectionalOpener>,
-    http_mode: bool,
-    peer_identity_pub: Option<[u8; 32]>,
-    peer_cert: Option<undertow_protocol::fleet::NodeCertV1>,
-    envelope_keys: Option<EnvelopeKeyResolver>,
-    observer: Option<FrameObserver>,
-}
-
-impl<R: AsyncRead + Unpin> FrameReader<R> {
-    pub fn new(reader: R, local_uuid: impl Into<String>, secret: &str) -> Self {
-        Self {
-            reader,
-            mux_rx: None,
-            #[cfg(feature = "quic")]
-            quic_stats: None,
-            local_uuid: local_uuid.into(),
-            bootstrap_key: derive_bootstrap_key(secret).map(Arc::new),
-            keyring: None,
-            hop_opener: None,
-            http_mode: false,
-            peer_identity_pub: None,
-            peer_cert: None,
-            envelope_keys: None,
-            observer: None,
-        }
-    }
-
-    #[cfg(feature = "quic")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_quic_mux(
-        reader: R,
-        local_uuid: String,
-        bootstrap_key: Option<Arc<Zeroizing<[u8; AEAD_KEY_LEN]>>>,
-        keyring: Option<E2eKeyring>,
-        peer_identity_pub: Option<[u8; 32]>,
-        peer_cert: Option<undertow_protocol::fleet::NodeCertV1>,
-        envelope_keys: Option<EnvelopeKeyResolver>,
-        observer: Option<FrameObserver>,
-        mux_rx: mpsc::Receiver<Result<(Header, Bytes), TransportError>>,
-        quic_stats: Arc<QuicMuxStats>,
-    ) -> Self {
-        Self {
-            reader,
-            mux_rx: Some(mux_rx),
-            quic_stats: Some(quic_stats),
-            local_uuid,
-            bootstrap_key,
-            keyring,
-            hop_opener: None,
-            http_mode: false,
-            peer_identity_pub,
-            peer_cert,
-            envelope_keys,
-            observer,
-        }
-    }
-
-    #[cfg(feature = "quic")]
-    pub fn quic_stats(&self) -> Option<Arc<QuicMuxStats>> {
-        self.quic_stats.clone()
-    }
-
-    pub fn with_http_mode(mut self, http_mode: bool) -> Self {
-        self.http_mode = http_mode;
-        self
-    }
-
-    pub fn set_local_uuid(&mut self, uuid: impl Into<String>) {
-        self.local_uuid = uuid.into();
-    }
-
-    pub fn set_keyring(&mut self, keyring: Option<E2eKeyring>) {
-        self.keyring = keyring;
-    }
-
-    pub fn peer_identity_pub(&self) -> Option<[u8; 32]> {
-        self.peer_identity_pub
-    }
-
-    pub fn peer_cert(&self) -> Option<&undertow_protocol::fleet::NodeCertV1> {
-        self.peer_cert.as_ref()
-    }
-
-    fn header_bootstrap_key(
-        &self,
-        header: &Header,
-        legacy: Option<&[u8; AEAD_KEY_LEN]>,
-    ) -> Option<[u8; AEAD_KEY_LEN]> {
-        self.envelope_keys
-            .as_ref()
-            .and_then(|r| r.resolve(header))
-            .or_else(|| legacy.copied())
-    }
-
-    fn key_ref(&self) -> Option<&[u8; AEAD_KEY_LEN]> {
-        self.bootstrap_key.as_deref().map(|z| &**z)
-    }
-
-    fn droppable_envelope_error(err: &ProtocolError) -> bool {
-        matches!(
-            err,
-            ProtocolError::MissingE2eSession
-                | ProtocolError::DowngradeRejected(_)
-                | ProtocolError::InvalidEnvelopeTag(_)
-                | ProtocolError::Crypto(_)
-        )
-    }
-
-    fn finish_local_decode(
-        header: Header,
-        compressed: Vec<u8>,
-    ) -> Result<InboundFrame, TransportError> {
-        let plain = decompress_adaptive(&compressed).map_err(ProtocolError::from)?;
-        let message = Message::decode_payload_bytes(header.message_type, Bytes::from(plain))?;
-        Ok(InboundFrame::Local { header, message })
-    }
-
-    fn open_local_payload(
-        &mut self,
-        header: &Header,
-        data_buf: &[u8],
-        bkey: Option<&[u8; AEAD_KEY_LEN]>,
-    ) -> Result<Option<Vec<u8>>, TransportError> {
-        // Per-packet AEAD, downgrade, replay, or key-epoch failures drop only this frame (never
-        // delivered to the application) rather than tearing down the whole transport link.
-        // Stream framing errors (length, UTF-8, header parse) still fail the connection.
-        if data_buf.first().copied() == Some(ENVELOPE_BOOTSTRAP_PSK)
-            && !is_bootstrap_envelope_allowed(header.message_type)
-            && self
-                .keyring
-                .as_ref()
-                .is_some_and(|kr| kr.is_inbound_e2e_locked(&header.sender))
-        {
-            return Ok(None);
-        }
-        let is_e2e = data_buf.first().copied() != Some(ENVELOPE_BOOTSTRAP_PSK);
-        let opened = if !is_e2e {
-            open_bootstrap_envelope(header, data_buf, bkey)
-        } else {
-            open_payload_envelope(header, data_buf, bkey, self.keyring.as_ref())
-        };
-        match opened {
-            Ok(v) => {
-                if is_e2e {
-                    if let Some(kr) = &self.keyring {
-                        kr.note_inbound_e2e(&header.sender);
-                    }
-                }
-                Ok(Some(v))
-            }
-            Err(e) if Self::droppable_envelope_error(&e) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    fn decode_local_or_forward(
-        &mut self,
-        header: Header,
-        data_buf: Bytes,
-        legacy_bkey: Option<&[u8; AEAD_KEY_LEN]>,
-    ) -> Result<Option<InboundFrame>, TransportError> {
-        if !header.should_decrypt_for(&self.local_uuid) {
-            return Ok(Some(InboundFrame::Forward {
-                header,
-                opaque_payload: data_buf,
-            }));
-        }
-        let bkey = self.header_bootstrap_key(&header, legacy_bkey);
-        match self.open_local_payload(&header, &data_buf, bkey.as_ref())? {
-            Some(compressed) => Self::finish_local_decode(header, compressed).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    pub async fn read_frame(&mut self) -> Result<InboundFrame, TransportError> {
-        loop {
-            let bkey = self.key_ref().copied();
-
-            let (header, data_buf) = if let Some(mux_rx) = self.mux_rx.as_mut() {
-                match mux_rx.recv().await {
-                    Some(Ok(parts)) => parts,
-                    Some(Err(e)) => return Err(e),
-                    None => {
-                        return Err(TransportError::Io(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "QUIC multi-stream channel closed",
-                        )));
-                    }
-                }
-            } else {
-                if self.http_mode {
-                    crate::http::skip_http_header(&mut self.reader).await?;
-                }
-                if let Some(opener) = self.hop_opener.as_mut() {
-                    let ct_len = self.reader.read_u32().await? as usize;
-                    if ct_len == 0 || ct_len > MAX_ENCRYPTED_RECORD_LEN {
-                        return Err(ProtocolError::PayloadTooLong(ct_len as u64).into());
-                    }
-                    let mut ct_buf = vec![0u8; ct_len];
-                    self.reader.read_exact(&mut ct_buf).await?;
-                    let raw_frame = opener.open(HOP_AAD, &ct_buf).map_err(ProtocolError::from)?;
-                    parse_wire_frame_parts(&raw_frame)?
-                } else {
-                    match crate::wire_io::read_unsealed_wire_frame(&mut self.reader).await? {
-                        Some(parts) => parts,
-                        None => {
-                            return Err(TransportError::Io(std::io::Error::new(
-                                std::io::ErrorKind::UnexpectedEof,
-                                "peer closed frame stream",
-                            )));
-                        }
-                    }
-                }
-            };
-
-            let Some(frame) = self.decode_local_or_forward(header, data_buf, bkey.as_ref())? else {
-                continue;
-            };
-
-            if let Some(obs) = &self.observer {
-                let mt = match &frame {
-                    InboundFrame::Local { header, .. } | InboundFrame::Forward { header, .. } => {
-                        header.message_type
-                    }
-                };
-                obs(mt);
-            }
-            return Ok(frame);
-        }
     }
 }
 
@@ -738,21 +497,18 @@ where
         Ok(())
     });
 
-    let reader = FrameReader {
-        reader: read_half,
-        mux_rx: None,
-        #[cfg(feature = "quic")]
-        quic_stats: None,
-        local_uuid: local_uuid.into(),
-        bootstrap_key: bootstrap_key.clone(),
-        keyring: keyring.clone(),
+    let reader = FrameReader::from_stream_parts(
+        read_half,
+        local_uuid.into(),
+        bootstrap_key.clone(),
+        keyring.clone(),
         hop_opener,
         http_mode,
         peer_identity_pub,
-        peer_cert: peer_cert.clone(),
-        envelope_keys: envelope_keys.clone(),
-        observer: observer.clone(),
-    };
+        peer_cert.clone(),
+        envelope_keys.clone(),
+        observer.clone(),
+    );
     let sender = FrameSender {
         ctrl_tx,
         tx,

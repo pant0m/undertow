@@ -1,5 +1,6 @@
 pub mod cert_hs;
 pub mod channel;
+#[cfg(feature = "ws")]
 pub mod cover;
 pub mod endpoint;
 pub mod envelope;

@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, watch};
 use undertow_core::ProgressCallback;
-use undertow_protocol::Message;
+use undertow_protocol::{Message, FILE_ERR_CANCEL_DOWNLOAD};
 
 use crate::app::ControllerInner;
 
@@ -30,6 +31,7 @@ pub(crate) struct DownloadSession {
     pub(super) data_tx: mpsc::Sender<Bytes>,
     rx_slot: Mutex<Option<mpsc::Receiver<Bytes>>>,
     pub(super) progress_cb: Option<ProgressCallback>,
+    remote_notified: AtomicBool,
 }
 
 impl DownloadSession {
@@ -48,7 +50,16 @@ impl DownloadSession {
             data_tx,
             rx_slot: Mutex::new(Some(data_rx)),
             progress_cb,
+            remote_notified: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn mark_remote_notified(&self) {
+        self.remote_notified.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn take_needs_remote_cancel(&self) -> bool {
+        !self.remote_notified.swap(true, Ordering::SeqCst)
     }
 
     pub(super) fn take_rx(&self) -> Option<mpsc::Receiver<Bytes>> {
@@ -185,13 +196,18 @@ impl Drop for DownloadMapGuard {
         self.inner
             .files
             .remove_download_if_same(&self.node_uuid, &self.session);
-        if was_incomplete {
+        if was_incomplete && self.session.take_needs_remote_cancel() {
             let inner = self.inner.clone();
             let node_uuid = self.node_uuid.clone();
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
                     let _ = inner
-                        .send_to_node(&node_uuid, &Message::FileErr { error: 1 })
+                        .send_to_node(
+                            &node_uuid,
+                            &Message::FileErr {
+                                error: FILE_ERR_CANCEL_DOWNLOAD,
+                            },
+                        )
                         .await;
                 });
             }

@@ -93,17 +93,23 @@ async fn wait_node_in_detail(sock: &Path, uuid: &str, dur: Duration) -> bool {
     false
 }
 
-#[cfg(unix)]
 fn assert_mode_0600(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(
-        mode,
-        0o600,
-        "expected 0600 on {}, got {:o}",
-        path.display(),
-        mode
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "expected 0600 on {}, got {:o}",
+            path.display(),
+            mode
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 fn write_private_toml(path: &Path, content: &str) {

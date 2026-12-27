@@ -270,3 +270,119 @@ async fn quic_multistream_stripes_tunnels_isolates_control_and_delivers_rfc9221_
     cli_writer.abort();
     srv_writer.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quic_multistream_buffers_early_e2e_frames_until_key_installed() {
+    let secret = "quic-early-e2e-reorder-secret";
+    let node_uuid = "0123456789";
+    let psk = derive_psk(secret).unwrap();
+    let shared = [0x42u8; 32];
+
+    let ctrl_kr = E2eKeyring::for_controller();
+    ctrl_kr.install(
+        node_uuid,
+        Arc::new(E2eSessionCipher::from_shared_secret(&shared, &psk, node_uuid, true).unwrap()),
+    );
+    // Client keyring starts WITHOUT the E2E session (simulating `E2eKeyEstablish` still in flight).
+    let node_kr = E2eKeyring::for_node();
+
+    let srv_ep = EndpointConfig {
+        wire_mode: WireMode::Quic,
+        secret: secret.into(),
+        e2e_keyring: Some(ctrl_kr),
+        ..Default::default()
+    };
+    let cli_ep = EndpointConfig {
+        wire_mode: WireMode::Quic,
+        secret: secret.into(),
+        e2e_keyring: Some(node_kr.clone()),
+        ..Default::default()
+    };
+
+    let listener = srv_ep.bind_listener("127.0.0.1:0", false).await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let srv_ep_accept = srv_ep.clone();
+    let accept_task = tokio::spawn(async move {
+        let conn = listener.accept().await.unwrap();
+        srv_ep_accept
+            .accept_conn(conn, CONTROLLER_UUID, None)
+            .await
+            .unwrap()
+    });
+
+    let (mut cli_reader, cli_sender, cli_writer) =
+        cli_ep.connect(&addr, node_uuid, None).await.unwrap();
+    let (srv_reader, srv_sender, srv_writer) = accept_task.await.unwrap();
+
+    // 1) Send an E2E-encrypted ShellCommand on DataLane BEFORE sending E2eKeyEstablish on Stream #0.
+    let h_cmd = Header::new(CONTROLLER_UUID, node_uuid, msg_type::SHELL_COMMAND, "").unwrap();
+    srv_sender
+        .send_message(
+            h_cmd,
+            &Message::ShellCommand {
+                command: b"echo EARLY_E2E_OK\n".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    srv_sender.flush().await.unwrap();
+    // Brief pause so the uni-stream frame definitely arrives before Stream #0 E2eKeyEstablish.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2) Now send E2eKeyEstablish on Control Stream #0.
+    let h_est = Header::new(
+        CONTROLLER_UUID,
+        node_uuid,
+        msg_type::E2E_KEY_ESTABLISH,
+        "",
+    )
+    .unwrap();
+    srv_sender
+        .send_message(
+            h_est,
+            &Message::E2eKeyEstablish {
+                ctrl_eph_pub: [0x11u8; 32],
+                server_signature: vec![0x22u8; 64],
+            },
+        )
+        .await
+        .unwrap();
+    srv_sender.flush().await.unwrap();
+
+    // Client receives E2eKeyEstablish first (because early ShellCommand was buffered), installs key,
+    // and next read_frame() IMMEDIATELY yields the buffered ShellCommand without any more wire I/O!
+    let f1 = timeout(Duration::from_secs(5), cli_reader.read_frame())
+        .await
+        .expect("timed out waiting for E2eKeyEstablish")
+        .unwrap();
+    assert!(matches!(
+        f1,
+        InboundFrame::Local {
+            message: Message::E2eKeyEstablish { .. },
+            ..
+        }
+    ));
+
+    node_kr.install(
+        CONTROLLER_UUID,
+        Arc::new(E2eSessionCipher::from_shared_secret(&shared, &psk, node_uuid, false).unwrap()),
+    );
+
+    let f2 = timeout(Duration::from_secs(5), cli_reader.read_frame())
+        .await
+        .expect("buffered early E2E ShellCommand must drain immediately after key install")
+        .unwrap();
+    match f2 {
+        InboundFrame::Local {
+            message: Message::ShellCommand { command },
+            ..
+        } => assert_eq!(command, b"echo EARLY_E2E_OK\n"),
+        other => panic!("expected buffered ShellCommand, got {other:?}"),
+    }
+
+    drop(cli_sender);
+    drop(srv_sender);
+    drop(srv_reader);
+    cli_writer.abort();
+    srv_writer.abort();
+}

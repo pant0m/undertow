@@ -8,11 +8,14 @@
 //! - `nix::sys::signal::kill(pid, Option<Signal>)` sends signals / signal-0 probes.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use rustix::fs::{flock, FlockOperation};
 use undertow_transport::write_private_file;
 
@@ -23,7 +26,11 @@ pub struct DaemonLock {
 
 impl Drop for DaemonLock {
     fn drop(&mut self) {
-        let _ = flock(&self.file, FlockOperation::Unlock);
+        #[cfg(unix)]
+        {
+            let _ = flock(&self.file, FlockOperation::Unlock);
+        }
+        let _ = &self.file;
         let _ = std::fs::remove_file(&self.pid_file);
     }
 }
@@ -53,6 +60,7 @@ pub fn default_log_file(pid_file: Option<&Path>, log_file: Option<&Path>) -> Opt
         .map(|d| d.join("node.log"))
 }
 
+#[cfg(unix)]
 fn open_pid_file_no_symlink(path: &Path, truncate: bool) -> Result<File, String> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -93,21 +101,52 @@ fn open_pid_file_no_symlink(path: &Path, truncate: bool) -> Result<File, String>
 
 /// Acquires an exclusive non-blocking flock on `pid_file` and writes current PID.
 pub fn acquire_pid_lock(pid_file: &Path) -> Result<DaemonLock, String> {
-    let mut file = open_pid_file_no_symlink(pid_file, true)?;
-    flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
-        format!(
-            "another daemon instance already holds {}",
-            pid_file.display()
-        )
-    })?;
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    file.set_len(0).map_err(|e| e.to_string())?;
-    writeln!(file, "{}", std::process::id()).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    Ok(DaemonLock {
-        pid_file: pid_file.to_path_buf(),
-        file,
-    })
+    #[cfg(unix)]
+    {
+        let mut file = open_pid_file_no_symlink(pid_file, true)?;
+        flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+            format!(
+                "another daemon instance already holds {}",
+                pid_file.display()
+            )
+        })?;
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        file.set_len(0).map_err(|e| e.to_string())?;
+        writeln!(file, "{}", std::process::id()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok(DaemonLock {
+            pid_file: pid_file.to_path_buf(),
+            file,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        if pid_file.exists() {
+            let stale = match read_pid_from_file(pid_file) {
+                Some(old_pid) => !process_alive(old_pid),
+                None => true,
+            };
+            if stale {
+                let _ = std::fs::remove_file(pid_file);
+            } else {
+                return Err(format!(
+                    "pid file {} indicates another active pid",
+                    pid_file.display()
+                ));
+            }
+        }
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(pid_file)
+            .map_err(|e| format!("pid lock create failed (already running?): {e}"))?;
+        writeln!(f, "{}", std::process::id()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        Ok(DaemonLock {
+            pid_file: pid_file.to_path_buf(),
+            file: f,
+        })
+    }
 }
 
 pub fn write_ready_file(ready_file: Option<&Path>, message: &str) {
@@ -171,6 +210,7 @@ pub fn spawn_daemon_child(
     }
 
     // Quick preflight lock check so callers get immediate "already running" error.
+    #[cfg(unix)]
     {
         let f = open_pid_file_no_symlink(pid_file, false)?;
         if flock(&f, FlockOperation::NonBlockingLockExclusive).is_err() {
@@ -180,6 +220,12 @@ pub fn spawn_daemon_child(
             ));
         }
         let _ = flock(&f, FlockOperation::Unlock);
+    }
+    #[cfg(not(unix))]
+    {
+        if daemon_status(pid_file).running {
+            return Err(format!("node daemon already running on {}", pid_file.display()));
+        }
     }
 
     let ready_file = pid_file.with_extension(format!("start.{}", std::process::id()));
@@ -221,6 +267,13 @@ pub fn spawn_daemon_child(
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
     }
 
     let mut child = cmd
@@ -293,7 +346,19 @@ pub fn process_alive(pid: u32) -> bool {
             Err(_) => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_process_info(pid)
+            .map(|img| {
+                let cur = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+                    .unwrap_or_default();
+                img.to_ascii_lowercase() == cur
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false
@@ -315,6 +380,8 @@ pub fn is_zombie(pid: u32) -> bool {
 }
 
 pub fn process_command_line(pid: u32) -> Option<String> {
+    #[cfg(not(unix))]
+    let _ = pid;
     #[cfg(target_os = "linux")]
     {
         if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) {
@@ -331,30 +398,72 @@ pub fn process_command_line(pid: u32) -> Option<String> {
             }
         }
     }
+    #[cfg(unix)]
     let out = Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "command="])
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
+    #[cfg(unix)]
+    {
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_process_info(pid: u32) -> Option<String> {
+    let out = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = text.lines().find(|l| l.starts_with('"'))?;
+    let img = first.split(',').next()?.trim_matches('"').to_string();
+    if img.is_empty() || img.starts_with("INFO:") {
         None
     } else {
-        Some(s)
+        Some(img)
     }
 }
 
 /// Verifies a PID belongs to one of our detached daemon child processes before signalling it.
 pub fn is_our_daemon_process(pid: u32) -> bool {
+    if !is_our_daemon_image_check(pid) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        match process_command_line(pid) {
+            Some(cmd) => cmd.contains("--daemon-child"),
+            None => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+fn is_our_daemon_image_check(pid: u32) -> bool {
     if pid == 0 || pid == std::process::id() || !process_alive(pid) || is_zombie(pid) {
         return false;
     }
-    match process_command_line(pid) {
-        Some(cmd) => cmd.contains("--daemon-child"),
-        None => false,
-    }
+    true
 }
 
 pub fn daemon_status(pid_file: &Path) -> StatusReport {
@@ -382,6 +491,8 @@ pub fn daemon_status(pid_file: &Path) -> StatusReport {
 }
 
 pub fn stop_daemon(pid_file: &Path, grace_secs: u64) -> Result<String, String> {
+    #[cfg(not(unix))]
+    let _ = grace_secs;
     let st = daemon_status(pid_file);
     let Some(pid) = st.pid else {
         return Ok("not running (no pid file)".into());
@@ -413,10 +524,25 @@ pub fn stop_daemon(pid_file: &Path, grace_secs: u64) -> Result<String, String> {
         let _ = std::fs::remove_file(pid_file);
         Ok(format!("forced SIGKILL on unresponsive daemon pid {pid}"))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let status = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T"])
+            .output()
+            .map_err(|e| format!("taskkill failed: {e}"))?;
+        if !status.status.success() {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_file(pid_file);
+        Ok(format!("stopped daemon pid {pid} via taskkill"))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = grace_secs;
-        Err("stopping daemons by signal is unsupported on this platform".into())
+        Err("stopping daemons is unsupported on this platform".into())
     }
 }
 

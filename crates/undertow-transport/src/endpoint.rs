@@ -405,23 +405,31 @@ impl EndpointConfig {
         };
 
         if let Some(profile) = &self.wire_profile {
-            if self.wire_mode != WireMode::Ws {
-                return Err(TransportError::UnsupportedFeature(
-                    "wire profile requires ws transport mode",
-                ));
+            #[cfg(feature = "ws")]
+            {
+                if self.wire_mode != WireMode::Ws {
+                    return Err(TransportError::UnsupportedFeature(
+                        "wire profile requires ws transport mode",
+                    ));
+                }
+                let identity = self
+                    .handshake_auth
+                    .local_identity
+                    .as_ref()
+                    .ok_or(TransportError::CoverAuthFailed)?;
+                return crate::cover::client_cover_upgrade(
+                    stream,
+                    identity,
+                    profile,
+                    Some(&profile.host),
+                )
+                .await;
             }
-            let identity = self
-                .handshake_auth
-                .local_identity
-                .as_ref()
-                .ok_or(TransportError::CoverAuthFailed)?;
-            return crate::cover::client_cover_upgrade(
-                stream,
-                identity,
-                profile,
-                Some(&profile.host),
-            )
-            .await;
+            #[cfg(not(feature = "ws"))]
+            {
+                let _ = (stream, profile);
+                return Err(TransportError::UnsupportedFeature("ws"));
+            }
         }
 
         if self.wire_mode == WireMode::Ws {
@@ -466,18 +474,26 @@ impl EndpointConfig {
         };
 
         if let Some(profile) = &self.wire_profile {
-            if self.wire_mode != WireMode::Ws {
-                return Err(TransportError::UnsupportedFeature(
-                    "wire profile requires ws transport mode",
-                ));
+            #[cfg(feature = "ws")]
+            {
+                if self.wire_mode != WireMode::Ws {
+                    return Err(TransportError::UnsupportedFeature(
+                        "wire profile requires ws transport mode",
+                    ));
+                }
+                return crate::cover::server_cover_upgrade(
+                    stream,
+                    profile,
+                    &self.ws_replay_cache,
+                    self.ticket_verifier.as_ref(),
+                )
+                .await;
             }
-            return crate::cover::server_cover_upgrade(
-                stream,
-                profile,
-                &self.ws_replay_cache,
-                self.ticket_verifier.as_ref(),
-            )
-            .await;
+            #[cfg(not(feature = "ws"))]
+            {
+                let _ = (stream, profile);
+                return Err(TransportError::UnsupportedFeature("ws"));
+            }
         }
 
         if self.wire_mode == WireMode::Ws {

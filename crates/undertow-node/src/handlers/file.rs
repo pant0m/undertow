@@ -205,9 +205,19 @@ pub async fn handle_file_data(ctx: Arc<NodeContext>, peer: String, data: Bytes) 
     }
 }
 
-pub fn handle_file_err(ctx: Arc<NodeContext>, peer: String) {
-    ctx.files.remove_incoming(&peer);
-    ctx.files.cancel_active_outgoing();
+pub fn handle_file_err(ctx: Arc<NodeContext>, peer: String, error: u16) {
+    match error {
+        undertow_protocol::FILE_ERR_CANCEL_DOWNLOAD => {
+            ctx.files.cancel_active_outgoing();
+        }
+        undertow_protocol::FILE_ERR_CANCEL_UPLOAD => {
+            ctx.files.remove_incoming(&peer);
+        }
+        _ => {
+            ctx.files.remove_incoming(&peer);
+            ctx.files.cancel_active_outgoing();
+        }
+    }
 }
 
 pub fn handle_file_down_req(
