@@ -191,7 +191,20 @@ pub enum PreauthPeekOutcome<S> {
 /// Sniffs the initial 64-byte X25519+HMAC handshake prefix (`m1`) on a port-reuse listener.
 /// Legitimate clients proceed straight into Message 2 & 3 of the mutual handshake (`Matched`),
 /// while regular HTTP/TCP visitors are transparently proxied to the local fallback service.
-pub async fn peek_or_proxy_preauth<S>(mut stream: S, secret: &str) -> PreauthPeekOutcome<S>
+pub async fn peek_or_proxy_preauth<S>(stream: S, secret: &str) -> PreauthPeekOutcome<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    peek_or_proxy_preauth_mode(stream, secret, false).await
+}
+
+/// Like `peek_or_proxy_preauth`, but when `accept_cert` is true also accepts the V3
+/// certificate (`UT3C`) and enrollment (`U3E1`) magic prefixes into the handshake path.
+pub async fn peek_or_proxy_preauth_mode<S>(
+    mut stream: S,
+    secret: &str,
+    accept_cert: bool,
+) -> PreauthPeekOutcome<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -229,7 +242,10 @@ where
         }
     }
 
-    if validate_m1_prefix(&buf, secret) {
+    let is_cert_or_enroll = accept_cert
+        && (buf.starts_with(&crate::cert_hs::CERT_HS_MAGIC)
+            || buf.starts_with(&crate::cert_hs::ENROLL_MAGIC));
+    if is_cert_or_enroll || validate_m1_prefix(&buf, secret) {
         PreauthPeekOutcome::Matched { stream, m1: buf }
     } else {
         PreauthPeekOutcome::Fallback {

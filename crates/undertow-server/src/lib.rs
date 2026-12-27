@@ -5,6 +5,8 @@ pub mod config;
 pub mod config_file;
 pub mod control;
 pub(crate) mod dispatcher;
+pub mod fleet;
+pub mod fleet_cli;
 pub(crate) mod heartbeat;
 pub(crate) mod link;
 pub mod repl;

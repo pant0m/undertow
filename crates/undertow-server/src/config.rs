@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use undertow_core::{resolve_tls_domain, MetricsSnapshot};
 use undertow_protocol::E2eKeyring;
 use undertow_transport::channel::FrameObserver;
-use undertow_transport::endpoint::{EndpointConfig, UpstreamProxy, WireMode};
+use undertow_transport::endpoint::{EndpointConfig, EndpointEnvelopeMode, UpstreamProxy, WireMode};
 use undertow_transport::preauth::HandshakeAuth;
 use undertow_transport::IdentityKeyPair;
 
@@ -36,6 +36,15 @@ pub struct ControllerConfig {
     pub root_reconnect: bool,
     pub reconnect_interval_secs: u64,
     pub frame_observer: Option<FrameObserver>,
+    pub require_cert: bool,
+    pub allow_legacy_psk: bool,
+    pub fleet_enabled: bool,
+    pub fleet_state_file: Option<PathBuf>,
+    pub fleet_snapshot_file: Option<PathBuf>,
+    pub fleet_read_only: bool,
+    pub fleet_enroll_enabled: bool,
+    pub fleet_registry: Option<std::sync::Arc<crate::fleet::FleetRegistry>>,
+    pub rotation_files: Vec<PathBuf>,
 }
 
 impl std::fmt::Debug for ControllerConfig {
@@ -72,6 +81,15 @@ impl ControllerConfig {
             root_reconnect: true,
             reconnect_interval_secs: 2,
             frame_observer: None,
+            require_cert: false,
+            allow_legacy_psk: true,
+            fleet_enabled: false,
+            fleet_state_file: None,
+            fleet_snapshot_file: None,
+            fleet_read_only: false,
+            fleet_enroll_enabled: true,
+            fleet_registry: None,
+            rotation_files: Vec::new(),
         }
     }
 
@@ -82,6 +100,40 @@ impl ControllerConfig {
         keyring: &E2eKeyring,
     ) -> EndpointConfig {
         let domain = resolve_tls_domain(&self.domain, connect_addr);
+        let fleet = self.fleet_registry.clone();
+        let handshake_auth = match &fleet {
+            Some(f) => HandshakeAuth {
+                local_identity: Some(server_identity.clone()),
+                expected_peer_pubkey: None,
+                local_cert: Some(f.server_cert()),
+                trust_roots: f.trust_roots(),
+                expected_peer_scope: Some("relay".to_string()),
+                require_cert: self.require_cert,
+                allow_legacy_psk: self.allow_legacy_psk && !self.require_cert,
+                revocation: Some(f.revocation_source()),
+                enroll_handler: f.enroll_handler(self.fleet_enroll_enabled),
+                enroll_trust_roots: Vec::new(),
+                prefer_legacy_psk: self.allow_legacy_psk && !self.require_cert,
+            },
+            None => HandshakeAuth {
+                local_identity: Some(server_identity.clone()),
+                expected_peer_pubkey: None,
+                allow_legacy_psk: self.allow_legacy_psk && !self.require_cert,
+                require_cert: self.require_cert,
+                ..Default::default()
+            },
+        };
+        let envelope_mode = match &fleet {
+            Some(f) => {
+                let f_ref = std::sync::Arc::downgrade(f);
+                EndpointEnvelopeMode::Controller {
+                    lookup: std::sync::Arc::new(move |uuid: &str| {
+                        f_ref.upgrade().and_then(|reg| reg.envelope_for_uuid(uuid))
+                    }),
+                }
+            }
+            None => EndpointEnvelopeMode::LegacyPsk,
+        };
         EndpointConfig {
             wire_mode: self.wire_mode,
             tls_enable: self.tls_enable,
@@ -92,10 +144,8 @@ impl ControllerConfig {
             tls_cert_path: self.tls_cert_path.clone(),
             tls_key_path: self.tls_key_path.clone(),
             tls_pin_sha256: self.tls_pin_sha256.clone(),
-            handshake_auth: HandshakeAuth {
-                local_identity: Some(server_identity.clone()),
-                expected_peer_pubkey: None,
-            },
+            handshake_auth,
+            envelope_mode,
             e2e_keyring: Some(keyring.clone()),
             frame_observer: self.frame_observer.clone(),
             ..Default::default()

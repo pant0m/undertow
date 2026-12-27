@@ -22,6 +22,7 @@ use crate::services::session::SessionRegistry;
 use crate::services::socks::SocksRegistry;
 use crate::{heartbeat, link, services};
 
+mod fleet_api;
 mod security;
 mod tunnel_api;
 
@@ -306,8 +307,51 @@ pub struct Controller {
 
 impl Controller {
     pub async fn start(config: ControllerConfig) -> anyhow::Result<Self> {
+        let mut config = config;
         let security = NodeSecurityRegistry::new(config.identity_file.as_deref())?
             .with_revocation_file(config.revocation_file.clone())?;
+        let want_fleet = config.fleet_enabled
+            || config.require_cert
+            || config.fleet_state_file.is_some()
+            || config.fleet_snapshot_file.is_some()
+            || !config.rotation_files.is_empty();
+        if want_fleet {
+            // Never write a shared `fleet_state.json` into cwd for ephemeral identities:
+            // persist beside an explicit `identity_file`, or when `fleet_state_file` is set.
+            let state_file = config.fleet_state_file.clone().or_else(|| {
+                config.identity_file.as_deref().and_then(|id| {
+                    id.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|d| d.join("fleet_state.json"))
+                })
+            });
+            let fleet = std::sync::Arc::new(crate::fleet::FleetRegistry::open(
+                security.server_identity().clone(),
+                state_file,
+                security.revocation_view(),
+                config.fleet_read_only,
+                config.fleet_enroll_enabled,
+            )?);
+            if let Some(snap_path) = &config.fleet_snapshot_file {
+                fleet
+                    .import_snapshot_file(snap_path)
+                    .map_err(anyhow::Error::msg)?;
+            }
+            for rf in &config.rotation_files {
+                let rec = undertow_protocol::fleet::ServerRotationRecord::load(rf)
+                    .map_err(|e| anyhow::anyhow!("load rotation file {}: {e}", rf.display()))?;
+                if rec.new_root_pub == fleet.root_pubkey() {
+                    fleet
+                        .accept_rotation_for_self(&rec)
+                        .map_err(anyhow::Error::msg)?;
+                } else {
+                    fleet
+                        .import_rotation_record(&rec)
+                        .map_err(anyhow::Error::msg)?;
+                }
+            }
+            config.fleet_registry = Some(fleet);
+        }
         let connect_hint = match &config.mode {
             ControllerMode::Active { connect } => Some(connect.as_str()),
             ControllerMode::ActiveList { connects } => connects.first().map(String::as_str),

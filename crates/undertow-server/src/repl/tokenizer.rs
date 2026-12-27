@@ -1,5 +1,21 @@
 pub(crate) const MAIN_COMMANDS: &[&str] = &[
-    "use", "detail", "topo", "tunnels", "status", "help", "exit", "back",
+    "use",
+    "detail",
+    "topo",
+    "tunnels",
+    "status",
+    "help",
+    "exit",
+    "back",
+    "identity",
+    "revoke",
+    "revoked",
+    "fleet-roots",
+    "enroll-token",
+    "issue-cert",
+    "fleet-snapshot",
+    "fleet-import",
+    "rotate-identity",
 ];
 
 pub(crate) const ATTACHED_MAIN_COMMANDS: &[&str] = &[
@@ -13,6 +29,15 @@ pub(crate) const ATTACHED_MAIN_COMMANDS: &[&str] = &[
     "exit",
     "shutdown-server",
     "back",
+    "identity",
+    "revoke",
+    "revoked",
+    "fleet-roots",
+    "enroll-token",
+    "issue-cert",
+    "fleet-snapshot",
+    "fleet-import",
+    "rotate-identity",
 ];
 
 pub(crate) const NODE_COMMANDS: &[&str] = &[
@@ -95,6 +120,12 @@ pub const MAIN_HELP: &str = r#"Main panel commands:
   identity                    Show this server's Ed25519 public key (for node --server-pubkey)
   revoke <id|uuid>            Revoke a compromised node (persisted if revocation file configured)
   revoked                     List revoked node UUIDs and public keys
+  fleet-roots                 List trusted fleet root public keys
+  enroll-token <out> [ttl] [scopes]  Issue one-time enrollment token (0600)
+  issue-cert <pubkey> <out> [ttl] [scopes]  Issue node cert bundle (0600)
+  fleet-snapshot <out>        Export signed fleet snapshot for cold standby
+  fleet-import <path>         Import signed fleet snapshot
+  rotate-identity <new_id> <out_record> [grace_secs]  Issue dual-signed root rotation
   help                        Show this help
   exit / quit                 Confirm (y/n) before exiting undertow-server (or 'exit y')"#;
 

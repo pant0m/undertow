@@ -1,5 +1,7 @@
+pub mod cert_hs;
 pub mod channel;
 pub mod endpoint;
+pub mod envelope;
 pub mod http;
 pub mod listener;
 pub mod preauth;
@@ -10,6 +12,7 @@ pub mod quic;
 pub mod quic_mux;
 pub mod ratelimit;
 pub mod tls;
+pub(crate) mod wire_io;
 #[cfg(feature = "ws")]
 pub mod ws;
 
@@ -18,8 +21,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use undertow_protocol::ProtocolError;
 
 pub use preauth::{
-    active_handshake, active_preauth, passive_handshake_with_m1, passive_preauth, HandshakeAuth,
-    HandshakeOutcome,
+    active_handshake, active_handshake_auto, active_preauth, passive_handshake_auto,
+    passive_handshake_auto_prefix, passive_handshake_with_m1, passive_preauth, EnrollHandler,
+    HandshakeAuth, HandshakeOutcome, RevocationSource, RevocationView,
 };
 pub use undertow_crypto::{
     constant_time_eq, derive_psk, fill_random, parse_ed25519_pubkey_hex, read_private_secret,
@@ -59,4 +63,10 @@ pub enum TransportError {
     HttpFraming(String),
     #[error("transport feature `{0}` is disabled in this build")]
     UnsupportedFeature(&'static str),
+    #[error("enrollment failed: {0}")]
+    EnrollmentFailed(String),
+    #[error("enrollment exchange completed; reconnect with issued certificate")]
+    EnrollCompleted,
+    #[error("cover/wire profile authentication failed")]
+    CoverAuthFailed,
 }

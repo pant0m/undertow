@@ -568,6 +568,8 @@ pub fn spawn_quic_multistream_channel(
         hop_sealer: _,
         hop_opener: _,
         peer_identity_pub,
+        peer_cert,
+        envelope_keys,
         http_mode: _,
         observer,
     } = security;
@@ -652,6 +654,8 @@ pub fn spawn_quic_multistream_channel(
         bootstrap_key.clone(),
         keyring.clone(),
         peer_identity_pub,
+        peer_cert.clone(),
+        envelope_keys.clone(),
         observer.clone(),
         in_rx,
         stats,
@@ -662,6 +666,8 @@ pub fn spawn_quic_multistream_channel(
         keyring,
         close_tx,
         peer_identity_pub,
+        peer_cert,
+        envelope_keys,
         observer,
     );
     (reader, sender, writer_task)

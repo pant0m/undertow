@@ -1,5 +1,6 @@
 pub mod config_file;
 pub mod context;
+pub mod fleet;
 pub mod handlers;
 pub mod handshake;
 pub(crate) mod registries;

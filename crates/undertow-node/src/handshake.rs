@@ -14,7 +14,7 @@ use undertow_protocol::{
 use undertow_transport::channel::{FrameReader, FrameSender};
 use undertow_transport::endpoint::EndpointConfig;
 use undertow_transport::listener::{
-    peek_or_proxy_preauth, proxy_stream_with_prefix, PreauthPeekOutcome, TransportListener,
+    peek_or_proxy_preauth_mode, proxy_stream_with_prefix, PreauthPeekOutcome, TransportListener,
 };
 use undertow_transport::{BoxStream, TransportError};
 
@@ -156,7 +156,9 @@ pub fn spawn_root_reuse_acceptor(
                     Ok(s) => s,
                     Err(_) => return,
                 };
-                match peek_or_proxy_preauth(stream, &ep.secret).await {
+                let accept_cert_peek = ep.handshake_auth.local_cert.is_some()
+                    || !ep.handshake_auth.trust_roots.is_empty();
+                match peek_or_proxy_preauth_mode(stream, &ep.secret, accept_cert_peek).await {
                     PreauthPeekOutcome::Matched { stream, m1 } => {
                         let cur = conn_ctx.uuid();
                         let cur_opt = if cur == TEMP_UUID { None } else { Some(cur) };
@@ -374,6 +376,7 @@ pub async fn handle_accepted_child_stream(
 ) -> Result<String, TransportError> {
     timeout(HANDSHAKE_TIMEOUT, async {
         let mut reader = reader;
+        let peer_cert = reader.peer_cert().cloned();
         let (is_reconnect, hi_uuid, hi_sender) = match reader.read_frame().await? {
             InboundFrame::Local {
                 header,
@@ -397,15 +400,34 @@ pub async fn handle_accepted_child_stream(
         };
         tx.send_message(hi_hdr, &hi_msg).await?;
 
-        let child_uuid = allocate_or_report_child_uuid(
-            &ctx,
-            &tx,
-            is_reconnect,
-            &hi_uuid,
-            &hi_sender,
-            &peer_addr,
-        )
-        .await?;
+        let cert_bound_uuid = match &peer_cert {
+            Some(cert) => {
+                cert.require_scope("relay")
+                    .map_err(|_| invalid_handshake("child cert lacks relay scope"))?;
+                if hi_sender != cert.uuid || (hi_uuid != TEMP_UUID && hi_uuid != cert.uuid) {
+                    return Err(invalid_handshake(
+                        "child HI uuid does not match its certificate UUID",
+                    ));
+                }
+                Some(cert.uuid.clone())
+            }
+            None => {
+                if ctx.config.downstream.handshake_auth.require_cert
+                    || !ctx.config.downstream.handshake_auth.allow_legacy_psk
+                {
+                    return Err(invalid_handshake(
+                        "legacy PSK child rejected by node policy",
+                    ));
+                }
+                None
+            }
+        };
+        let child_uuid = if let Some(cu) = cert_bound_uuid {
+            allocate_or_report_child_uuid(&ctx, &tx, 1, &cu, &cu, &peer_addr).await?
+        } else {
+            allocate_or_report_child_uuid(&ctx, &tx, is_reconnect, &hi_uuid, &hi_sender, &peer_addr)
+                .await?
+        };
         attach_child_peer(
             &ctx,
             child_uuid.clone(),
@@ -430,6 +452,7 @@ pub(crate) async fn handle_dialed_child_stream(
     keepalive: Option<Arc<dyn Send + Sync>>,
 ) -> Result<String, TransportError> {
     timeout(HANDSHAKE_TIMEOUT, async {
+        let peer_cert = reader.peer_cert().cloned();
         let hi_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::HI, TEMP_ROUTE)?;
         let hi_msg = Message::Hi {
             greeting: HI_GREETING_ACTIVE.to_string(),
@@ -453,15 +476,34 @@ pub(crate) async fn handle_dialed_child_stream(
             _ => return Err(invalid_handshake("dialed child replied with invalid HI")),
         };
 
-        let child_uuid = allocate_or_report_child_uuid(
-            &ctx,
-            &tx,
-            is_reconnect,
-            &hi_uuid,
-            &hi_sender,
-            &peer_addr,
-        )
-        .await?;
+        let cert_bound_uuid = match &peer_cert {
+            Some(cert) => {
+                cert.require_scope("relay")
+                    .map_err(|_| invalid_handshake("child cert lacks relay scope"))?;
+                if hi_sender != cert.uuid || (hi_uuid != TEMP_UUID && hi_uuid != cert.uuid) {
+                    return Err(invalid_handshake(
+                        "child HI uuid does not match its certificate UUID",
+                    ));
+                }
+                Some(cert.uuid.clone())
+            }
+            None => {
+                if ctx.config.downstream.handshake_auth.require_cert
+                    || !ctx.config.downstream.handshake_auth.allow_legacy_psk
+                {
+                    return Err(invalid_handshake(
+                        "legacy PSK child rejected by node policy",
+                    ));
+                }
+                None
+            }
+        };
+        let child_uuid = if let Some(cu) = cert_bound_uuid {
+            allocate_or_report_child_uuid(&ctx, &tx, 1, &cu, &cu, &peer_addr).await?
+        } else {
+            allocate_or_report_child_uuid(&ctx, &tx, is_reconnect, &hi_uuid, &hi_sender, &peer_addr)
+                .await?
+        };
         attach_child_peer(
             &ctx,
             child_uuid.clone(),

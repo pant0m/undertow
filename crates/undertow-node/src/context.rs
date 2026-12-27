@@ -135,9 +135,19 @@ fn load_node_identity_state(
 
 impl NodeContext {
     pub fn new(mut config: NodeConfig, initial_uuid: impl Into<String>) -> Arc<Self> {
-        let fallback_uuid = initial_uuid.into();
-        let (resolved_uuid, identity) =
+        let init_u = initial_uuid.into();
+        let cert_uuid = config
+            .upstream
+            .handshake_auth
+            .local_cert
+            .as_ref()
+            .map(|c| c.uuid.clone());
+        let fallback_uuid = cert_uuid.clone().unwrap_or(init_u);
+        let (mut resolved_uuid, identity) =
             load_node_identity_state(config.id_file.as_deref(), &fallback_uuid);
+        if let Some(cu) = cert_uuid {
+            resolved_uuid = cu;
+        }
 
         let e2e_keyring = E2eKeyring::for_node();
         config.upstream.e2e_keyring = Some(e2e_keyring.clone());
@@ -245,28 +255,39 @@ impl NodeContext {
             return false;
         };
 
-        if let Some(expected_srv_pub) = &self.config.server_pubkey {
-            if server_signature.len() != ED25519_SIGNATURE_LEN {
-                let _ = pending.ready_tx.send(false);
-                return false;
+        let is_cert_mode = self.config.upstream.handshake_auth.local_cert.is_some();
+        let mut candidate_keys: Vec<[u8; ED25519_PUBLIC_KEY_LEN]> = Vec::new();
+        if let Some(pk) = &self.config.server_pubkey {
+            candidate_keys.push(*pk);
+        }
+        if is_cert_mode {
+            for r in &self.config.upstream.handshake_auth.trust_roots {
+                if !candidate_keys.contains(r) {
+                    candidate_keys.push(*r);
+                }
             }
-            let mut sig_arr = [0u8; ED25519_SIGNATURE_LEN];
-            sig_arr.copy_from_slice(server_signature);
-            let my_uuid = self.uuid();
-            let mut tr = Vec::with_capacity(20 + my_uuid.len() + 64);
-            tr.extend_from_slice(b"ut-v2-e2e-ctrl:");
-            tr.extend_from_slice(my_uuid.as_bytes());
-            tr.extend_from_slice(&pending.node_eph_pub);
-            tr.extend_from_slice(&ctrl_eph_pub);
-            if verify_ed25519_signature(expected_srv_pub, &tr, &sig_arr).is_err() {
-                tracing::error!(
-                    "controller Ed25519 signature failed --server-pubkey verification!"
-                );
-                let _ = pending.ready_tx.send(false);
-                return false;
-            }
-            // Extra constant-time check against accidental zero pubkey
-            if constant_time_eq(expected_srv_pub, &[0u8; 32]) {
+        }
+
+        if !candidate_keys.is_empty() || is_cert_mode {
+            let ok = if server_signature.len() != ED25519_SIGNATURE_LEN || candidate_keys.is_empty()
+            {
+                false
+            } else {
+                let mut sig_arr = [0u8; ED25519_SIGNATURE_LEN];
+                sig_arr.copy_from_slice(server_signature);
+                let my_uuid = self.uuid();
+                let mut tr = Vec::with_capacity(20 + my_uuid.len() + 64);
+                tr.extend_from_slice(b"ut-v2-e2e-ctrl:");
+                tr.extend_from_slice(my_uuid.as_bytes());
+                tr.extend_from_slice(&pending.node_eph_pub);
+                tr.extend_from_slice(&ctrl_eph_pub);
+                candidate_keys.iter().any(|expected_srv_pub| {
+                    !constant_time_eq(expected_srv_pub, &[0u8; 32])
+                        && verify_ed25519_signature(expected_srv_pub, &tr, &sig_arr).is_ok()
+                })
+            };
+            if !ok {
+                tracing::error!("controller Ed25519 signature failed trust root / --server-pubkey verification!");
                 let _ = pending.ready_tx.send(false);
                 return false;
             }
@@ -276,13 +297,20 @@ impl NodeContext {
             let _ = pending.ready_tx.send(false);
             return false;
         };
-        let Ok(psk) = derive_psk(&self.config.upstream.secret) else {
-            let _ = pending.ready_tx.send(false);
-            return false;
+        let psk_arr = if let Some(cert) = &self.config.upstream.handshake_auth.local_cert {
+            undertow_protocol::fleet::e2e_domain_key(&cert.ed25519_pub)
+        } else {
+            match derive_psk(&self.config.upstream.secret) {
+                Ok(p) => *p,
+                Err(_) => {
+                    let _ = pending.ready_tx.send(false);
+                    return false;
+                }
+            }
         };
+        let psk = &psk_arr;
         let my_uuid = self.uuid();
-        let Ok(cipher) = E2eSessionCipher::from_shared_secret(&shared, &psk, &my_uuid, false)
-        else {
+        let Ok(cipher) = E2eSessionCipher::from_shared_secret(&shared, psk, &my_uuid, false) else {
             let _ = pending.ready_tx.send(false);
             return false;
         };

@@ -12,6 +12,8 @@ pub(crate) struct RevocationRecord {
     pub version: u32,
     pub uuids: Vec<String>,
     pub pubkeys_hex: Vec<String>,
+    #[serde(default)]
+    pub serials: Vec<u64>,
 }
 
 impl Default for RevocationRecord {
@@ -20,6 +22,7 @@ impl Default for RevocationRecord {
             version: REVOCATION_VERSION,
             uuids: Vec::new(),
             pubkeys_hex: Vec::new(),
+            serials: Vec::new(),
         }
     }
 }

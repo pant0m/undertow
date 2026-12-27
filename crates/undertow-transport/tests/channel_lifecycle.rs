@@ -127,6 +127,8 @@ async fn priority_heartbeat_bypasses_queued_bulk_data_with_hop_and_e2e_crypto() 
         hop_sealer: Some(DirectionalSealer::new(&hop_c2s_key, *b"HC2S").unwrap()),
         hop_opener: Some(DirectionalOpener::new(&hop_s2c_key, *b"HS2C").unwrap()),
         peer_identity_pub: None,
+        peer_cert: None,
+        envelope_keys: None,
         http_mode: false,
         observer: None,
     };
@@ -136,6 +138,8 @@ async fn priority_heartbeat_bypasses_queued_bulk_data_with_hop_and_e2e_crypto() 
         hop_sealer: Some(DirectionalSealer::new(&hop_s2c_key, *b"HS2C").unwrap()),
         hop_opener: Some(DirectionalOpener::new(&hop_c2s_key, *b"HC2S").unwrap()),
         peer_identity_pub: None,
+        peer_cert: None,
+        envelope_keys: None,
         http_mode: false,
         observer: None,
     };

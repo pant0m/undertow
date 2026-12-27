@@ -43,6 +43,7 @@ pub struct NodeSandboxSection {
     pub file_root: Option<PathBuf>,
     pub deny_private_targets: Option<bool>,
     pub allow_cidrs: Option<Vec<String>>,
+    pub role_template: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,12 +54,24 @@ pub struct NodeHeartbeatSection {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct NodeFleetSection {
+    pub bundle_file: Option<PathBuf>,
+    pub enroll_token_file: Option<PathBuf>,
+    pub trust_roots: Option<Vec<String>>,
+    pub allow_legacy_psk: Option<bool>,
+    pub revocation_file: Option<PathBuf>,
+    pub rotation_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeFileConfig {
     pub version: u32,
     pub security: Option<NodeSecuritySection>,
     pub network: Option<NodeNetworkSection>,
     pub sandbox: Option<NodeSandboxSection>,
     pub heartbeat: Option<NodeHeartbeatSection>,
+    pub fleet: Option<NodeFleetSection>,
 }
 
 pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
@@ -68,12 +81,11 @@ pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
     let raw = std::fs::read_to_string(path)?;
     let cfg: NodeFileConfig = toml::from_str(&raw)
         .with_context(|| format!("invalid node TOML in --config {}", path.display()))?;
-    if cfg.version != NODE_CONFIG_VERSION {
+    if cfg.version != 1 && cfg.version != 2 {
         bail!(
-            "unsupported node config version {} in {} (expected {})",
+            "unsupported node config version {} in {} (expected 1 or 2)",
             cfg.version,
             path.display(),
-            NODE_CONFIG_VERSION
         );
     }
 
@@ -97,7 +109,21 @@ pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
             bail!("network.tls_cert and network.tls_key must be provided together in --config");
         }
     }
+    if let Some(fl) = &cfg.fleet {
+        if let Some(roots) = &fl.trust_roots {
+            for r in roots {
+                parse_ed25519_pubkey_hex(r.trim())
+                    .map_err(anyhow::Error::new)
+                    .context("invalid fleet.trust_roots entry (expected 64 hex chars)")?;
+            }
+        }
+    }
     if let Some(sb) = &cfg.sandbox {
+        if let Some(rt) = &sb.role_template {
+            if !matches!(rt.as_str(), "relay-edge" | "internal-node" | "full") {
+                bail!("unsupported sandbox.role_template {rt:?} (expected relay-edge, internal-node, or full)");
+            }
+        }
         if let Some(cidrs) = &sb.allow_cidrs {
             for c in cidrs {
                 IpCidr::parse(c).map_err(anyhow::Error::msg)?;

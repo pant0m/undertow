@@ -30,7 +30,18 @@ pub async fn spawn_node(config: NodeConfig) -> Result<NodeRuntimeHandle, Transpo
     };
 
     let listen_addr = passive_listener.as_ref().and_then(|l| l.local_addr().ok());
+    let expected_cert_pk = config
+        .upstream
+        .handshake_auth
+        .local_cert
+        .as_ref()
+        .map(|c| c.ed25519_pub);
     let ctx = NodeContext::new(config, TEMP_UUID);
+    if let Some(pk) = expected_cert_pk {
+        if ctx.identity_pubkey_bytes() != pk {
+            return Err(TransportError::PeerIdentityRejected);
+        }
+    }
     if let Some(addr) = listen_addr {
         ctx.set_bound_listen_addr(addr);
         info!(%addr, "node passive upstream listener bound");

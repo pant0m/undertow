@@ -23,7 +23,21 @@ impl Controller {
     /// Revokes `node_uuid` (and its bound Ed25519 public key), sends a shutdown
     /// directive, and severs/removes its topology subtree immediately.
     pub async fn revoke_node(&self, node_uuid: &str) -> anyhow::Result<String> {
+        let fleet_cert = self
+            .inner
+            .config
+            .fleet_registry
+            .as_ref()
+            .and_then(|f| f.cert_for_uuid(node_uuid));
+        let fleet_serial = fleet_cert.as_ref().map(|c| c.serial);
+        let fleet_pk = fleet_cert.as_ref().map(|c| c.ed25519_pub);
         let label = self.inner.security.revoke_node(node_uuid)?;
+        if let Some(s) = fleet_serial {
+            self.inner.security.revoke_serial(s)?;
+        }
+        if let Some(f) = &self.inner.config.fleet_registry {
+            f.record_revocation(node_uuid, fleet_serial, fleet_pk);
+        }
         let _ = self
             .inner
             .send_to_node(node_uuid, &Message::Shutdown { ok: 1 })

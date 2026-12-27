@@ -1,5 +1,6 @@
 mod commands;
 mod completer;
+mod fleet_security;
 mod format;
 mod security;
 mod tokenizer;

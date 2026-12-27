@@ -20,13 +20,40 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
             signature,
         } => {
             inner.security.clear_node_e2e(&sender);
-            match inner.security.verify_and_prepare_e2e(
-                &sender,
-                &inner.config.secret,
-                node_eph_pub,
-                node_identity_pub,
-                &signature,
-            ) {
+            let e2e_result = if let Some(fleet) = &inner.config.fleet_registry {
+                let known_in_fleet = fleet.contains_uuid(&sender)
+                    || fleet.uuid_for_pubkey(&node_identity_pub).is_some();
+                if inner.config.require_cert || !inner.config.allow_legacy_psk || known_in_fleet {
+                    fleet
+                        .validate_e2e_node(&sender, &node_identity_pub)
+                        .and_then(|_| {
+                            inner.security.verify_and_prepare_e2e_domain(
+                                &sender,
+                                &undertow_protocol::fleet::e2e_domain_key(&node_identity_pub),
+                                node_eph_pub,
+                                node_identity_pub,
+                                &signature,
+                            )
+                        })
+                } else {
+                    inner.security.verify_and_prepare_e2e(
+                        &sender,
+                        &inner.config.secret,
+                        node_eph_pub,
+                        node_identity_pub,
+                        &signature,
+                    )
+                }
+            } else {
+                inner.security.verify_and_prepare_e2e(
+                    &sender,
+                    &inner.config.secret,
+                    node_eph_pub,
+                    node_identity_pub,
+                    &signature,
+                )
+            };
+            match e2e_result {
                 Ok((cipher, ctrl_eph_pub, server_signature)) => {
                     let sent = inner
                         .send_to_node(
@@ -80,6 +107,10 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
             }
         }
         Message::ChildUuidReq { parent_uuid, ip } => {
+            if inner.config.require_cert || !inner.config.allow_legacy_psk {
+                warn!(%sender, "blocked legacy ChildUuidReq in cert-only fleet mode");
+                return;
+            }
             if parent_uuid != sender {
                 warn!(%sender, %parent_uuid, "blocked spoofed ChildUuidReq with mismatched parent_uuid");
                 return;
@@ -250,7 +281,15 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
             uuid,
             ip,
         } => {
-            if parent_uuid != sender || inner.security.is_revoked(Some(&uuid), None) {
+            if parent_uuid != sender
+                || inner.security.is_revoked(Some(&uuid), None)
+                || ((inner.config.require_cert || !inner.config.allow_legacy_psk)
+                    && inner
+                        .config
+                        .fleet_registry
+                        .as_ref()
+                        .is_some_and(|f| !f.contains_uuid(&uuid)))
+            {
                 warn!(%sender, %parent_uuid, %uuid, "rejected unauthorized or revoked NodeReonline");
                 return;
             }

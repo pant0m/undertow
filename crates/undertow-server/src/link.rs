@@ -291,6 +291,48 @@ async fn activate_and_serve_root(
     }
 }
 
+fn resolve_enrolled_node_uuid(
+    inner: &ControllerInner,
+    reader: &FrameReader<ReadHalf<BoxStream>>,
+    is_reconnect: u16,
+    hi_uuid: &str,
+) -> Result<Option<String>, TransportError> {
+    let Some(fleet) = &inner.config.fleet_registry else {
+        if inner.config.require_cert || !inner.config.allow_legacy_psk {
+            return Err(invalid_root("legacy PSK node rejected by fleet policy"));
+        }
+        return Ok(None);
+    };
+    tracing::debug!(has_peer_cert = reader.peer_cert().is_some(), is_reconnect, %hi_uuid, "resolve_enrolled_node_uuid");
+    if let Some(cert) = reader.peer_cert() {
+        cert.require_scope("relay")
+            .map_err(|_| invalid_root("presented certificate lacks relay scope"))?;
+        let pk = reader.peer_identity_pub().unwrap_or(cert.ed25519_pub);
+        let enrolled = fleet
+            .uuid_for_pubkey(&pk)
+            .ok_or_else(|| invalid_root("node certificate public key is not enrolled"))?;
+        if cert.uuid != enrolled {
+            return Err(invalid_root("certificate UUID does not match registry"));
+        }
+        if is_reconnect != 0 && hi_uuid.len() == 10 && hi_uuid != TEMP_UUID && hi_uuid != enrolled {
+            return Err(invalid_root(
+                "HI UUID does not match enrolled certificate UUID",
+            ));
+        }
+        return Ok(Some(enrolled));
+    }
+
+    if inner.config.require_cert || !inner.config.allow_legacy_psk {
+        return Err(invalid_root("certificate required for node link"));
+    }
+    if hi_uuid.len() == 10 && hi_uuid != TEMP_UUID && fleet.contains_uuid(hi_uuid) {
+        return Err(invalid_root(
+            "enrolled node UUID cannot be claimed via legacy PSK handshake",
+        ));
+    }
+    Ok(None)
+}
+
 async fn establish_active_link(
     inner: &Arc<ControllerInner>,
     connect_addr: &str,
@@ -336,7 +378,15 @@ async fn establish_active_link(
             }
         };
 
-        let node_uuid = if is_reconnect == 0 {
+        let enrolled = resolve_enrolled_node_uuid(inner, &reader, is_reconnect, &hi_uuid)?;
+        let node_uuid = if let Some(u) = enrolled {
+            if is_reconnect == 0 {
+                let u_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::UUID, TEMP_ROUTE)?;
+                tx.send_message(u_hdr, &Message::Uuid { uuid: u.clone() })
+                    .await?;
+            }
+            u
+        } else if is_reconnect == 0 {
             let new_id = generate_node_uuid();
             let u_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::UUID, TEMP_ROUTE)?;
             tx.send_message(
@@ -411,6 +461,8 @@ async fn handshake_passive_conn(
             }
         };
 
+        let enrolled = resolve_enrolled_node_uuid(inner, &reader, is_reconnect, &hi_uuid)?;
+
         let hi_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::HI, TEMP_ROUTE)?;
         let hi_msg = Message::Hi {
             greeting: HI_GREETING_PASSIVE.to_string(),
@@ -420,7 +472,14 @@ async fn handshake_passive_conn(
         };
         tx.send_message(hi_hdr, &hi_msg).await?;
 
-        let node_uuid = if is_reconnect == 0 {
+        let node_uuid = if let Some(u) = enrolled {
+            if is_reconnect == 0 {
+                let u_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::UUID, TEMP_ROUTE)?;
+                tx.send_message(u_hdr, &Message::Uuid { uuid: u.clone() })
+                    .await?;
+            }
+            u
+        } else if is_reconnect == 0 {
             let new_id = generate_node_uuid();
             let u_hdr = Header::new(CONTROLLER_UUID, TEMP_UUID, msg_type::UUID, TEMP_ROUTE)?;
             tx.send_message(

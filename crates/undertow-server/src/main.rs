@@ -92,7 +92,11 @@ async fn main() -> Result<()> {
     if let Some(fc) = &file_cfg {
         fc.apply_to_cli(&mut args, &explicit_flags);
     }
-    if let Some(ServerSubcommand::Attach(sub)) = args.command.take() {
+    let sub_taken = args.command.take();
+    if let Some(sub) = sub_taken {
+        let ServerSubcommand::Attach(sub) = sub else {
+            return undertow_server::fleet_cli::run_offline(&sub, &args).await;
+        };
         let admin_token = resolve_admin_token_with_toml(
             sub.admin_token_file
                 .as_deref()
@@ -189,6 +193,7 @@ async fn main() -> Result<()> {
         config.heartbeat_timeout_secs = ht;
     }
 
+    undertow_server::fleet_cli::apply_server_fleet_config(&mut config, &args);
     let controller = Controller::start(config).await?;
     if let Some(addr) = controller.local_addr() {
         println!("[*] undertow-server listening on {addr}");

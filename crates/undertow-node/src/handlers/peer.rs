@@ -4,7 +4,7 @@ use std::time::Duration;
 use undertow_core::parse_listen_addr;
 use undertow_protocol::{Message, CONTROLLER_UUID as CHILDFAKE_UUID};
 use undertow_transport::listener::{
-    bind_reuse_tcp_listener, peek_or_proxy_preauth, proxy_stream_with_prefix, AcceptedConn,
+    bind_reuse_tcp_listener, peek_or_proxy_preauth_mode, proxy_stream_with_prefix, AcceptedConn,
     PreauthPeekOutcome, TransportListener,
 };
 
@@ -123,8 +123,24 @@ fn spawn_child_accept_loop(
                                 Ok(s) => s,
                                 Err(_) => return,
                             };
-                        match peek_or_proxy_preauth(stream, &conn_ctx.config.downstream.secret)
-                            .await
+                        let accept_cert_peek = conn_ctx
+                            .config
+                            .downstream
+                            .handshake_auth
+                            .local_cert
+                            .is_some()
+                            || !conn_ctx
+                                .config
+                                .downstream
+                                .handshake_auth
+                                .trust_roots
+                                .is_empty();
+                        match peek_or_proxy_preauth_mode(
+                            stream,
+                            &conn_ctx.config.downstream.secret,
+                            accept_cert_peek,
+                        )
+                        .await
                         {
                             PreauthPeekOutcome::Matched { stream, m1 } => {
                                 if let Ok((reader, tx, wt)) = conn_ctx
@@ -146,15 +162,28 @@ fn spawn_child_accept_loop(
                         }
                     }
                     (_, other_conn) => {
-                        if let Ok((reader, tx, wt)) = conn_ctx
+                        match conn_ctx
                             .config
                             .downstream
                             .accept_conn(other_conn, CHILDFAKE_UUID, None)
                             .await
                         {
-                            let _ =
-                                handle_accepted_child_stream(conn_ctx, reader, tx, wt, peer_addr)
-                                    .await;
+                            Ok((reader, tx, wt)) => {
+                                if let Err(e) = handle_accepted_child_stream(
+                                    conn_ctx.clone(),
+                                    reader,
+                                    tx,
+                                    wt,
+                                    peer_addr.clone(),
+                                )
+                                .await
+                                {
+                                    tracing::debug!(error = %e, "child HI handshake rejected");
+                                }
+                            }
+                            Err(e) => {
+                                tracing::debug!(error = %e, "child transport accept_conn rejected");
+                            }
                         }
                     }
                 }

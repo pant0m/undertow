@@ -134,9 +134,41 @@ struct NodeArgs {
     #[arg(long = "allow-cidr")]
     allow_cidr: Vec<String>,
 
-    /// TOML configuration file (`version = 1`, 0600 permissions on Unix)
+    /// TOML configuration file (`version = 1` or `2`, 0600 permissions on Unix)
     #[arg(long = "config")]
     config: Option<PathBuf>,
+
+    /// Per-node credential bundle (`0600`, contains signed NodeCert + envelope key)
+    #[arg(long = "node-bundle")]
+    node_bundle: Option<PathBuf>,
+
+    /// One-time enrollment token file (`0600`) for automatic online enrollment
+    #[arg(long = "enroll-token-file")]
+    enroll_token_file: Option<PathBuf>,
+
+    /// Additional trusted fleet root public keys (comma-separated 64-hex list)
+    #[arg(long = "trust-roots", value_delimiter = ',')]
+    trust_roots: Vec<String>,
+
+    /// Explicitly allow legacy PSK links alongside certificate mode (migration switch)
+    #[arg(long = "allow-legacy-psk", default_value_t = false)]
+    allow_legacy_psk: bool,
+
+    /// Dual-signed root rotation record file to merge into trusted roots
+    #[arg(long = "rotation-file")]
+    rotation_file: Option<PathBuf>,
+
+    /// Local revocation list JSON (`0600`) checked by node cert listeners
+    #[arg(long = "revocation-file")]
+    revocation_file: Option<PathBuf>,
+
+    /// Initialize or load node identity at path, print its pubkey, and exit
+    #[arg(long = "init-identity")]
+    init_identity: Option<PathBuf>,
+
+    /// Sandbox role template: relay-edge, internal-node, or full
+    #[arg(long = "role-template")]
+    role_template: Option<String>,
 }
 
 fn resolve_secret(
@@ -183,6 +215,19 @@ async fn main() -> Result<()> {
         None => None,
     };
     let has = |k: &str| explicit.contains(k);
+    if let Some(id_path) = args.init_identity.as_deref() {
+        let hint = undertow_core::generate_node_uuid();
+        let kp = undertow_node::fleet::load_or_init_identity(Some(id_path), &hint)
+            .context("failed to initialize node identity")?;
+        let uuid = std::fs::read_to_string(id_path)
+            .ok()
+            .and_then(|s| s.split(':').next().map(|u| u.trim().to_string()))
+            .filter(|u| u.len() == 10)
+            .unwrap_or(hint);
+        println!("uuid={uuid}");
+        println!("pubkey={}", kp.public_key_hex());
+        return Ok(());
+    }
     if let Some(tc) = &toml_cfg {
         if let Some(sec) = &tc.security {
             if let Some(p) = &sec.id_file {
@@ -302,6 +347,45 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        if let Some(sb) = &tc.sandbox {
+            if let Some(rt) = &sb.role_template {
+                if !has("role-template") {
+                    args.role_template = Some(rt.clone());
+                }
+            }
+        }
+        if let Some(fl) = &tc.fleet {
+            if let Some(p) = &fl.bundle_file {
+                if !has("node-bundle") {
+                    args.node_bundle = Some(p.clone());
+                }
+            }
+            if let Some(p) = &fl.enroll_token_file {
+                if !has("enroll-token-file") {
+                    args.enroll_token_file = Some(p.clone());
+                }
+            }
+            if let Some(r) = &fl.trust_roots {
+                if !has("trust-roots") {
+                    args.trust_roots = r.clone();
+                }
+            }
+            if let Some(v) = fl.allow_legacy_psk {
+                if !has("allow-legacy-psk") {
+                    args.allow_legacy_psk = v;
+                }
+            }
+            if let Some(p) = &fl.revocation_file {
+                if !has("revocation-file") {
+                    args.revocation_file = Some(p.clone());
+                }
+            }
+            if let Some(p) = &fl.rotation_file {
+                if !has("rotation-file") {
+                    args.rotation_file = Some(p.clone());
+                }
+            }
+        }
     }
 
     if args.charset != "utf-8" && args.charset != "gbk" {
@@ -393,7 +477,63 @@ async fn main() -> Result<()> {
         ..Default::default()
     };
 
+    let mut upstream = upstream;
+    let mut downstream = downstream;
+    let mut node_bundle = None;
+    if args.node_bundle.is_some() || args.enroll_token_file.is_some() {
+        let identity = undertow_node::fleet::load_or_init_identity(
+            args.id_file.as_deref(),
+            &undertow_core::generate_node_uuid(),
+        )?;
+        let mut trust_roots = undertow_node::fleet::parse_trust_roots_hex(&args.trust_roots)?;
+        if let Some(pk) = server_pubkey {
+            if !trust_roots.contains(&pk) {
+                trust_roots.push(pk);
+            }
+        }
+        if let Some(rf) = args.rotation_file.as_deref() {
+            undertow_node::fleet::merge_rotation_file(rf, &mut trust_roots)?;
+        }
+        let mut enroll_ep = upstream.clone();
+        enroll_ep.handshake_auth.trust_roots = trust_roots.clone();
+        enroll_ep.handshake_auth.expected_peer_pubkey = server_pubkey;
+
+        let connect_hint = args.connect.as_deref().map(str::to_string);
+        let enrolled = undertow_node::fleet::load_or_enroll_bundle(
+            args.node_bundle.as_deref(),
+            args.enroll_token_file.as_deref(),
+            args.id_file.as_deref(),
+            connect_hint.as_deref(),
+            &enroll_ep,
+            &identity,
+        )
+        .await?;
+        if let Some(bundle) = enrolled {
+            let rev_path = args.revocation_file.clone().or_else(|| {
+                undertow_node::fleet::default_revocation_path(
+                    args.node_bundle.as_deref(),
+                    args.id_file.as_deref(),
+                )
+            });
+            let rev_src = undertow_node::fleet::load_revocation_source(rev_path.as_deref())?;
+            undertow_node::fleet::apply_bundle_to_endpoints(
+                &bundle,
+                &mut upstream,
+                &mut downstream,
+                trust_roots,
+                rev_src,
+                args.allow_legacy_psk,
+            );
+            node_bundle = Some(bundle);
+        }
+    }
+
     let mut config = NodeConfig::basic(mode, upstream, downstream);
+    if let Some(bundle) = &node_bundle {
+        if config.server_pubkey.is_none() {
+            config.server_pubkey = Some(bundle.cert.issuer_pub);
+        }
+    }
     config.initial_memo = args.memo;
     config.reuse_host = (!args.rehost.is_empty()).then_some(args.rehost);
     config.report_port = (!args.report.is_empty()).then_some(args.report);
@@ -401,7 +541,7 @@ async fn main() -> Result<()> {
     config.id_file = args.id_file;
     config.server_pubkey = server_pubkey;
     config.heartbeat_timeout_secs = args.heartbeat_timeout;
-    config.sandbox = NodeSandboxPolicy {
+    let mut sandbox = NodeSandboxPolicy {
         disable_shell: args.disable_shell,
         disable_ssh: args.disable_ssh,
         disable_file: args.disable_file,
@@ -409,6 +549,27 @@ async fn main() -> Result<()> {
         deny_private_targets: args.deny_private_targets,
         allow_cidrs,
     };
+    if let Some(rt) = &args.role_template {
+        let toml_sb = toml_cfg.as_ref().and_then(|t| t.sandbox.as_ref());
+        match rt.as_str() {
+            "relay-edge" => {
+                if !has("disable-shell") && toml_sb.and_then(|s| s.disable_shell).is_none() {
+                    sandbox.disable_shell = true;
+                }
+                if !has("disable-file") && toml_sb.and_then(|s| s.disable_file).is_none() {
+                    sandbox.disable_file = true;
+                }
+            }
+            "internal-node" => {
+                if !has("disable-shell") && toml_sb.and_then(|s| s.disable_shell).is_none() {
+                    sandbox.disable_shell = true;
+                }
+            }
+            "full" => {}
+            other => anyhow::bail!("unknown role template {other:?}"),
+        }
+    }
+    config.sandbox = sandbox;
 
     let handle = spawn_node(config).await.context("failed to spawn node")?;
     if let Some(addr) = handle.listen_addr() {

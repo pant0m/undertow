@@ -115,6 +115,7 @@ async fn pinned_server_pubkey_rejects_wrong_identity_and_accepts_matching_pin() 
             &HandshakeAuth {
                 local_identity: Some(srv_id1),
                 expected_peer_pubkey: None,
+                ..Default::default()
             },
             None,
         )
@@ -127,6 +128,7 @@ async fn pinned_server_pubkey_rejects_wrong_identity_and_accepts_matching_pin() 
         &HandshakeAuth {
             local_identity: None,
             expected_peer_pubkey: Some(wrong_srv.public_key_bytes()),
+            ..Default::default()
         },
     )
     .await;
@@ -148,6 +150,7 @@ async fn pinned_server_pubkey_rejects_wrong_identity_and_accepts_matching_pin() 
             &HandshakeAuth {
                 local_identity: Some(srv_id3),
                 expected_peer_pubkey: None,
+                ..Default::default()
             },
             None,
         )
@@ -166,6 +169,7 @@ async fn pinned_server_pubkey_rejects_wrong_identity_and_accepts_matching_pin() 
         &HandshakeAuth {
             local_identity: None,
             expected_peer_pubkey: Some(good_srv.public_key_bytes()),
+            ..Default::default()
         },
     )
     .await

@@ -5,6 +5,7 @@ use undertow_crypto::{
     CryptoError, AEAD_KEY_LEN,
 };
 
+pub mod fleet;
 pub mod keyring;
 pub mod socks5;
 

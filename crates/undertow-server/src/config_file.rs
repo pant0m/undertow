@@ -48,6 +48,18 @@ pub struct AuditSection {
     pub path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetSection {
+    pub require_cert: Option<bool>,
+    pub allow_legacy_psk: Option<bool>,
+    pub state_file: Option<PathBuf>,
+    pub snapshot_file: Option<PathBuf>,
+    pub read_only: Option<bool>,
+    pub enroll_enabled: Option<bool>,
+    pub rotation_files: Option<Vec<PathBuf>>,
+}
+
 /// Declarative TOML configuration (`version = 1`). Plaintext secrets are intentionally not
 /// accepted — only references to `0600`-protected secret/admin-token files.
 #[derive(Debug, Clone, Deserialize)]
@@ -58,6 +70,7 @@ pub struct ServerFileConfig {
     pub control: Option<ControlSection>,
     pub network: Option<NetworkSection>,
     pub audit: Option<AuditSection>,
+    pub fleet: Option<FleetSection>,
 }
 
 pub fn load_server_config_file(path: &Path) -> anyhow::Result<ServerFileConfig> {
@@ -67,12 +80,11 @@ pub fn load_server_config_file(path: &Path) -> anyhow::Result<ServerFileConfig> 
     let raw = std::fs::read_to_string(path)?;
     let cfg: ServerFileConfig = toml::from_str(&raw)
         .with_context(|| format!("invalid TOML in --config {}", path.display()))?;
-    if cfg.version != CONFIG_VERSION {
+    if cfg.version != 1 && cfg.version != 2 {
         bail!(
-            "unsupported config version {} in {} (expected {})",
+            "unsupported config version {} in {} (expected 1 or 2)",
             cfg.version,
             path.display(),
-            CONFIG_VERSION
         );
     }
     if let Some(net) = &cfg.network {
@@ -201,6 +213,44 @@ impl ServerFileConfig {
             if let Some(p) = &audit.path {
                 if !has("audit-log") {
                     args.audit_log = Some(p.clone());
+                }
+            }
+        }
+
+        if let Some(fl) = &self.fleet {
+            if let Some(v) = fl.require_cert {
+                if !has("require-cert") {
+                    args.require_cert = v;
+                }
+            }
+            if let Some(v) = fl.allow_legacy_psk {
+                if !has("no-legacy-psk") && !v {
+                    args.no_legacy_psk = true;
+                }
+            }
+            if let Some(p) = &fl.state_file {
+                if !has("fleet-state") {
+                    args.fleet_state = Some(p.clone());
+                }
+            }
+            if let Some(p) = &fl.snapshot_file {
+                if !has("fleet-snapshot") {
+                    args.fleet_snapshot = Some(p.clone());
+                }
+            }
+            if let Some(v) = fl.read_only {
+                if !has("fleet-read-only") {
+                    args.fleet_read_only = v;
+                }
+            }
+            if let Some(v) = fl.enroll_enabled {
+                if !has("disable-enroll") && !v {
+                    args.disable_enroll = true;
+                }
+            }
+            if let Some(rfs) = &fl.rotation_files {
+                if !has("rotation-file") {
+                    args.rotation_file = rfs.clone();
                 }
             }
         }

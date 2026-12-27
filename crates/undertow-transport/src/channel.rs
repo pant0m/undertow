@@ -11,7 +11,7 @@ use undertow_protocol::{
     encode_message_frame_with_keyring, encode_passthrough_frame, is_bootstrap_envelope_allowed,
     msg_type, open_bootstrap_envelope, open_payload_envelope, parse_wire_frame_parts, E2eKeyring,
     Header, InboundFrame, Message, ProtocolError, ENVELOPE_BOOTSTRAP_PSK, MAX_PAYLOAD_LEN,
-    MAX_ROUTE_LEN, NODE_ID_LEN,
+    MAX_ROUTE_LEN,
 };
 use zeroize::Zeroizing;
 
@@ -40,6 +40,9 @@ fn is_priority_control_message(mt: u16) -> bool {
     )
 }
 
+pub use crate::envelope::EnvelopeKeyResolver;
+pub(crate) use crate::wire_io::read_unsealed_wire_frame;
+
 pub type FrameObserver = Arc<dyn Fn(u16) + Send + Sync>;
 
 pub struct ChannelSecurity {
@@ -48,6 +51,8 @@ pub struct ChannelSecurity {
     pub hop_sealer: Option<DirectionalSealer>,
     pub hop_opener: Option<DirectionalOpener>,
     pub peer_identity_pub: Option<[u8; 32]>,
+    pub peer_cert: Option<undertow_protocol::fleet::NodeCertV1>,
+    pub envelope_keys: Option<EnvelopeKeyResolver>,
     pub http_mode: bool,
     pub observer: Option<FrameObserver>,
 }
@@ -60,6 +65,8 @@ impl ChannelSecurity {
             hop_sealer: None,
             hop_opener: None,
             peer_identity_pub: None,
+            peer_cert: None,
+            envelope_keys: None,
             http_mode,
             observer: None,
         }
@@ -81,17 +88,22 @@ pub struct FrameSender {
     keyring: Option<E2eKeyring>,
     close_tx: watch::Sender<bool>,
     peer_identity_pub: Option<[u8; 32]>,
+    peer_cert: Option<undertow_protocol::fleet::NodeCertV1>,
+    envelope_keys: Option<EnvelopeKeyResolver>,
     observer: Option<FrameObserver>,
 }
 
 impl FrameSender {
     #[cfg(feature = "quic")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_quic_mux(
         qmux: Arc<QuicMuxOut>,
         bootstrap_key: Option<Arc<Zeroizing<[u8; AEAD_KEY_LEN]>>>,
         keyring: Option<E2eKeyring>,
         close_tx: watch::Sender<bool>,
         peer_identity_pub: Option<[u8; 32]>,
+        peer_cert: Option<undertow_protocol::fleet::NodeCertV1>,
+        envelope_keys: Option<EnvelopeKeyResolver>,
         observer: Option<FrameObserver>,
     ) -> Self {
         let (ctrl_tx, _) = mpsc::channel(1);
@@ -104,6 +116,8 @@ impl FrameSender {
             keyring,
             close_tx,
             peer_identity_pub,
+            peer_cert,
+            envelope_keys,
             observer,
         }
     }
@@ -121,6 +135,14 @@ impl FrameSender {
         self.peer_identity_pub
     }
 
+    pub fn peer_cert(&self) -> Option<&undertow_protocol::fleet::NodeCertV1> {
+        self.peer_cert.as_ref()
+    }
+
+    fn key_for_header(&self, header: &Header) -> Option<[u8; AEAD_KEY_LEN]> {
+        self.envelope_keys.as_ref().and_then(|r| r.resolve(header))
+    }
+
     pub fn keyring(&self) -> Option<&E2eKeyring> {
         self.keyring.as_ref()
     }
@@ -134,13 +156,16 @@ impl FrameSender {
         header: Header,
         message: &Message,
     ) -> Result<(), TransportError> {
+        let dyn_key = self.key_for_header(&header);
+        let frame_bkey: Option<&[u8; AEAD_KEY_LEN]> = dyn_key.as_ref().or_else(|| self.key_ref());
+
         #[cfg(feature = "quic")]
         if let Some(qmux) = &self.quic_mux {
             return qmux
                 .send_classified_message(
                     header,
                     message,
-                    self.key_ref(),
+                    frame_bkey,
                     self.keyring.as_ref(),
                     self.observer.as_ref(),
                 )
@@ -157,7 +182,7 @@ impl FrameSender {
             let frame = encode_message_frame_with_keyring(
                 header,
                 message,
-                self.key_ref(),
+                frame_bkey,
                 self.keyring.as_ref(),
             )?;
             if let Some(obs) = &self.observer {
@@ -172,12 +197,8 @@ impl FrameSender {
             .reserve()
             .await
             .map_err(|_| TransportError::ChannelClosed)?;
-        let frame = encode_message_frame_with_keyring(
-            header,
-            message,
-            self.key_ref(),
-            self.keyring.as_ref(),
-        )?;
+        let frame =
+            encode_message_frame_with_keyring(header, message, frame_bkey, self.keyring.as_ref())?;
         if let Some(obs) = &self.observer {
             obs(mt);
         }
@@ -251,6 +272,8 @@ pub struct FrameReader<R> {
     hop_opener: Option<DirectionalOpener>,
     http_mode: bool,
     peer_identity_pub: Option<[u8; 32]>,
+    peer_cert: Option<undertow_protocol::fleet::NodeCertV1>,
+    envelope_keys: Option<EnvelopeKeyResolver>,
     observer: Option<FrameObserver>,
 }
 
@@ -267,6 +290,8 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             hop_opener: None,
             http_mode: false,
             peer_identity_pub: None,
+            peer_cert: None,
+            envelope_keys: None,
             observer: None,
         }
     }
@@ -279,6 +304,8 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         bootstrap_key: Option<Arc<Zeroizing<[u8; AEAD_KEY_LEN]>>>,
         keyring: Option<E2eKeyring>,
         peer_identity_pub: Option<[u8; 32]>,
+        peer_cert: Option<undertow_protocol::fleet::NodeCertV1>,
+        envelope_keys: Option<EnvelopeKeyResolver>,
         observer: Option<FrameObserver>,
         mux_rx: mpsc::Receiver<Result<(Header, Bytes), TransportError>>,
         quic_stats: Arc<QuicMuxStats>,
@@ -293,6 +320,8 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             hop_opener: None,
             http_mode: false,
             peer_identity_pub,
+            peer_cert,
+            envelope_keys,
             observer,
         }
     }
@@ -317,6 +346,21 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 
     pub fn peer_identity_pub(&self) -> Option<[u8; 32]> {
         self.peer_identity_pub
+    }
+
+    pub fn peer_cert(&self) -> Option<&undertow_protocol::fleet::NodeCertV1> {
+        self.peer_cert.as_ref()
+    }
+
+    fn header_bootstrap_key(
+        &self,
+        header: &Header,
+        legacy: Option<&[u8; AEAD_KEY_LEN]>,
+    ) -> Option<[u8; AEAD_KEY_LEN]> {
+        self.envelope_keys
+            .as_ref()
+            .and_then(|r| r.resolve(header))
+            .or_else(|| legacy.copied())
     }
 
     fn key_ref(&self) -> Option<&[u8; AEAD_KEY_LEN]> {
@@ -384,7 +428,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         &mut self,
         header: Header,
         data_buf: Bytes,
-        bkey: Option<&[u8; AEAD_KEY_LEN]>,
+        legacy_bkey: Option<&[u8; AEAD_KEY_LEN]>,
     ) -> Result<Option<InboundFrame>, TransportError> {
         if !header.should_decrypt_for(&self.local_uuid) {
             return Ok(Some(InboundFrame::Forward {
@@ -392,7 +436,8 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 opaque_payload: data_buf,
             }));
         }
-        match self.open_local_payload(&header, &data_buf, bkey)? {
+        let bkey = self.header_bootstrap_key(&header, legacy_bkey);
+        match self.open_local_payload(&header, &data_buf, bkey.as_ref())? {
             Some(compressed) => Self::finish_local_decode(header, compressed).map(Some),
             None => Ok(None),
         }
@@ -427,7 +472,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                     let raw_frame = opener.open(HOP_AAD, &ct_buf).map_err(ProtocolError::from)?;
                     parse_wire_frame_parts(&raw_frame)?
                 } else {
-                    match read_unsealed_wire_frame(&mut self.reader).await? {
+                    match crate::wire_io::read_unsealed_wire_frame(&mut self.reader).await? {
                         Some(parts) => parts,
                         None => {
                             return Err(TransportError::Io(std::io::Error::new(
@@ -549,6 +594,8 @@ where
         mut hop_sealer,
         hop_opener,
         peer_identity_pub,
+        peer_cert,
+        envelope_keys,
         http_mode,
         observer,
     } = security;
@@ -702,6 +749,8 @@ where
         hop_opener,
         http_mode,
         peer_identity_pub,
+        peer_cert: peer_cert.clone(),
+        envelope_keys: envelope_keys.clone(),
         observer: observer.clone(),
     };
     let sender = FrameSender {
@@ -713,52 +762,9 @@ where
         keyring,
         close_tx,
         peer_identity_pub,
+        peer_cert,
+        envelope_keys,
         observer,
     };
     (reader, sender, writer_task)
-}
-
-/// Reads one unsealed wire frame (`Header || EncryptedEnvelope`), returning `Ok(None)` strictly on
-/// a clean frame-boundary EOF (`0` bytes read for the first header byte) and `Err` on truncation.
-pub(crate) async fn read_unsealed_wire_frame<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> Result<Option<(Header, Bytes)>, TransportError> {
-    let mut sender_buf = [0u8; NODE_ID_LEN];
-    let n = reader.read(&mut sender_buf[..1]).await?;
-    if n == 0 {
-        return Ok(None);
-    }
-    reader.read_exact(&mut sender_buf[1..]).await?;
-    let sender = String::from_utf8(sender_buf.to_vec()).map_err(ProtocolError::from)?;
-
-    let mut accepter_buf = [0u8; NODE_ID_LEN];
-    reader.read_exact(&mut accepter_buf).await?;
-    let accepter = String::from_utf8(accepter_buf.to_vec()).map_err(ProtocolError::from)?;
-
-    let message_type = reader.read_u16().await?;
-    let route_len = reader.read_u32().await? as usize;
-    if route_len > MAX_ROUTE_LEN {
-        return Err(ProtocolError::RouteTooLong(route_len).into());
-    }
-
-    let mut route_buf = vec![0u8; route_len];
-    reader.read_exact(&mut route_buf).await?;
-    let route = String::from_utf8(route_buf).map_err(ProtocolError::from)?;
-
-    let data_len = reader.read_u64().await?;
-    if data_len > MAX_PAYLOAD_LEN as u64 {
-        return Err(ProtocolError::PayloadTooLong(data_len).into());
-    }
-    let mut data_buf = vec![0u8; data_len as usize];
-    reader.read_exact(&mut data_buf).await?;
-
-    Ok(Some((
-        Header {
-            sender,
-            accepter,
-            message_type,
-            route,
-        },
-        Bytes::from(data_buf),
-    )))
 }

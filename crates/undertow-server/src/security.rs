@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use undertow_protocol::E2eKeyring;
+use undertow_transport::RevocationView;
 use undertow_transport::{
     constant_time_eq, derive_psk, verify_ed25519_signature, E2eSessionCipher, EphemeralX25519,
     IdentityKeyPair, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN,
@@ -23,6 +24,7 @@ pub struct NodeSecurityRegistry {
     node_pubkeys: RwLock<HashMap<String, [u8; ED25519_PUBLIC_KEY_LEN]>>,
     revoked_pubkeys: RwLock<HashSet<[u8; ED25519_PUBLIC_KEY_LEN]>>,
     revoked_uuids: RwLock<HashSet<String>>,
+    revoked_serials: RwLock<HashSet<u64>>,
     revocation_file: Option<PathBuf>,
     persist_mu: Mutex<()>,
 }
@@ -39,6 +41,7 @@ impl NodeSecurityRegistry {
             node_pubkeys: RwLock::new(HashMap::new()),
             revoked_pubkeys: RwLock::new(HashSet::new()),
             revoked_uuids: RwLock::new(HashSet::new()),
+            revoked_serials: RwLock::new(HashSet::new()),
             revocation_file: None,
             persist_mu: Mutex::new(()),
         })
@@ -51,6 +54,7 @@ impl NodeSecurityRegistry {
             node_pubkeys: RwLock::new(HashMap::new()),
             revoked_pubkeys: RwLock::new(HashSet::new()),
             revoked_uuids: RwLock::new(HashSet::new()),
+            revoked_serials: RwLock::new(HashSet::new()),
             revocation_file: None,
             persist_mu: Mutex::new(()),
         }
@@ -79,6 +83,9 @@ impl NodeSecurityRegistry {
                     pks.insert(arr);
                 }
             }
+            {
+                self.revoked_serials.write().unwrap().extend(rec.serials);
+            }
         }
         self.revocation_file = revocation_file;
         Ok(self)
@@ -97,12 +104,21 @@ impl NodeSecurityRegistry {
                 .map(hex::encode)
                 .collect();
             pubkeys_hex.sort();
+            let mut serials: Vec<u64> = self
+                .revoked_serials
+                .read()
+                .unwrap()
+                .iter()
+                .copied()
+                .collect();
+            serials.sort_unstable();
             save_revocation_file(
                 path,
                 &RevocationRecord {
                     version: REVOCATION_VERSION,
                     uuids,
                     pubkeys_hex,
+                    serials,
                 },
             )?;
         }
@@ -183,6 +199,37 @@ impl NodeSecurityRegistry {
         Ok(())
     }
 
+    pub fn revoke_serial(&self, serial: u64) -> anyhow::Result<()> {
+        let _guard = self.persist_mu.lock().unwrap();
+        self.revoked_serials.write().unwrap().insert(serial);
+        self.persist_revocations_locked()?;
+        Ok(())
+    }
+
+    pub fn is_serial_revoked(&self, serial: u64) -> bool {
+        self.revoked_serials.read().unwrap().contains(&serial)
+    }
+
+    pub fn revocation_view(&self) -> RevocationView {
+        RevocationView {
+            uuids: self.revoked_uuids.read().unwrap().clone(),
+            pubkeys: self.revoked_pubkeys.read().unwrap().clone(),
+            serials: self.revoked_serials.read().unwrap().clone(),
+        }
+    }
+
+    pub fn revoked_serials_list(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self
+            .revoked_serials
+            .read()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
     pub fn revoked_list(&self) -> Vec<String> {
         let mut out: Vec<String> = self.revoked_uuids.read().unwrap().iter().cloned().collect();
         for pk in self.revoked_pubkeys.read().unwrap().iter() {
@@ -200,6 +247,24 @@ impl NodeSecurityRegistry {
         &self,
         node_uuid: &str,
         fleet_secret: &str,
+        node_eph_pub: [u8; 32],
+        node_identity_pub: [u8; ED25519_PUBLIC_KEY_LEN],
+        signature: &[u8],
+    ) -> Result<PreparedE2eSession, String> {
+        let psk = derive_psk(fleet_secret).map_err(|_| "PSK derivation failed".to_string())?;
+        self.verify_and_prepare_e2e_domain(
+            node_uuid,
+            &psk,
+            node_eph_pub,
+            node_identity_pub,
+            signature,
+        )
+    }
+
+    pub fn verify_and_prepare_e2e_domain(
+        &self,
+        node_uuid: &str,
+        domain_psk: &[u8; 32],
         node_eph_pub: [u8; 32],
         node_identity_pub: [u8; ED25519_PUBLIC_KEY_LEN],
         signature: &[u8],
@@ -240,8 +305,7 @@ impl NodeSecurityRegistry {
         let shared = ctrl_eph
             .diffie_hellman(&node_eph_pub)
             .map_err(|_| "X25519 key agreement failed".to_string())?;
-        let psk = derive_psk(fleet_secret).map_err(|_| "PSK derivation failed".to_string())?;
-        let cipher = E2eSessionCipher::from_shared_secret(&shared, &psk, node_uuid, true)
+        let cipher = E2eSessionCipher::from_shared_secret(&shared, domain_psk, node_uuid, true)
             .map_err(|_| "E2E cipher initialization failed".to_string())?;
 
         let mut srv_sig_in = Vec::with_capacity(20 + node_uuid.len() + 64);

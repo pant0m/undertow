@@ -88,9 +88,41 @@ pub struct CliArgs {
     #[arg(long = "audit-log")]
     pub audit_log: Option<PathBuf>,
 
-    /// TOML configuration file (version = 1; owner-only permissions required on Unix)
+    /// TOML configuration file (version = 1 or 2; owner-only permissions required on Unix)
     #[arg(long = "config", global = true)]
     pub config: Option<PathBuf>,
+
+    /// Require per-node V3 certificates (disable legacy PSK handshakes; fail-closed)
+    #[arg(long = "require-cert", default_value_t = false)]
+    pub require_cert: bool,
+
+    /// Enable fleet registry & certificate issuance (default true in CLI; kept for explicitness)
+    #[arg(long = "enable-fleet", default_value_t = true, action = clap::ArgAction::Set)]
+    pub enable_fleet: bool,
+
+    /// Explicitly disallow legacy PSK nodes (same as --require-cert for handshakes)
+    #[arg(long = "no-legacy-psk", default_value_t = false)]
+    pub no_legacy_psk: bool,
+
+    /// Fleet registry persistence file (`0600`); defaults next to --id-file
+    #[arg(long = "fleet-state")]
+    pub fleet_state: Option<PathBuf>,
+
+    /// Import a signed fleet snapshot JSON/hex file at startup (cold standby)
+    #[arg(long = "fleet-snapshot")]
+    pub fleet_snapshot: Option<PathBuf>,
+
+    /// Cold standby read-only mode: reject enroll/issue/revoke mutations
+    #[arg(long = "fleet-read-only", default_value_t = false)]
+    pub fleet_read_only: bool,
+
+    /// Disable online token enrollment on listeners (offline issue-cert still works)
+    #[arg(long = "disable-enroll", default_value_t = false)]
+    pub disable_enroll: bool,
+
+    /// Import a dual-signed rotation record at startup (repeatable)
+    #[arg(long = "rotation-file")]
+    pub rotation_file: Vec<PathBuf>,
 
     /// Send periodic heartbeat packet to root node
     #[arg(long = "heartbeat", default_value_t = false)]
@@ -152,6 +184,68 @@ pub struct CliArgs {
 pub enum ServerSubcommand {
     /// Attach an interactive or batch console to a running resident undertow-server daemon
     Attach(AttachCliArgs),
+
+    /// Mint a one-time enrollment token file (0600)
+    EnrollToken(EnrollTokenCliArgs),
+
+    /// Offline-issuance of a signed node credential bundle (0600)
+    IssueCert(IssueCertCliArgs),
+
+    /// Export a root-signed fleet state snapshot for cold standby
+    FleetSnapshot(FleetSnapshotCliArgs),
+
+    /// Import a root-signed fleet state snapshot into local registry
+    FleetImport(FleetImportCliArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EnrollTokenCliArgs {
+    #[arg(long = "id-file")]
+    pub id_file: Option<PathBuf>,
+    #[arg(long = "out")]
+    pub out: PathBuf,
+    #[arg(long = "ttl-secs", default_value_t = 600)]
+    pub ttl_secs: u64,
+    #[arg(long = "scopes", default_value = "relay")]
+    pub scopes: String,
+}
+
+#[derive(Debug, Args)]
+pub struct IssueCertCliArgs {
+    #[arg(long = "id-file")]
+    pub id_file: Option<PathBuf>,
+    #[arg(long = "node-pubkey")]
+    pub node_pubkey: String,
+    #[arg(long = "out")]
+    pub out: PathBuf,
+    #[arg(long = "uuid")]
+    pub uuid: Option<String>,
+    #[arg(long = "ttl-secs")]
+    pub ttl_secs: Option<u64>,
+    #[arg(long = "scopes", default_value = "relay")]
+    pub scopes: String,
+    #[arg(long = "fleet-state")]
+    pub fleet_state: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct FleetSnapshotCliArgs {
+    #[arg(long = "id-file")]
+    pub id_file: Option<PathBuf>,
+    #[arg(long = "out")]
+    pub out: PathBuf,
+    #[arg(long = "fleet-state")]
+    pub fleet_state: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct FleetImportCliArgs {
+    #[arg(long = "id-file")]
+    pub id_file: Option<PathBuf>,
+    #[arg(long = "snapshot")]
+    pub snapshot: PathBuf,
+    #[arg(long = "fleet-state")]
+    pub fleet_state: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

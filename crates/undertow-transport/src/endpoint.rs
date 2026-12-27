@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::IdentityKeyPair;
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::ReadHalf;
 use tokio::net::TcpStream;
@@ -8,13 +9,16 @@ use tokio::task::JoinHandle;
 use undertow_protocol::E2eKeyring;
 
 use crate::channel::{
-    spawn_frame_channel_with_security, ChannelSecurity, FrameObserver, FrameReader, FrameSender,
+    spawn_frame_channel_with_security, ChannelSecurity, FrameObserver,
+    FrameReader, FrameSender,
 };
+use crate::envelope::{EnvelopeKeyLookup, EnvelopeKeyResolver};
 use crate::listener::{
     bind_reuse_tcp_listener, configure_tcp_stream, AcceptedConn, TransportListener,
 };
 use crate::preauth::{
-    active_handshake, passive_handshake_with_m1, HandshakeAuth, HandshakeOutcome, HANDSHAKE_M1_LEN,
+    active_handshake_auto, passive_handshake_auto, passive_handshake_auto_prefix, HandshakeAuth,
+    HandshakeOutcome, HANDSHAKE_M1_LEN,
 };
 use crate::proxy::{dial_via_http_connect, dial_via_socks5};
 #[cfg(feature = "quic")]
@@ -103,6 +107,26 @@ impl UpstreamProxy {
     }
 }
 
+/// Envelope key strategy for `0x01` bootstrap frames on channels spawned by this endpoint.
+#[derive(Clone, Default)]
+pub enum EndpointEnvelopeMode {
+    #[default]
+    LegacyPsk,
+    Node {
+        keys: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, [u8; 32]>>>,
+    },
+    Controller {
+        lookup: EnvelopeKeyLookup,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HsChoice {
+    Auto,
+    Legacy,
+    Cert,
+}
+
 #[derive(Clone)]
 pub struct EndpointConfig {
     pub wire_mode: WireMode,
@@ -119,6 +143,7 @@ pub struct EndpointConfig {
     pub rate_limiter: IpRateLimiter,
     pub ws_replay_cache: NonceReplayCache,
     pub frame_observer: Option<FrameObserver>,
+    pub envelope_mode: EndpointEnvelopeMode,
 }
 
 impl std::fmt::Debug for EndpointConfig {
@@ -152,6 +177,7 @@ impl Default for EndpointConfig {
             rate_limiter: IpRateLimiter::default(),
             ws_replay_cache: NonceReplayCache::new(),
             frame_observer: None,
+            envelope_mode: EndpointEnvelopeMode::default(),
         }
     }
 }
@@ -203,6 +229,57 @@ impl EndpointConfig {
         TransportError,
     > {
         let local_uuid: String = local_uuid.into();
+        let has_cert = self.handshake_auth.local_cert.is_some();
+        let first_legacy = !has_cert || self.handshake_auth.prefer_legacy_psk;
+        let first_choice = if !has_cert || first_legacy {
+            HsChoice::Legacy
+        } else {
+            HsChoice::Auto
+        };
+        match self
+            .connect_inner(target_addr, &local_uuid, client_tls, first_choice)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(e)
+                if has_cert
+                    && self.handshake_auth.allow_legacy_psk
+                    && !self.handshake_auth.require_cert
+                    && matches!(
+                        e,
+                        TransportError::PeerIdentityRejected
+                            | TransportError::Timeout
+                            | TransportError::Io(_)
+                    ) =>
+            {
+                // Explicit migration-mode fallback: retry the other handshake mode on a fresh stream.
+                let retry_choice = if first_legacy {
+                    HsChoice::Cert
+                } else {
+                    HsChoice::Legacy
+                };
+                self.connect_inner(target_addr, &local_uuid, None, retry_choice)
+                    .await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn connect_inner(
+        &self,
+        target_addr: &str,
+        local_uuid: impl Into<String>,
+        client_tls: Option<Arc<ClientConfig>>,
+        hs_choice: HsChoice,
+    ) -> Result<
+        (
+            FrameReader<ReadHalf<BoxStream>>,
+            FrameSender,
+            JoinHandle<Result<(), TransportError>>,
+        ),
+        TransportError,
+    > {
+        let local_uuid: String = local_uuid.into();
 
         if self.wire_mode == WireMode::Quic {
             #[cfg(feature = "quic")]
@@ -210,7 +287,22 @@ impl EndpointConfig {
                 let mut bi =
                     quic_connect_bi(target_addr, &self.domain, self.tls_pin_sha256.as_deref())
                         .await?;
-                let outcome = active_handshake(&mut bi, &self.secret, &self.handshake_auth).await?;
+                let outcome = match hs_choice {
+                    HsChoice::Legacy => {
+                        crate::preauth::active_handshake(
+                            &mut bi,
+                            &self.secret,
+                            &self.handshake_auth,
+                        )
+                        .await?
+                    }
+                    HsChoice::Cert => {
+                        crate::cert_hs::active_cert_handshake(&mut bi, &self.handshake_auth).await?
+                    }
+                    HsChoice::Auto => {
+                        active_handshake_auto(&mut bi, &self.secret, &self.handshake_auth).await?
+                    }
+                };
                 return Ok(self.spawn_quic_channel_with_outcome(bi, &local_uuid, outcome));
             }
             #[cfg(not(feature = "quic"))]
@@ -245,7 +337,18 @@ impl EndpointConfig {
         };
 
         let mut stream = self.wrap_client_tcp(tcp, client_tls).await?;
-        let outcome = active_handshake(&mut stream, &self.secret, &self.handshake_auth).await?;
+        let outcome = match hs_choice {
+            HsChoice::Legacy => {
+                crate::preauth::active_handshake(&mut stream, &self.secret, &self.handshake_auth)
+                    .await?
+            }
+            HsChoice::Cert => {
+                crate::cert_hs::active_cert_handshake(&mut stream, &self.handshake_auth).await?
+            }
+            HsChoice::Auto => {
+                active_handshake_auto(&mut stream, &self.secret, &self.handshake_auth).await?
+            }
+        };
         Ok(self.spawn_channel_with_outcome(stream, &local_uuid, outcome))
     }
 
@@ -343,6 +446,8 @@ impl EndpointConfig {
             hop_sealer: None,
             hop_opener: None,
             peer_identity_pub: outcome.peer_identity_pub,
+            peer_cert: outcome.peer_cert.clone(),
+            envelope_keys: self.envelope_resolver_for(&outcome),
             http_mode: false,
             observer: self.frame_observer.clone(),
         };
@@ -360,6 +465,7 @@ impl EndpointConfig {
         JoinHandle<Result<(), TransportError>>,
     ) {
         let encrypt_hop = !self.outer_has_tls();
+        let envelope_keys = self.envelope_resolver_for(&outcome);
         let security = ChannelSecurity {
             bootstrap_secret: self.secret.clone(),
             keyring: self.e2e_keyring.clone(),
@@ -374,6 +480,8 @@ impl EndpointConfig {
                 None
             },
             peer_identity_pub: outcome.peer_identity_pub,
+            peer_cert: outcome.peer_cert.clone(),
+            envelope_keys,
             http_mode: self.wire_mode == WireMode::Http,
             observer: self.frame_observer.clone(),
         };
@@ -394,7 +502,7 @@ impl EndpointConfig {
         TransportError,
     > {
         let outcome =
-            passive_handshake_with_m1(&mut stream, &self.secret, &self.handshake_auth, Some(m1))
+            passive_handshake_auto_prefix(&mut stream, &self.secret, &self.handshake_auth, &m1)
                 .await?;
         Ok(self.spawn_channel_with_outcome(stream, local_uuid, outcome))
     }
@@ -421,20 +529,14 @@ impl EndpointConfig {
         match conn {
             AcceptedConn::Tcp(tcp, _) => {
                 let mut stream = self.wrap_server_tcp(tcp, server_tls).await?;
-                let outcome = passive_handshake_with_m1(
-                    &mut stream,
-                    &self.secret,
-                    &self.handshake_auth,
-                    None,
-                )
-                .await?;
+                let outcome =
+                    passive_handshake_auto(&mut stream, &self.secret, &self.handshake_auth).await?;
                 Ok(self.spawn_channel_with_outcome(stream, &local_uuid, outcome))
             }
             #[cfg(feature = "quic")]
             AcceptedConn::Quic(mut bi, _) => {
                 let outcome =
-                    passive_handshake_with_m1(&mut bi, &self.secret, &self.handshake_auth, None)
-                        .await?;
+                    passive_handshake_auto(&mut bi, &self.secret, &self.handshake_auth).await?;
                 Ok(self.spawn_quic_channel_with_outcome(bi, &local_uuid, outcome))
             }
         }
@@ -458,5 +560,104 @@ impl EndpointConfig {
             .unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap());
         self.accept_conn(AcceptedConn::Tcp(tcp, peer), local_uuid, server_tls)
             .await
+    }
+
+    pub fn envelope_resolver_for(&self, outcome: &HandshakeOutcome) -> Option<EnvelopeKeyResolver> {
+        let link_key = outcome.link_bootstrap_key;
+        let fallback_key = undertow_crypto::derive_bootstrap_key(&self.secret).map(|z| *z);
+        let link_is_cert = outcome.peer_cert.is_some();
+        match &self.envelope_mode {
+            EndpointEnvelopeMode::LegacyPsk => None,
+            EndpointEnvelopeMode::Node { keys } => {
+                let k = keys.clone();
+                Some(EnvelopeKeyResolver::new(
+                    std::sync::Arc::new(move |uuid: &str| k.read().unwrap().get(uuid).copied()),
+                    link_key,
+                    link_is_cert,
+                    fallback_key,
+                ))
+            }
+            EndpointEnvelopeMode::Controller { lookup } => Some(EnvelopeKeyResolver::new(
+                lookup.clone(),
+                link_key,
+                link_is_cert,
+                fallback_key,
+            )),
+        }
+    }
+
+    /// Performs an encrypted online enrollment against `target_addr` and returns the
+    /// issued `NodeIdentityBundle` without leaving an authenticated tunnel open.
+    pub async fn connect_enroll(
+        &self,
+        target_addr: &str,
+        identity: &IdentityKeyPair,
+        token: &undertow_protocol::fleet::EnrollTokenV1,
+    ) -> Result<undertow_protocol::fleet::NodeIdentityBundle, TransportError> {
+        use crate::cert_hs::active_enroll;
+        let trust_roots: Vec<[u8; 32]> = if !self.handshake_auth.enroll_trust_roots.is_empty() {
+            self.handshake_auth.enroll_trust_roots.clone()
+        } else {
+            self.handshake_auth.trust_roots.clone()
+        };
+        if trust_roots.is_empty() {
+            return Err(TransportError::EnrollmentFailed(
+                "enrollment requires a pinned server root public key".into(),
+            ));
+        }
+        if self.wire_mode == WireMode::Quic {
+            #[cfg(feature = "quic")]
+            {
+                let mut bi =
+                    quic_connect_bi(target_addr, &self.domain, self.tls_pin_sha256.as_deref())
+                        .await?;
+                return active_enroll(
+                    &mut bi,
+                    identity,
+                    &token.to_bytes(),
+                    &trust_roots,
+                    self.handshake_auth.expected_peer_pubkey.as_ref(),
+                )
+                .await;
+            }
+            #[cfg(not(feature = "quic"))]
+            {
+                let _ = target_addr;
+                return Err(TransportError::UnsupportedFeature("quic"));
+            }
+        }
+
+        let tcp = match &self.proxy {
+            UpstreamProxy::Direct => tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                TcpStream::connect(target_addr),
+            )
+            .await
+            .map_err(|_| TransportError::Timeout)??,
+            UpstreamProxy::Socks5 {
+                proxy_addr,
+                username,
+                password,
+            } => {
+                let creds = if username.is_empty() && password.is_empty() {
+                    None
+                } else {
+                    Some((username.as_str(), password.as_str()))
+                };
+                dial_via_socks5(proxy_addr, target_addr, creds).await?
+            }
+            UpstreamProxy::HttpConnect { proxy_addr } => {
+                dial_via_http_connect(proxy_addr, target_addr).await?
+            }
+        };
+        let mut stream = self.wrap_client_tcp(tcp, None).await?;
+        active_enroll(
+            &mut stream,
+            identity,
+            &token.to_bytes(),
+            &trust_roots,
+            self.handshake_auth.expected_peer_pubkey.as_ref(),
+        )
+        .await
     }
 }

@@ -180,6 +180,9 @@ impl ReplSession {
         if let Some(res) = super::security::try_handle_security_cmd(self, cmd, args).await {
             return res;
         }
+        if let Some(res) = super::fleet_security::try_handle_fleet_cmd(self, cmd, args).await {
+            return res;
+        }
         if matches!(cmd, "detail" | "topo" | "tunnels") {
             return match cmd {
                 "detail" => ReplResult::ok(format_detail(&self.controller.topology_snapshot())),

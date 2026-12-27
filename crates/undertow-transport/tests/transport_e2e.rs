@@ -328,6 +328,7 @@ async fn standalone_quic_and_ed25519_server_pinning_defeats_leaked_secret_spoofi
         handshake_auth: HandshakeAuth {
             local_identity: Some(real_srv_id),
             expected_peer_pubkey: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -364,6 +365,7 @@ async fn standalone_quic_and_ed25519_server_pinning_defeats_leaked_secret_spoofi
         handshake_auth: HandshakeAuth {
             local_identity: None,
             expected_peer_pubkey: Some(srv_pub),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -393,6 +395,7 @@ async fn standalone_quic_and_ed25519_server_pinning_defeats_leaked_secret_spoofi
         handshake_auth: HandshakeAuth {
             local_identity: Some(rogue_id),
             expected_peer_pubkey: None,
+            ..Default::default()
         },
         ..Default::default()
     };

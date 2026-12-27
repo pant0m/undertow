@@ -23,6 +23,10 @@ pub enum AuditAction {
     TunnelOpened,
     TunnelClosed,
     PolicyDenied,
+    FleetCertIssued,
+    FleetTokenIssued,
+    FleetIdentityRotated,
+    FleetSnapshotExported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
