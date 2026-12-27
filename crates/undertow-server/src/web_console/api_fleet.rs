@@ -47,6 +47,43 @@ pub struct EnrollTokenReq {
     pub connect_addr: String,
     #[serde(default)]
     pub listener_id: Option<String>,
+    #[serde(default)]
+    pub tls_enable: Option<bool>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub ws_path: Option<String>,
+}
+
+fn validate_optional_host_domain(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.len() > 253
+        || s.bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'"' | b'\''))
+    {
+        return Err(ApiError::bad_request(
+            "CDN 绑定域名（Host / SNI）格式无效，请填写纯域名（如 edge.example.com），不要包含空格、斜杠或协议前缀。",
+        ));
+    }
+    Ok(Some(s.to_string()))
+}
+
+fn validate_optional_ws_path(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !s.starts_with('/')
+        || s.len() > 256
+        || s.bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'"' | b'\''))
+    {
+        return Err(ApiError::bad_request(
+            "WebSocket 路径必须以 / 开头且不能包含空格或控制字符（如 /api/v1/stream）。",
+        ));
+    }
+    Ok(Some(s.to_string()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,7 +147,19 @@ pub async fn post_issue_enroll_token(
         None => None,
     };
 
-    let (up_wire, tls_enable, ws_path_opt, domain_opt, default_addr) =
+    let connect_trimmed = req.connect_addr.trim();
+    if connect_trimmed
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'"' | b'\''))
+    {
+        return Err(ApiError::bad_request(
+            "节点连接地址不能包含空格或控制字符，请填写 host:port。",
+        ));
+    }
+    let req_domain = validate_optional_host_domain(req.domain.as_deref())?;
+    let req_ws_path = validate_optional_ws_path(req.ws_path.as_deref())?;
+
+    let (up_wire, mut tls_enable, mut ws_path_opt, mut domain_opt, default_addr) =
         if let Some(l) = selected_listener {
             let up = match l.protocol.as_str() {
                 "quic" => "quic",
@@ -126,18 +175,36 @@ pub async fn post_issue_enroll_token(
                 Some(l.local_addr),
             )
         } else {
-            let up = match req.scene.trim().to_ascii_lowercase().as_str() {
+            let scene_norm = req.scene.trim().to_ascii_lowercase();
+            let up = match scene_norm.as_str() {
                 "quic" => "quic",
-                "wss" => "ws",
-                "ws" => "ws",
+                "wss" | "ws" => "ws",
+                "http" | "https" => "http",
                 _ => "raw",
             };
-            let tls = matches!(req.scene.trim().to_ascii_lowercase().as_str(), "wss" | "quic")
-                || summary.tls_enable;
+            let tls = match scene_norm.as_str() {
+                "wss" | "quic" | "https" | "raw_tls" => true,
+                "ws" | "raw" | "http" => false,
+                _ => summary.tls_enable,
+            };
             (up, tls, None, None, summary.listen_addr.clone())
         };
+    if let Some(explicit_tls) = req.tls_enable {
+        tls_enable = if up_wire == "quic" { true } else { explicit_tls };
+    }
+    if let Some(d) = req_domain {
+        domain_opt = Some(d);
+    }
+    if let Some(wp) = req_ws_path {
+        ws_path_opt = Some(wp);
+    }
+    if up_wire == "ws" && ws_path_opt.is_none() {
+        ws_path_opt = Some("/api/v1/stream".to_string());
+    }
     let mut net_extra = String::new();
-    if tls_enable {
+    if up_wire == "ws" {
+        net_extra.push_str(&format!("tls_enable = {}\n", tls_enable));
+    } else if tls_enable {
         net_extra.push_str("tls_enable = true\n");
     }
     if let Some(wp) = ws_path_opt {
@@ -146,8 +213,8 @@ pub async fn post_issue_enroll_token(
     if let Some(d) = domain_opt {
         net_extra.push_str(&format!("domain = {:?}\n", d));
     }
-    let connect_target = if !req.connect_addr.trim().is_empty() {
-        req.connect_addr.trim().to_string()
+    let connect_target = if !connect_trimmed.is_empty() {
+        connect_trimmed.to_string()
     } else {
         default_addr.unwrap_or_else(|| "<SERVER_HOST:PORT>".to_string())
     };

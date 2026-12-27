@@ -972,36 +972,82 @@
       title = m.result ? '节点接入包已就绪' : '添加节点';
       const listeners = (st.snapshot && st.snapshot.listeners) || [];
       if (!m.result) {
-        const picked = listeners.find((l) => l.id === m.listenerId);
-        const manualMode = !listeners.length || m.listenerId === '__manual__';
-        const defaultAddr = m.addrDraft !== undefined
-          ? m.addrDraft
-          : smartConnectAddr((picked && picked.local_addr) || (listeners[0] && listeners[0].local_addr) || '');
-        const isLoopAddr = /^(?:127\.|localhost:|\[::1\]:)/i.test(defaultAddr.trim());
+        const isCdn = m.mode === 'cdn';
         const ttlVal = String(m.ttl !== undefined ? m.ttl : '600');
-        body = `<div class="notice">系统自动签发一次性接入令牌并生成默认开启断线重连的 <code>node.toml</code>，节点启动后自动上线。</div>
-          ${listeners.length ? `<div class="field"><label for="ob-listener">接入端口（自动匹配对应协议）</label>
-            <select id="ob-listener" class="select">
-              ${listeners.map((l) => `<option value="${esc(l.id)}" ${m.listenerId === l.id ? 'selected' : ''}>${esc(l.name)} · ${esc(l.local_addr)} (${esc(l.protocol.toUpperCase())})</option>`).join('')}
-              <option value="__manual__" ${m.listenerId === '__manual__' ? 'selected' : ''}>手动指定协议与地址…</option>
-            </select>
-          </div>` : ''}
-          ${manualMode ? `<div class="field"><label for="ob-scene">传输协议</label>
-            <select id="ob-scene" class="select">
-              <option value="raw" ${m.scene === 'raw' ? 'selected' : ''}>raw（内网高速直连）</option>
-              <option value="wss" ${m.scene === 'wss' ? 'selected' : ''}>wss（过反代 / CDN / 防火墙）</option>
-              <option value="quic" ${m.scene === 'quic' ? 'selected' : ''}>quic（弱网 / 跨公网低延迟）</option>
-            </select>
-          </div>` : ''}
-          <div class="field"><label for="ob-addr">节点连接地址 (公网或内网 host:port)</label><input id="ob-addr" class="input mono" value="${esc(defaultAddr)}" placeholder="例如 1.2.3.4:9000"></div>
-          ${isLoopAddr ? `<div class="notice warn">当前地址为本机回环（<code>127.0.0.1</code>），仅限本机测试；若节点部署在远程机器，请改为控制端的公网或内网可达 IP。</div>` : ''}
-          <div class="field"><label for="ob-ttl">一次性令牌有效期</label>
-            <select id="ob-ttl" class="select">
-              <option value="600" ${ttlVal === '600' ? 'selected' : ''}>10 分钟（推荐）</option>
-              <option value="3600" ${ttlVal === '3600' ? 'selected' : ''}>1 小时</option>
-              <option value="86400" ${ttlVal === '86400' ? 'selected' : ''}>24 小时</option>
-            </select>
-          </div>`;
+        if (isCdn) {
+          const cdnProto = m.cdnProto === 'wss' ? 'wss' : 'ws';
+          const wsListeners = listeners.filter((l) => l.protocol === 'ws' || l.protocol === 'wss');
+          const defWs = wsListeners[0] || null;
+          const cdnAddr = m.cdnAddrDraft !== undefined ? m.cdnAddrDraft : '';
+          const cdnDomain = m.domainDraft !== undefined ? m.domainDraft : ((defWs && defWs.domain) || '');
+          const cdnWsPath = m.wsPathDraft !== undefined ? m.wsPathDraft : ((defWs && defWs.ws_path) || '/api/v1/stream');
+          const addrPh = cdnProto === 'wss'
+            ? '例如 122.228.223.14:443 或 edge.example.com:443'
+            : '例如 122.228.223.14:80 或 xxx.w.kunlunpi.com:80';
+          body = `<div class="seg" data-seg="ob-mode">
+              <button data-act="ob-mode:direct" aria-pressed="false">直连控制端</button>
+              <button data-act="ob-mode:cdn" aria-pressed="true">经 CDN / 反代接入</button>
+            </div>
+            ${!wsListeners.length ? `<div class="notice warn">控制端当前尚未开启 <code>ws</code> / <code>wss</code> 监听，建议先在「网络拓扑 → + 新增监听端口」开启源站 WebSocket 入口。</div>` : ''}
+            <div class="field">
+              <label>CDN 入口协议</label>
+              <div class="seg" data-seg="ob-cdn-proto">
+                <button data-act="ob-cdn-proto:ws" aria-pressed="${cdnProto === 'ws'}">WS · 80 端口（无需 CDN 证书）</button>
+                <button data-act="ob-cdn-proto:wss" aria-pressed="${cdnProto === 'wss'}">WSS · 443 端口（需 CDN 证书）</button>
+              </div>
+              <p class="xs">${cdnProto === 'ws' ? '内层自带 V3 证书 + Hop AEAD + E2E 全程加密，源站可保持 443 HTTPS 回源。' : '外层叠加标准 TLS 1.3，连首个握手请求头一并隐藏，需在 CDN 侧配置该域名 HTTPS 证书。'}</p>
+            </div>
+            <div class="field"><label for="ob-addr">CDN 边缘节点地址 (边缘 IP:端口 或 CNAME:端口)</label><input id="ob-addr" class="input mono" value="${esc(cdnAddr)}" placeholder="${addrPh}"></div>
+            <div class="field"><label for="ob-domain">CDN 绑定域名 (Host / SNI)</label><input id="ob-domain" class="input mono" value="${esc(cdnDomain)}" placeholder="例如 edge.example.com"><span class="xs">节点直接连向上方边缘 IP，握手时自动携带此域名作为 Host 头（及 SNI），无需改动公网 DNS。</span></div>
+            <div class="field"><label for="ob-ttl">一次性令牌有效期</label>
+              <select id="ob-ttl" class="select">
+                <option value="600" ${ttlVal === '600' ? 'selected' : ''}>10 分钟（推荐）</option>
+                <option value="3600" ${ttlVal === '3600' ? 'selected' : ''}>1 小时</option>
+                <option value="86400" ${ttlVal === '86400' ? 'selected' : ''}>24 小时</option>
+              </select>
+            </div>
+            <details class="details-box" ${m.wsPathDraft && m.wsPathDraft !== '/api/v1/stream' ? 'open' : ''}>
+              <summary>高级选项（WebSocket 路径，默认自动匹配 ${esc(cdnWsPath)}）</summary>
+              <div class="details-body">
+                <div class="field"><label for="ob-wspath">WebSocket 路径</label><input id="ob-wspath" class="input mono" value="${esc(cdnWsPath)}" placeholder="/api/v1/stream"></div>
+              </div>
+            </details>`;
+        } else {
+          const picked = listeners.find((l) => l.id === m.listenerId);
+          const manualMode = !listeners.length || m.listenerId === '__manual__';
+          const defaultAddr = m.addrDraft !== undefined
+            ? m.addrDraft
+            : smartConnectAddr((picked && picked.local_addr) || (listeners[0] && listeners[0].local_addr) || '');
+          const isLoopAddr = /^(?:127\.|localhost:|\[::1\]:)/i.test(defaultAddr.trim());
+          body = `<div class="seg" data-seg="ob-mode">
+              <button data-act="ob-mode:direct" aria-pressed="true">直连控制端</button>
+              <button data-act="ob-mode:cdn" aria-pressed="false">经 CDN / 反代接入</button>
+            </div>
+            <div class="notice">系统自动签发一次性接入令牌并生成默认开启断线重连的 <code>node.toml</code>，节点启动后自动上线。</div>
+            ${listeners.length ? `<div class="field"><label for="ob-listener">接入端口（自动匹配对应协议）</label>
+              <select id="ob-listener" class="select">
+                ${listeners.map((l) => `<option value="${esc(l.id)}" ${m.listenerId === l.id ? 'selected' : ''}>${esc(l.name)} · ${esc(l.local_addr)} (${esc(l.protocol.toUpperCase())})</option>`).join('')}
+                <option value="__manual__" ${m.listenerId === '__manual__' ? 'selected' : ''}>手动指定协议与地址…</option>
+              </select>
+            </div>` : ''}
+            ${manualMode ? `<div class="field"><label for="ob-scene">传输协议</label>
+              <select id="ob-scene" class="select">
+                <option value="raw" ${m.scene === 'raw' ? 'selected' : ''}>raw（内网高速直连）</option>
+                <option value="ws" ${m.scene === 'ws' ? 'selected' : ''}>ws（WebSocket · 80 / 反代内网）</option>
+                <option value="wss" ${m.scene === 'wss' ? 'selected' : ''}>wss（WebSocket + TLS 1.3）</option>
+                <option value="quic" ${m.scene === 'quic' ? 'selected' : ''}>quic（弱网 / 跨公网低延迟）</option>
+              </select>
+            </div>` : ''}
+            <div class="field"><label for="ob-addr">节点连接地址 (公网或内网 host:port)</label><input id="ob-addr" class="input mono" value="${esc(defaultAddr)}" placeholder="例如 1.2.3.4:9000"></div>
+            ${isLoopAddr ? `<div class="notice warn">当前地址为本机回环（<code>127.0.0.1</code>），仅限本机测试；若节点部署在远程机器，请改为控制端的公网或内网可达 IP。</div>` : ''}
+            <div class="field"><label for="ob-ttl">一次性令牌有效期</label>
+              <select id="ob-ttl" class="select">
+                <option value="600" ${ttlVal === '600' ? 'selected' : ''}>10 分钟（推荐）</option>
+                <option value="3600" ${ttlVal === '3600' ? 'selected' : ''}>1 小时</option>
+                <option value="86400" ${ttlVal === '86400' ? 'selected' : ''}>24 小时</option>
+              </select>
+            </div>`;
+        }
         foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="ob-issue" ${busyAttr}>生成配置与令牌</button>`;
       } else {
         const r = m.result;
@@ -2142,7 +2188,12 @@
     } else if (el.id === 'cas-user' && st.modal.type === 'cascade') {
       st.modal.sshUser = el.value;
     } else if (el.id === 'ob-addr' && st.modal.type === 'onboard') {
-      st.modal.addrDraft = el.value;
+      if (st.modal.mode === 'cdn') st.modal.cdnAddrDraft = el.value;
+      else st.modal.addrDraft = el.value;
+    } else if (el.id === 'ob-domain' && st.modal.type === 'onboard') {
+      st.modal.domainDraft = el.value;
+    } else if (el.id === 'ob-wspath' && st.modal.type === 'onboard') {
+      st.modal.wsPathDraft = el.value;
     } else if (el.id === 'ic-pub' && st.modal.type === 'issue_cert') {
       st.modal.pubDraft = el.value;
     } else if (el.id === 'rg-uuid' && st.modal.type === 'restore_grant') {
@@ -2709,8 +2760,8 @@
     const modalActions = new Set([
       'sk-portmode', 'sk-submit', 'mm-portmode', 'mm-kind', 'mm-submit',
       'cas-mode', 'cas-submit', 'ls-scope', 'ls-submit', 'dl-submit',
-      'acl-submit', 'ic-submit', 'ob-issue', 'rev-confirm', 'shutdown-confirm',
-      'rg-submit', 'sn-preview', 'sn-import'
+      'acl-submit', 'ic-submit', 'ob-mode', 'ob-cdn-proto', 'ob-issue',
+      'rev-confirm', 'shutdown-confirm', 'rg-submit', 'sn-preview', 'sn-import'
     ]);
     if (modalActions.has(k) && !st.modal) return;
     if (k === 'term' && !st.terminal) return;
@@ -3128,26 +3179,87 @@
       }
       else if (k === 'open-onboard') {
         const listeners = (st.snapshot && st.snapshot.listeners) || [];
-        openModal({ type: 'onboard', result: null, listenerId: listeners[0] ? listeners[0].id : '__manual__', scene: 'raw', ttl: '600' });
+        openModal({ type: 'onboard', mode: 'direct', cdnProto: 'ws', result: null, listenerId: listeners[0] ? listeners[0].id : '__manual__', scene: 'raw', ttl: '600' });
+      }
+      else if (k === 'ob-mode') {
+        if (st.modal.mode === v) return;
+        captureSegRect('ob-mode');
+        if ($('#ob-ttl')) st.modal.ttl = $('#ob-ttl').value;
+        if (st.modal.mode === 'cdn') {
+          if ($('#ob-addr')) st.modal.cdnAddrDraft = $('#ob-addr').value;
+          if ($('#ob-domain')) st.modal.domainDraft = $('#ob-domain').value;
+          if ($('#ob-wspath')) st.modal.wsPathDraft = $('#ob-wspath').value;
+        } else {
+          if ($('#ob-addr')) st.modal.addrDraft = $('#ob-addr').value;
+        }
+        st.modal.mode = v === 'cdn' ? 'cdn' : 'direct';
+        renderModalLayer({ animateBody: true, segKey: 'ob-mode', focusSel: '[data-act="ob-mode:' + st.modal.mode + '"]' });
+      }
+      else if (k === 'ob-cdn-proto') {
+        const nextProto = v === 'wss' ? 'wss' : 'ws';
+        if (st.modal.cdnProto === nextProto) return;
+        captureSegRect('ob-cdn-proto');
+        if ($('#ob-ttl')) st.modal.ttl = $('#ob-ttl').value;
+        if ($('#ob-domain')) st.modal.domainDraft = $('#ob-domain').value;
+        if ($('#ob-wspath')) st.modal.wsPathDraft = $('#ob-wspath').value;
+        if ($('#ob-addr')) {
+          const cur = $('#ob-addr').value.trim();
+          if (nextProto === 'wss' && cur.endsWith(':80')) st.modal.cdnAddrDraft = cur.slice(0, -3) + ':443';
+          else if (nextProto === 'ws' && cur.endsWith(':443')) st.modal.cdnAddrDraft = cur.slice(0, -4) + ':80';
+          else st.modal.cdnAddrDraft = cur;
+        }
+        st.modal.cdnProto = nextProto;
+        renderModalLayer({ animateBody: false, segKey: 'ob-cdn-proto', focusSel: '[data-act="ob-cdn-proto:' + nextProto + '"]' });
       }
       else if (k === 'ob-issue') {
+        const mRef = st.modal;
+        const isCdn = mRef.mode === 'cdn';
         const addrEl = $('#ob-addr');
         const addrVal = (addrEl && addrEl.value.trim()) || '';
-        if (!addrVal) { shakeEl(addrEl); toast('请填写节点连接地址 (host:port)'); return; }
-        const mRef = st.modal;
+        if (!addrVal) {
+          shakeEl(addrEl);
+          toast(isCdn ? '请填写 CDN 边缘节点地址 (边缘 IP:端口 或 CNAME:端口)' : '请填写节点连接地址 (host:port)');
+          return;
+        }
+        let domainVal = null;
+        let wsPathVal = null;
+        if (isCdn) {
+          const domEl = $('#ob-domain');
+          domainVal = (domEl && domEl.value.trim()) || '';
+          if (!domainVal) {
+            shakeEl(domEl);
+            toast('请填写 CDN 绑定域名（作为 Host / SNI）');
+            return;
+          }
+          const wpEl = $('#ob-wspath');
+          const wpRaw = (wpEl && wpEl.value.trim()) || (mRef.wsPathDraft && mRef.wsPathDraft.trim()) || '';
+          if (wpRaw) wsPathVal = wpRaw;
+        }
         mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
-          const lidRaw = ($('#ob-listener') && $('#ob-listener').value) || '';
-          const lid = lidRaw && lidRaw !== '__manual__' ? lidRaw : null;
+          const payload = isCdn
+            ? {
+                listener_id: null,
+                scene: mRef.cdnProto === 'wss' ? 'wss' : 'ws',
+                tls_enable: mRef.cdnProto === 'wss',
+                connect_addr: addrVal,
+                domain: domainVal,
+                ws_path: wsPathVal,
+                ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
+              }
+            : {
+                listener_id: (() => {
+                  const lidRaw = ($('#ob-listener') && $('#ob-listener').value) || '';
+                  return lidRaw && lidRaw !== '__manual__' ? lidRaw : null;
+                })(),
+                scene: ($('#ob-scene') && $('#ob-scene').value) || 'raw',
+                connect_addr: addrVal,
+                ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
+              };
           const res = await apiFetch('/api/v1/fleet/enroll-token', {
             method: 'POST',
-            json: {
-              listener_id: lid,
-              scene: ($('#ob-scene') && $('#ob-scene').value) || 'raw',
-              connect_addr: addrVal,
-              ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
-            }
+            json: payload
           });
           if (seq === modalReqSeq && st.modal === mRef) {
             mRef.result = res;

@@ -532,6 +532,53 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     .await;
     assert_eq!(st2, 404, "one-time delivery must be consumed after first download");
 
+    // 4b) CDN onboarding: edge IP + bound Host domain + ws:80 (tls_enable=false) & invalid domain/path rejection!
+    let (st, _, cdn_eb) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/enroll-token",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"ttl_secs":300,"scene":"ws","tls_enable":false,"connect_addr":"122.228.223.14:80","domain":"edge.example.com","ws_path":"/api/v1/stream"}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "cdn enroll-token issue failed: {cdn_eb}");
+    let cdn_ev: Value = serde_json::from_str(&cdn_eb).unwrap();
+    let cdn_cfg_dlv = cdn_ev["config_delivery_id"].as_str().unwrap();
+    let (st_cdn_dl, _, cdn_cfg_txt) = http_req(
+        port,
+        "GET",
+        &format!("/api/v1/deliveries/{cdn_cfg_dlv}"),
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_cdn_dl, 200);
+    assert!(cdn_cfg_txt.contains("connect = \"122.228.223.14:80\""), "cdn node.toml connect: {cdn_cfg_txt}");
+    assert!(cdn_cfg_txt.contains("up = \"ws\""), "cdn node.toml up: {cdn_cfg_txt}");
+    assert!(cdn_cfg_txt.contains("tls_enable = false"), "cdn node.toml tls_enable=false: {cdn_cfg_txt}");
+    assert!(cdn_cfg_txt.contains("domain = \"edge.example.com\""), "cdn node.toml domain: {cdn_cfg_txt}");
+    assert!(cdn_cfg_txt.contains("ws_path = \"/api/v1/stream\""), "cdn node.toml ws_path: {cdn_cfg_txt}");
+
+    let (st_bad_dom, _, _) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/enroll-token",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"ttl_secs":300,"scene":"ws","connect_addr":"122.228.223.14:80","domain":"https://bad/host"}"#,
+    )
+    .await;
+    assert_eq!(st_bad_dom, 400, "invalid CDN domain must be rejected with 400");
+
+    let (st_bad_wp, _, _) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/enroll-token",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"ttl_secs":300,"scene":"ws","connect_addr":"122.228.223.14:80","domain":"edge.example.com","ws_path":"no-leading-slash"}"#,
+    )
+    .await;
+    assert_eq!(st_bad_wp, 400, "ws_path without leading / must be rejected with 400");
+
     // 5) Role-scoped audit visibility: viewer summary_only, operator self, admin global.
     let (st, _, av) = http_req(port, "GET", "/api/v1/audit", &[("Cookie", &view_ck)], &[]).await;
     assert_eq!(st, 200);
