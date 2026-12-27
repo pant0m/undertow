@@ -631,11 +631,17 @@ mod tests {
         assert!(b.uninstall_windows.contains("-LiteralPath"));
         assert!(b.uninstall_windows.contains(".undertow-managed"));
         assert!(b.uninstall_windows.contains("ReparsePoint"));
-        // Windows install verifies ACL inheritance & explicit SIDs on both dir and secret files
+        // Windows install verifies ACL inheritance & explicit SIDs on both dir and secret files,
+        // avoids PowerShell `$curSid:$suf` drive/scope ambiguity, and matches ScheduledTask strictly.
         assert!(b.windows_daemon.contains("icacls $p /inheritance:r"));
         assert!(b.windows_daemon.contains("Get-Acl -LiteralPath $p"));
         assert!(b.windows_daemon.contains("AreAccessRulesProtected"));
         assert!(b.windows_daemon.contains(".undertow-managed"));
+        assert!(!b.windows_daemon.contains("$curSid:$suf"));
+        assert!(!b.windows_service.contains("$curSid:$suf"));
+        assert!(!b.windows_daemon.contains("-like"));
+        assert!(!b.uninstall_windows.contains("-like"));
+        assert!(b.windows_daemon.contains("GetRandomFileName()"));
         assert!(b.windows_service.contains("Register-ScheduledTask"));
     }
 

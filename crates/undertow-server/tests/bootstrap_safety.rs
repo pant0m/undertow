@@ -312,6 +312,67 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
     );
     assert!(!inst_b.exists(), "clean managed dir should be removed once empty");
 
+    // 8. Unreadable (chmod 0111) non-empty directory MUST fail BEFORE chmod or marker write (P0-2a)!
+    let unreadable = sandbox.path.join("unreadable-dir");
+    fs::create_dir_all(&unreadable).unwrap();
+    fs::write(unreadable.join("secret.txt"), "hidden-file").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o111)).unwrap();
+    let out_unr = run_sh(install_cmd, &home, &unreadable, Some(&fake_bin));
+    // Restore permissions briefly to inspect, then verify original mode was NOT changed to 0700!
+    let mode_after_unr = fs::metadata(&unreadable).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!out_unr.status.success(), "install must fail on unreadable dir (0111)");
+    assert_eq!(mode_after_unr, 0o111, "unreadable dir mode must NOT be altered to 0700");
+    assert_eq!(fs::read_to_string(unreadable.join("secret.txt")).unwrap(), "hidden-file");
+    assert!(!unreadable.join(".undertow-managed").exists());
+
+    // 9. Parent-component symlink path (`alias_parent/child`) MUST be refused by BOTH install and
+    //    uninstall even if target is a real managed directory (P0-1a)!
+    let inst_c = sandbox.path.join("real-parent").join("inst-c");
+    let out_c = run_sh(install_cmd, &home, &inst_c, Some(&fake_bin));
+    assert!(out_c.status.success(), "install C failed");
+    let alias_parent = sandbox.path.join("alias-parent");
+    symlink(sandbox.path.join("real-parent"), &alias_parent).unwrap();
+    let aliased_c = alias_parent.join("inst-c");
+    assert!(!run_sh(install_cmd, &home, &aliased_c, Some(&fake_bin)).status.success());
+    assert!(!run_sh(uninstall_cmd, &home, &aliased_c, Some(&fake_bin)).status.success());
+    assert!(inst_c.join(".undertow-managed").is_file(), "aliased uninstall must not touch real instance");
+
+    // 10. Pre-existing `.ut-extract` directory inside a managed dir MUST be preserved on reinstall (P0-2b)!
+    let pre_ex = inst_c.join(".ut-extract");
+    fs::create_dir_all(&pre_ex).unwrap();
+    fs::write(pre_ex.join("keep.txt"), "user-data-in-ut-extract").unwrap();
+    let out_re = run_sh(install_cmd, &home, &inst_c, Some(&fake_bin));
+    assert!(out_re.status.success(), "reinstall C failed");
+    assert_eq!(
+        fs::read_to_string(pre_ex.join("keep.txt")).unwrap(),
+        "user-data-in-ut-extract",
+        "pre-existing .ut-extract must never be recursively wiped"
+    );
+
+    // 11. Partial uninstall failure (manifest entry `node.log` is a directory) MUST fail non-zero
+    //     AND preserve `.undertow-managed` so a retry succeeds after user resolves the conflict (P0-1c)!
+    let bad_log_dir = inst_c.join("node.log");
+    fs::create_dir_all(&bad_log_dir).unwrap();
+    fs::write(bad_log_dir.join("nested.txt"), "keep").unwrap();
+    let out_part = run_sh(uninstall_cmd, &home, &inst_c, Some(&fake_bin));
+    assert!(!out_part.status.success(), "uninstall must fail when manifest item is non-regular");
+    assert!(
+        inst_c.join(".undertow-managed").is_file(),
+        "marker must be preserved on partial failure so retry is allowed"
+    );
+    assert!(bad_log_dir.join("nested.txt").is_file());
+    // Remove conflicting dir -> retry uninstall MUST now succeed (preserving `.ut-extract`)!
+    fs::remove_dir_all(&bad_log_dir).unwrap();
+    let out_retry = run_sh(uninstall_cmd, &home, &inst_c, Some(&fake_bin));
+    assert!(
+        out_retry.status.success(),
+        "uninstall retry failed: stderr={}",
+        String::from_utf8_lossy(&out_retry.stderr)
+    );
+    assert!(!inst_c.join(".undertow-managed").exists());
+    assert_eq!(fs::read_to_string(pre_ex.join("keep.txt")).unwrap(), "user-data-in-ut-extract");
+
     drop(handle);
     ctrl.shutdown();
 }

@@ -1,20 +1,47 @@
 //! Hardened Windows PowerShell (5.1 + 7+) bootstrap install and safe uninstall script builders.
 //!
 //! Security invariants enforced on every invocation:
-//! - Rejects empty, root, system, profile, and reparse-point directories BEFORE any ACL or write.
+//! - Rejects empty, upward-traversal (`..`/`.`), root, system, profile, and ancestor/leaf
+//!   reparse-point directories BEFORE any ACL or write.
 //! - Refuses to modify or `icacls` any pre-existing non-empty directory that lacks the
 //!   `.undertow-managed` ownership marker (or, for offline bundles, solely `node.id`).
-//! - Deletes pre-existing secret files (after reparse-point check) before writing, locks each
-//!   secret file with explicit SID-only `icacls /inheritance:r`, and verifies `Get-Acl` SIDs.
-//! - Uninstall operates on a single target directory only, uses `-LiteralPath` throughout,
-//!   never runs `Remove-Item -Recurse`, deletes only known manifest files, preserves unknown
-//!   user files, and reports residual failures with non-zero exit status.
+//! - Uses exclusively created unique temporary file/directory names via `GetRandomFileName()`
+//!   and NEVER removes pre-existing `.ut-extract` directories.
+//! - Uses unambiguous PowerShell string concatenation (`'*' + $curSid + ':' + $suf`, never
+//!   `"$curSid:$suf"` scope-prefix ambiguity) and verifies final `Get-Acl` SIDs on every secret.
+//! - Uninstall operates on a single target directory only, checks exact ScheduledTask argument
+//!   equality (never `-like` wildcards), uses `-LiteralPath` throughout, never invokes
+//!   `Remove-Item -Recurse`, deletes `.undertow-managed` LAST (only after all other removals
+//!   succeed), preserves unknown files, and reports residual failures with non-zero exit status.
 
 use std::collections::HashMap;
 
 use crate::services::node_bins::NodeBinEntry;
 
 use super::scripts::ServerHttpTarget;
+
+/// Shared PowerShell snippet that validates `$D` has no relative segments (`..`/`.`), resolves
+/// canonical path without drive-relative `C:` pitfall, rejects dangerous roots/system/profile
+/// directories, and walks ALL existing ancestor directories rejecting any `ReparsePoint`.
+fn windows_validate_dir_path_block() -> &'static str {
+    "if ([string]::IsNullOrWhiteSpace($D)) { throw 'Refusing empty UNDERTOW_DIR' }; \
+     if ($D -match '(^|[\\\\/])\\.\\.?($|[\\\\/])') { throw \"Refusing relative path segment in UNDERTOW_DIR: $D\" }; \
+     $norm = { param($x) $f = [IO.Path]::GetFullPath($x); $r = [IO.Path]::GetPathRoot($f); if ($f.Equals($r, [StringComparison]::OrdinalIgnoreCase)) { $r } else { $f.TrimEnd('\\','/') } }; \
+     $D = & $norm $D; \
+     $root = [IO.Path]::GetPathRoot($D); \
+     $bad = @($root,$env:USERPROFILE,$env:LOCALAPPDATA,$env:APPDATA,$env:ProgramData,$env:SystemRoot,$env:ProgramFiles,${env:ProgramFiles(x86)},$env:TEMP,$env:TMP) | Where-Object { $_ } | ForEach-Object { & $norm $_ }; \
+     if ($bad -contains $D) { throw \"Refusing unsafe UNDERTOW_DIR: $D\" }; \
+     $cur = $D; \
+     while ($cur -and (-not $cur.Equals($root, [StringComparison]::OrdinalIgnoreCase))) { \
+       if (Test-Path -LiteralPath $cur) { \
+         $ci = Get-Item -LiteralPath $cur -Force; \
+         if (($ci.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw \"Refusing reparse point in path: $cur\" }; \
+       }; \
+       $parent = [IO.Path]::GetDirectoryName($cur); \
+       if (-not $parent -or $parent.Equals($cur, [StringComparison]::OrdinalIgnoreCase)) { break }; \
+       $cur = $parent; \
+     }"
+}
 
 /// Compact 1-line Windows PowerShell (5.1 + 7+) installer with version-aware TLS handling,
 /// `curl.exe --resolve` SNI support on HTTPS CDN IP edges, and exact raw-byte SHA-256 check.
@@ -94,11 +121,7 @@ pub(super) fn build_hosted_windows_script(
         ""
     };
     let bin_block = if let Some(entry) = catalog.get("windows-amd64") {
-        let tmp_name = if entry.is_archive {
-            ".undertow-node.dl.zip"
-        } else {
-            ".undertow-node.dl"
-        };
+        let tmp_suffix = if entry.is_archive { ".zip" } else { ".dl" };
         let skip_check = if entry.is_archive {
             "$false"
         } else {
@@ -125,13 +148,13 @@ pub(super) fn build_hosted_windows_script(
             )
         };
         let install_stmt = if entry.is_archive {
-            "$exDir = Join-Path $D '.ut-extract'; \
-             if (Test-Path -LiteralPath $exDir) { Remove-Item -LiteralPath $exDir -Recurse -Force }; \
+            "$exDir = Join-Path $D ('.ut-ex-' + [IO.Path]::GetRandomFileName()); \
+             if (Test-Path -LiteralPath $exDir) { throw ('Temp extract path unexpectedly exists: ' + $exDir) }; \
              [IO.Directory]::CreateDirectory($exDir) | Out-Null; \
              try { \
                Expand-Archive -LiteralPath $tmp -DestinationPath $exDir -Force; \
                $exBin = Join-Path $exDir 'undertow-node.exe'; \
-               if (-not (Test-Path -LiteralPath $exBin -PathType Leaf)) { throw 'Archive missing undertow-node.exe' }; \
+               if (-not (Test-Path -LiteralPath $exBin -PathType Leaf) -or (((Get-Item -LiteralPath $exBin -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw 'Archive missing regular undertow-node.exe' }; \
                Move-Item -LiteralPath $exBin -Destination $B -Force; \
              } finally { Remove-Item -LiteralPath $exDir -Recurse -Force -EA SilentlyContinue }"
         } else {
@@ -140,9 +163,10 @@ pub(super) fn build_hosted_windows_script(
         format!(
             "$exp = '{}'\n\
              $B = Join-Path $D 'undertow-node.exe'\n\
-             if ((Test-Path -LiteralPath $B) -and (((Get-Item -LiteralPath $B -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {{ throw \"Refusing reparse point $B\" }}\n\
+             if (Test-Path -LiteralPath $B) {{ $bi = Get-Item -LiteralPath $B -Force; if ($bi.PSIsContainer -or (($bi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {{ throw \"Refusing unsafe binary path $B\" }} }}\n\
              if (-not {skip_check}) {{\n\
-               $tmp = Join-Path $D '{tmp_name}'\n\
+               $tmp = Join-Path $D ('.ut-dl-' + [IO.Path]::GetRandomFileName() + '{tmp_suffix}')\n\
+               if (Test-Path -LiteralPath $tmp) {{ throw ('Temp download path unexpectedly exists: ' + $tmp) }}\n\
                try {{\n\
                  {dl_stmt}\n\
                  if ((Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash.ToLower() -ne $exp) {{ throw 'Binary SHA-256 verification failed' }}\n\
@@ -204,7 +228,7 @@ pub(super) fn build_windows_script(
          {bundle_guard}\
          $B = $null; \
          $locBin = Join-Path $D 'undertow-node.exe'; \
-         if ((Test-Path -LiteralPath $locBin -PathType Leaf) -and (((Get-Item -LiteralPath $locBin -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) {{ $B = $locBin }} \
+         if (Test-Path -LiteralPath $locBin) {{ $bi = Get-Item -LiteralPath $locBin -Force; if ($bi.PSIsContainer -or (($bi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {{ throw \"Refusing unsafe binary path $locBin\" }}; $B = $locBin }} \
          elseif (Get-Command undertow-node.exe -EA SilentlyContinue) {{ $B = (Get-Command undertow-node.exe).Source }} \
          elseif (Test-Path -LiteralPath '.\\undertow-node.exe' -PathType Leaf) {{ $B = (Resolve-Path -LiteralPath '.\\undertow-node.exe').Path }}; \
          if (-not $B) {{ \
@@ -212,17 +236,19 @@ pub(super) fn build_windows_script(
            if (-not $U) {{ throw \"Config written to $D. Place undertow-node.exe there or set `$env:UNDERTOW_BIN_URL='https://...' and re-run.\" }}; \
            $dl = if ($U -match '\\.(zip|exe)$') {{ $U }} else {{ $U.TrimEnd('/') + '/undertow-client-x86_64-pc-windows-msvc.zip' }}; \
            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; \
-           $tmp = Join-Path $D $(if ($dl -match '\\.zip$') {{ '.undertow-node.dl.zip' }} else {{ '.undertow-node.dl' }}); \
+           $tmpSuf = if ($dl -match '\\.zip$') {{ '.zip' }} else {{ '.dl' }}; \
+           $tmp = Join-Path $D ('.ut-dl-' + [IO.Path]::GetRandomFileName() + $tmpSuf); \
+           if (Test-Path -LiteralPath $tmp) {{ throw ('Temp download path unexpectedly exists: ' + $tmp) }}; \
            try {{ \
              Invoke-WebRequest -UseBasicParsing -Uri $dl -OutFile $tmp; \
              if ($dl -match '\\.zip$') {{ \
-               $exDir = Join-Path $D '.ut-extract'; \
-               if (Test-Path -LiteralPath $exDir) {{ Remove-Item -LiteralPath $exDir -Recurse -Force }}; \
+               $exDir = Join-Path $D ('.ut-ex-' + [IO.Path]::GetRandomFileName()); \
+               if (Test-Path -LiteralPath $exDir) {{ throw ('Temp extract path unexpectedly exists: ' + $exDir) }}; \
                [IO.Directory]::CreateDirectory($exDir) | Out-Null; \
                try {{ \
                  Expand-Archive -LiteralPath $tmp -DestinationPath $exDir -Force; \
                  $exBin = Join-Path $exDir 'undertow-node.exe'; \
-                 if (-not (Test-Path -LiteralPath $exBin -PathType Leaf)) {{ throw 'Archive missing undertow-node.exe' }}; \
+                 if (-not (Test-Path -LiteralPath $exBin -PathType Leaf) -or (((Get-Item -LiteralPath $exBin -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {{ throw 'Archive missing regular undertow-node.exe' }}; \
                  Move-Item -LiteralPath $exBin -Destination $locBin -Force; \
                }} finally {{ Remove-Item -LiteralPath $exDir -Recurse -Force -EA SilentlyContinue }}; \
              }} else {{ Move-Item -LiteralPath $tmp -Destination $locBin -Force }}; \
@@ -235,36 +261,33 @@ pub(super) fn build_windows_script(
     )
 }
 
-/// Validates target directory ownership/emptiness BEFORE any `icacls` or file write, locks `$D`,
-/// writes `.undertow-managed`, and defines `$lockAndVerify`, `$writeSecret`, and `$stopInst`.
+/// Validates target directory ancestry and ownership/emptiness BEFORE any `icacls` or file write,
+/// locks `$D`, writes `.undertow-managed`, and defines `$lockAndVerify`, `$writeSecret`, `$stopInst`.
 fn windows_prepare_dir_and_helpers(as_service: bool, is_bundle: bool) -> String {
     let dir_init = if as_service && !is_bundle {
         "$D = if ($env:UNDERTOW_DIR) { $env:UNDERTOW_DIR } elseif ($adm) { 'C:\\ProgramData\\Undertow' } else { Join-Path $env:LOCALAPPDATA 'Undertow' }"
     } else {
         "$D = if ($env:UNDERTOW_DIR) { $env:UNDERTOW_DIR } else { Join-Path $env:LOCALAPPDATA 'Undertow' }"
     };
+    let path_guard = windows_validate_dir_path_block();
     let allow_svc = if as_service { "$true" } else { "$false" };
     let bundle_flag = if is_bundle { "$true" } else { "$false" };
     // Locale- and domain-independent SIDs: S-1-5-18 (SYSTEM), S-1-5-32-544 (Administrators), current user SID.
+    // Note: construct grant args via explicit string concatenation (`'*' + $curSid + ':' + $suf`),
+    // NEVER `"*$curSid:$suf"` which PowerShell parses as a variable scope/drive prefix!
     format!(
         "$adm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
          $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
          $useSvcAcl = ({allow_svc} -and $adm); \
          $allowedSids = if ($useSvcAcl) {{ @('S-1-5-18','S-1-5-32-544') }} else {{ @($curSid) }}; \
          {dir_init}; \
-         if ([string]::IsNullOrWhiteSpace($D)) {{ throw 'Refusing empty UNDERTOW_DIR' }}; \
-         $norm = {{ param($x) $f = [IO.Path]::GetFullPath($x); $r = [IO.Path]::GetPathRoot($f); if ($f.Equals($r, [StringComparison]::OrdinalIgnoreCase)) {{ $r }} else {{ $f.TrimEnd('\\','/') }} }}; \
-         $D = & $norm $D; \
-         $root = [IO.Path]::GetPathRoot($D); \
-         $bad = @($root,$env:USERPROFILE,$env:LOCALAPPDATA,$env:APPDATA,$env:ProgramData,$env:SystemRoot,$env:ProgramFiles,${{env:ProgramFiles(x86)}},$env:TEMP,$env:TMP) | Where-Object {{ $_ }} | ForEach-Object {{ & $norm $_ }}; \
-         if ($bad -contains $D) {{ throw \"Refusing unsafe UNDERTOW_DIR: $D\" }}; \
+         {path_guard}; \
          $mk = Join-Path $D '.undertow-managed'; \
          if (Test-Path -LiteralPath $D) {{ \
            $di = Get-Item -LiteralPath $D -Force; \
            if (-not $di.PSIsContainer) {{ throw \"UNDERTOW_DIR is not a directory: $D\" }}; \
-           if (($di.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{ throw \"Refusing reparse point UNDERTOW_DIR: $D\" }}; \
            $isManaged = (Test-Path -LiteralPath $mk -PathType Leaf) -and (((Get-Item -LiteralPath $mk -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0); \
-           $entries = @(Get-ChildItem -LiteralPath $D -Force); \
+           $entries = @(Get-ChildItem -LiteralPath $D -Force -ErrorAction Stop); \
            $isEmpty = ($entries.Count -eq 0); \
            $isBundleInit = ({bundle_flag} -and ($entries.Count -eq 1) -and ($entries[0].Name -eq 'node.id') -and (-not $entries[0].PSIsContainer) -and (($entries[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)); \
            if (-not ($isManaged -or $isEmpty -or $isBundleInit)) {{ throw \"Refusing to modify non-empty unmanaged directory: $D\" }}; \
@@ -277,8 +300,15 @@ fn windows_prepare_dir_and_helpers(as_service: bool, is_bundle: bool) -> String 
            $it = Get-Item -LiteralPath $p -Force; \
            if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{ throw \"Refusing reparse point: $p\" }}; \
            $suf = if ($isDir) {{ '(OI)(CI)F' }} else {{ 'F' }}; \
-           if ($useSvcAcl) {{ & icacls $p /inheritance:r /grant:r \"*S-1-5-18:$suf\" \"*S-1-5-32-544:$suf\" | Out-Null }} else {{ & icacls $p /inheritance:r /grant:r \"*$curSid:$suf\" | Out-Null }}; \
-           if ($LASTEXITCODE -ne 0) {{ throw \"icacls failed on $p ($LASTEXITCODE)\" }}; \
+           if ($useSvcAcl) {{ \
+             $gSys = '*S-1-5-18:' + $suf; \
+             $gAdm = '*S-1-5-32-544:' + $suf; \
+             & icacls $p /inheritance:r /grant:r $gSys $gAdm | Out-Null; \
+           }} else {{ \
+             $gUsr = '*' + $curSid + ':' + $suf; \
+             & icacls $p /inheritance:r /grant:r $gUsr | Out-Null; \
+           }}; \
+           if ($LASTEXITCODE -ne 0) {{ throw ('icacls failed on ' + $p + ' (' + $LASTEXITCODE + ')') }}; \
            $acl = Get-Acl -LiteralPath $p; \
            if (-not $acl.AreAccessRulesProtected) {{ throw \"ACL inheritance remained enabled on $p\" }}; \
            foreach ($rule in $acl.Access) {{ \
@@ -296,8 +326,9 @@ fn windows_prepare_dir_and_helpers(as_service: bool, is_bundle: bool) -> String 
            try {{ & $lockAndVerify $fp $false }} catch {{ Remove-Item -LiteralPath $fp -Force -EA SilentlyContinue; throw }} \
          }}; \
          $stopInst = {{ \
+           $expArg = '--config \"' + (Join-Path $D 'node.toml') + '\"'; \
            $tk = Get-ScheduledTask -TaskName 'UndertowNode' -EA SilentlyContinue; \
-           if ($tk -and (($tk.Actions | Where-Object {{ $_.Arguments -like ('*' + (Join-Path $D 'node.toml') + '*') }}).Count -gt 0)) {{ Stop-ScheduledTask -TaskName 'UndertowNode' -EA SilentlyContinue }}; \
+           if ($tk -and (($tk.Actions | Where-Object {{ $_.Arguments -and $_.Arguments.Equals($expArg, [StringComparison]::OrdinalIgnoreCase) }}).Count -gt 0)) {{ Stop-ScheduledTask -TaskName 'UndertowNode' -EA SilentlyContinue }}; \
            $pidFile = Join-Path $D 'node.pid'; \
            if (Test-Path -LiteralPath $pidFile -PathType Leaf) {{ \
              $sb = if (Test-Path -LiteralPath (Join-Path $D 'undertow-node.exe') -PathType Leaf) {{ Join-Path $D 'undertow-node.exe' }} elseif (Get-Command undertow-node.exe -EA SilentlyContinue) {{ (Get-Command undertow-node.exe).Source }} else {{ $null }}; \
@@ -330,43 +361,44 @@ fn windows_run_tail(as_service: bool) -> &'static str {
     }
 }
 
-/// Safe Windows PowerShell uninstall: operates on a SINGLE verified managed instance directory,
-/// uses `-LiteralPath` throughout, never invokes `Remove-Item -Recurse`, deletes only known
-/// manifest files, preserves unknown files, and fails non-zero if any residual cannot be removed.
+/// Safe Windows PowerShell uninstall: validates raw path segments + ancestor reparse points +
+/// `.undertow-managed`, matches ScheduledTask argument strictly by exact equality, deletes
+/// manifest files first, deletes `.undertow-managed` LAST (preserving retry on partial failure),
+/// preserves unknown user files, and never invokes `Remove-Item -Recurse`.
 pub(super) fn uninstall_windows_cmd() -> String {
-    "& { $ErrorActionPreference='Stop'; \
-     $adm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
-     $D = if ($env:UNDERTOW_DIR) { $env:UNDERTOW_DIR } elseif ($adm -and (Test-Path -LiteralPath 'C:\\ProgramData\\Undertow\\.undertow-managed' -PathType Leaf)) { 'C:\\ProgramData\\Undertow' } else { Join-Path $env:LOCALAPPDATA 'Undertow' }; \
-     if ([string]::IsNullOrWhiteSpace($D)) { throw 'Refusing empty UNDERTOW_DIR' }; \
-     $norm = { param($x) $f = [IO.Path]::GetFullPath($x); $r = [IO.Path]::GetPathRoot($f); if ($f.Equals($r, [StringComparison]::OrdinalIgnoreCase)) { $r } else { $f.TrimEnd('\\','/') } }; \
-     $D = & $norm $D; \
-     $root = [IO.Path]::GetPathRoot($D); \
-     $bad = @($root,$env:USERPROFILE,$env:LOCALAPPDATA,$env:APPDATA,$env:ProgramData,$env:SystemRoot,$env:ProgramFiles,${env:ProgramFiles(x86)},$env:TEMP,$env:TMP) | Where-Object { $_ } | ForEach-Object { & $norm $_ }; \
-     if ($bad -contains $D) { throw \"Refusing unsafe UNDERTOW_DIR: $D\" }; \
-     if (-not (Test-Path -LiteralPath $D)) { throw \"Undertow directory not found: $D\" }; \
-     $di = Get-Item -LiteralPath $D -Force; \
-     if (-not $di.PSIsContainer -or (($di.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw \"Refusing non-directory or reparse point: $D\" }; \
-     $mk = Join-Path $D '.undertow-managed'; \
-     if (-not (Test-Path -LiteralPath $mk -PathType Leaf) -or (((Get-Item -LiteralPath $mk -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw \"Refusing uninstall: $D is not a managed Undertow directory (.undertow-managed missing)\" }; \
-     $tk = Get-ScheduledTask -TaskName 'UndertowNode' -EA SilentlyContinue; \
-     if ($tk -and (($tk.Actions | Where-Object { $_.Arguments -like ('*' + (Join-Path $D 'node.toml') + '*') }).Count -gt 0)) { Stop-ScheduledTask -TaskName 'UndertowNode' -EA SilentlyContinue; Unregister-ScheduledTask -TaskName 'UndertowNode' -Confirm:$false; Start-Sleep -Milliseconds 400 }; \
-     $pidFile = Join-Path $D 'node.pid'; \
-     if (Test-Path -LiteralPath $pidFile -PathType Leaf) { \
-       $B = Join-Path $D 'undertow-node.exe'; \
-       if (-not (Test-Path -LiteralPath $B -PathType Leaf)) { $cmd = Get-Command undertow-node.exe -EA SilentlyContinue; $B = if ($cmd) { $cmd.Source } else { $null } }; \
-       if ($B) { & $B --config (Join-Path $D 'node.toml') --stop | Out-Null; Start-Sleep -Milliseconds 400 }; \
-     }; \
-     $manifest = @('node.toml','enroll.token','node.cert.bundle','node.id','node.key','node.cert','node.pid','node.log','undertow-node.exe','.undertow-node.dl','.undertow-node.dl.zip','.undertow-managed'); \
-     $residuals = @(); \
-     foreach ($f in $manifest) { \
-       $fp = Join-Path $D $f; \
-       if (Test-Path -LiteralPath $fp) { \
-         $fi = Get-Item -LiteralPath $fp -Force; \
-         if ($fi.PSIsContainer -or (($fi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { $residuals += $f; continue }; \
-         try { Remove-Item -LiteralPath $fp -Force } catch { $residuals += $f }; \
-       }; \
-     }; \
-     if ($residuals.Count -gt 0) { throw ('Uninstall incomplete; residual items in ' + $D + ': ' + ($residuals -join ', ')) }; \
-     $rem = @(Get-ChildItem -LiteralPath $D -Force); \
-     if ($rem.Count -eq 0) { Remove-Item -LiteralPath $D; Write-Host \"[OK] undertow-node stopped and removed ($D)\" } else { Write-Host \"[OK] undertow-node manifest removed; kept non-empty directory with unknown files ($D)\" } }".to_string()
+    let path_guard = windows_validate_dir_path_block();
+    format!(
+        "& {{ $ErrorActionPreference='Stop'; \
+         $adm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
+         $D = if ($env:UNDERTOW_DIR) {{ $env:UNDERTOW_DIR }} elseif ($adm -and (Test-Path -LiteralPath 'C:\\ProgramData\\Undertow\\.undertow-managed' -PathType Leaf)) {{ 'C:\\ProgramData\\Undertow' }} else {{ Join-Path $env:LOCALAPPDATA 'Undertow' }}; \
+         {path_guard}; \
+         if (-not (Test-Path -LiteralPath $D)) {{ throw \"Undertow directory not found: $D\" }}; \
+         $di = Get-Item -LiteralPath $D -Force; \
+         if (-not $di.PSIsContainer) {{ throw \"Refusing non-directory: $D\" }}; \
+         $mk = Join-Path $D '.undertow-managed'; \
+         if (-not (Test-Path -LiteralPath $mk -PathType Leaf) -or (((Get-Item -LiteralPath $mk -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {{ throw \"Refusing uninstall: $D is not a managed Undertow directory (.undertow-managed missing)\" }}; \
+         $expArg = '--config \"' + (Join-Path $D 'node.toml') + '\"'; \
+         $tk = Get-ScheduledTask -TaskName 'UndertowNode' -EA SilentlyContinue; \
+         if ($tk -and (($tk.Actions | Where-Object {{ $_.Arguments -and $_.Arguments.Equals($expArg, [StringComparison]::OrdinalIgnoreCase) }}).Count -gt 0)) {{ Stop-ScheduledTask -TaskName 'UndertowNode' -EA SilentlyContinue; Unregister-ScheduledTask -TaskName 'UndertowNode' -Confirm:$false; Start-Sleep -Milliseconds 400 }}; \
+         $pidFile = Join-Path $D 'node.pid'; \
+         if (Test-Path -LiteralPath $pidFile -PathType Leaf) {{ \
+           $B = Join-Path $D 'undertow-node.exe'; \
+           if (-not (Test-Path -LiteralPath $B -PathType Leaf)) {{ $cmd = Get-Command undertow-node.exe -EA SilentlyContinue; $B = if ($cmd) {{ $cmd.Source }} else {{ $null }} }}; \
+           if ($B) {{ & $B --config (Join-Path $D 'node.toml') --stop | Out-Null; Start-Sleep -Milliseconds 400 }}; \
+         }}; \
+         $manifest = @('node.toml','enroll.token','node.cert.bundle','node.id','node.key','node.cert','node.pid','node.log','undertow-node.exe'); \
+         $residuals = @(); \
+         foreach ($f in $manifest) {{ \
+           $fp = Join-Path $D $f; \
+           if (Test-Path -LiteralPath $fp) {{ \
+             $fi = Get-Item -LiteralPath $fp -Force; \
+             if ($fi.PSIsContainer -or (($fi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {{ $residuals += $f; continue }}; \
+             try {{ Remove-Item -LiteralPath $fp -Force }} catch {{ $residuals += $f }}; \
+           }}; \
+         }}; \
+         if ($residuals.Count -gt 0) {{ throw ('Uninstall incomplete (marker preserved for retry); residual items in ' + $D + ': ' + ($residuals -join ', ')) }}; \
+         Remove-Item -LiteralPath $mk -Force; \
+         $rem = @(Get-ChildItem -LiteralPath $D -Force -ErrorAction Stop); \
+         if ($rem.Count -eq 0) {{ Remove-Item -LiteralPath $D; Write-Host \"[OK] undertow-node stopped and removed ($D)\" }} else {{ Write-Host \"[OK] undertow-node manifest removed; kept non-empty directory with unknown files ($D)\" }} }}"
+    )
 }

@@ -1,13 +1,18 @@
 //! Hardened POSIX `sh` (Linux / macOS) bootstrap script builders & shared HTTP target helper.
 //!
 //! Security invariants enforced on every invocation:
-//! - Rejects empty, relative-traversal (`..`), root, system, home, and symlinked directories
-//!   BEFORE any `chmod` or file write.
+//! - Rejects empty, relative-traversal (`..`/`.`), root, system, home, and symlinked path
+//!   components BEFORE any `chmod` or file write.
+//! - Runs `ls -A` outside `if`/`elif` (under `set -eu`) so an unreadable directory NEVER falls
+//!   through into the empty-directory branch.
 //! - Refuses to modify any pre-existing non-empty directory that lacks `.undertow-managed`
 //!   (or, for offline bundles, solely a regular `node.id`).
-//! - Uninstall resolves canonical paths (`cd -P && pwd -P`), verifies `.undertow-managed`,
-//!   never runs `rm -rf`, deletes only known manifest files, preserves unknown user files,
-//!   removes `$CD` only if empty (`rmdir`), and exits non-zero on residual errors.
+//! - Uses exclusively created `mktemp`/`mktemp -d` paths for temporary download/extraction and
+//!   NEVER removes pre-existing `.ut-extract` or `.undertow-node.dl` objects.
+//! - Uninstall validates every path component + canonical path + `.undertow-managed`, matches
+//!   service config arguments strictly (exact quoted/XML match), refuses non-regular manifest
+//!   entries, deletes `.undertow-managed` LAST (only when all other deletions succeed), preserves
+//!   unknown user files, and removes `$CD` only if empty (`rmdir`).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -107,18 +112,37 @@ fn unix_download_stmt(
     }
 }
 
+/// Walks every path component of `$D` and rejects any symlink component (allowing only macOS's
+/// OS-standard `/tmp` -> `/private/tmp`, `/var` -> `/private/var`, `/etc` -> `/private/etc`).
+/// Contains ZERO single quotes so it embeds safely inside `sh -c '...'`.
+fn unix_reject_symlink_components() -> &'static str {
+    "OSN=\"$(uname -s)\"; \
+     case \"$D\" in /*) W=\"\";; *) W=\".\";; esac; \
+     OIFS=\"$IFS\"; IFS=\"/\"; \
+     for seg in $D; do \
+       [ -z \"$seg\" ] && continue; \
+       W=\"$W/$seg\"; \
+       if [ -L \"$W\" ]; then \
+         case \"$OSN:$W\" in \
+           Darwin:/tmp|Darwin:/var|Darwin:/etc) ;; \
+           *) IFS=\"$OIFS\"; echo \"[!] Refusing symlink component in path: $W\" >&2; exit 1;; \
+         esac; \
+       fi; \
+     done; \
+     IFS=\"$OIFS\""
+}
+
 /// Shared POSIX pre-flight guard (NO single quotes so it embeds safely inside `sh -c '...'`).
-/// Validates `$D` ownership/emptiness BEFORE any `chmod` or write, sets `$D` to canonical path,
-/// locks mode `0700`, and writes `.undertow-managed` (`0600`).
+/// Validates `$D` path components, readability, and ownership/emptiness BEFORE any `chmod` or write.
 fn unix_prepare_managed_dir(is_macos: bool, is_bundle: bool, cred_file: &str) -> String {
-    // Never default to `pwd`, even for offline cert bundles: always use a dedicated directory.
     let dir_expr = if is_macos {
         "D=\"${UNDERTOW_DIR:-$HOME/.undertow-node}\""
     } else {
         "D=\"${UNDERTOW_DIR:-$([ \"$(id -u)\" -eq 0 ] && echo /etc/undertow-node || echo \"$HOME/.undertow-node\")}\""
     };
+    let walk = unix_reject_symlink_components();
     let bundle_existing_check = if is_bundle {
-        "elif [ \"$(ls -A -- \"$CD\")\" = \"node.id\" ] && [ -f \"$CD/node.id\" ] && [ ! -L \"$CD/node.id\" ]; then :; "
+        "elif [ \"$UT_LS\" = \"node.id\" ] && [ -f \"$CD/node.id\" ] && [ ! -L \"$CD/node.id\" ]; then :; "
     } else {
         ""
     };
@@ -127,19 +151,23 @@ fn unix_prepare_managed_dir(is_macos: bool, is_bundle: bool, cred_file: &str) ->
         "{dir_expr}; \
          if [ -z \"$D\" ] || [ -L \"$D\" ]; then echo \"[!] Refusing unsafe or symlinked UNDERTOW_DIR=$D\" >&2; exit 1; fi; \
          case \"/$D/\" in */../*|*/./*) echo \"[!] Refusing relative path segment in UNDERTOW_DIR=$D\" >&2; exit 1;; esac; \
+         {walk}; \
          HD=\"$(cd -P -- \"${{HOME:-/nonexistent}}\" 2>/dev/null && pwd -P || printf \"%s\" \"${{HOME:-}}\")\"; \
          case \"$D\" in /|\"$HOME\"|\"$HOME/\"|\"$HD\"|\"$HD/\"|/tmp|/tmp/|/private/tmp|/private/tmp/|/var|/var/|/private/var|/private/var/|/etc|/etc/|/private/etc|/private/etc/|/usr|/usr/|/opt|/opt/|/root|/root/|/home|/home/|/Users|/Users/) echo \"[!] Refusing unsafe UNDERTOW_DIR=$D\" >&2; exit 1;; esac; \
          if [ -e \"$D\" ]; then \
            if [ ! -d \"$D\" ] || [ -L \"$D\" ]; then echo \"[!] Refusing non-directory UNDERTOW_DIR=$D\" >&2; exit 1; fi; \
            CD=\"$(cd -P -- \"$D\" && pwd -P)\"; \
            case \"$CD\" in \"\"|/|\"$HD\"|/tmp|/private/tmp|/var|/private/var|/etc|/private/etc|/usr|/opt|/root|/home|/Users) echo \"[!] Refusing unsafe canonical UNDERTOW_DIR=$CD\" >&2; exit 1;; esac; \
-           if [ -L \"$CD/.undertow-managed\" ]; then echo \"[!] Refusing symlinked marker in $CD\" >&2; exit 1; \
-           elif [ -f \"$CD/.undertow-managed\" ]; then :; \
-           elif [ -z \"$(ls -A -- \"$CD\")\" ]; then :; \
-           {bundle_existing_check}\
-           else echo \"[!] Refusing to modify non-empty unmanaged directory: $CD\" >&2; exit 1; fi; \
-           for mf in node.toml {cred_file} undertow-node .undertow-managed .undertow-node.dl .ut-extract; do \
-             if [ -L \"$CD/$mf\" ]; then echo \"[!] Refusing symlink target: $CD/$mf\" >&2; exit 1; fi; \
+           if [ -L \"$CD/.undertow-managed\" ]; then echo \"[!] Refusing symlinked marker in $CD\" >&2; exit 1; fi; \
+           if [ -f \"$CD/.undertow-managed\" ]; then :; \
+           else \
+             UT_LS=\"$(ls -A -- \"$CD\")\" || {{ echo \"[!] Cannot enumerate $CD; refusing to modify permissions\" >&2; exit 1; }}; \
+             if [ -z \"$UT_LS\" ]; then :; \
+             {bundle_existing_check}\
+             else echo \"[!] Refusing to modify non-empty unmanaged directory: $CD\" >&2; exit 1; fi; \
+           fi; \
+           for mf in node.toml {cred_file} undertow-node .undertow-managed; do \
+             if [ -L \"$CD/$mf\" ] || [ -d \"$CD/$mf\" ]; then echo \"[!] Refusing symlink or directory target: $CD/$mf\" >&2; exit 1; fi; \
            done; \
            D=\"$CD\"; \
            chmod 700 \"$D\"; \
@@ -187,7 +215,7 @@ pub(super) fn build_hosted_unix_script(
 ) -> String {
     let prep_dir = unix_prepare_managed_dir(is_macos, is_bundle, cred_file);
     let os_prefix = if is_macos { "darwin" } else { "linux" };
-    let dl_bin = unix_download_stmt(target, token, "$PLAT", "$TMP");
+    let dl_bin = unix_download_stmt(target, token, "$PLAT", "$UT_TMP");
 
     let mut case_arms = String::new();
     for arch in ["amd64", "arm64"] {
@@ -221,8 +249,9 @@ pub(super) fn build_hosted_unix_script(
     };
 
     format!(
-        "#!/bin/sh\nset -eu\numask 077\n{prep_dir}\n\
-         trap 'rm -rf \"$D/.undertow-node.dl\" \"$D/.ut-extract\"' EXIT INT TERM HUP\n\
+        "#!/bin/sh\nset -eu\numask 077\nUT_TMP=\"\"\nUT_EX=\"\"\n\
+         trap '[ -n \"$UT_TMP\" ] && rm -f -- \"$UT_TMP\"; [ -n \"$UT_EX\" ] && rm -rf -- \"$UT_EX\"' EXIT INT TERM HUP\n\
+         {prep_dir}\n\
          b64d(){{ if echo YQ== | base64 -d >/dev/null 2>&1; then base64 -d; else base64 -D; fi; }}\n\
          rm -f -- \"$D/node.toml\" \"$D/{cred_file}\"\n\
          printf \"%s\" \"{cfg_b64}\" | b64d > \"$D/node.toml\"\n\
@@ -239,21 +268,25 @@ pub(super) fn build_hosted_unix_script(
            if [ \"$IS_ARC\" = \"0\" ] && [ -x \"$D/undertow-node\" ] && [ ! -L \"$D/undertow-node\" ] && (echo \"$EXP_SHA  $D/undertow-node\" | sha256sum -c - >/dev/null 2>&1 || echo \"$EXP_SHA  $D/undertow-node\" | shasum -a 256 -c - >/dev/null 2>&1); then\n\
              B=\"$D/undertow-node\"\n\
            else\n\
-             TMP=\"$D/.undertow-node.dl\"\n\
+             UT_TMP=\"$(mktemp \"$D/.ut-dl.XXXXXX\")\"\n\
              {dl_bin}\n\
-             if ! (echo \"$EXP_SHA  $TMP\" | sha256sum -c - >/dev/null 2>&1 || echo \"$EXP_SHA  $TMP\" | shasum -a 256 -c - >/dev/null 2>&1); then\n\
-               rm -f -- \"$TMP\"; echo \"[!] Binary SHA-256 verification failed for $PLAT\" >&2; exit 1;\n\
+             if ! (echo \"$EXP_SHA  $UT_TMP\" | sha256sum -c - >/dev/null 2>&1 || echo \"$EXP_SHA  $UT_TMP\" | shasum -a 256 -c - >/dev/null 2>&1); then\n\
+               echo \"[!] Binary SHA-256 verification failed for $PLAT\" >&2; exit 1;\n\
              fi\n\
              if [ -f \"$D/node.pid\" ] && [ -x \"$D/undertow-node\" ]; then \"$D/undertow-node\" --config \"$D/node.toml\" --stop >/dev/null 2>&1 || true; fi\n\
              if [ \"$IS_ARC\" = \"1\" ]; then\n\
-               rm -rf -- \"$D/.ut-extract\" && mkdir -m 700 -- \"$D/.ut-extract\"\n\
-               tar -xzf \"$TMP\" -C \"$D/.ut-extract\" undertow-node\n\
-               chmod 700 \"$D/.ut-extract/undertow-node\"\n\
-               mv -f -- \"$D/.ut-extract/undertow-node\" \"$D/undertow-node\"\n\
-               rm -rf -- \"$D/.ut-extract\" \"$TMP\"\n\
+               UT_EX=\"$(mktemp -d \"$D/.ut-ex.XXXXXX\")\"\n\
+               chmod 700 \"$UT_EX\"\n\
+               tar -xzf \"$UT_TMP\" -C \"$UT_EX\" undertow-node\n\
+               if [ -L \"$UT_EX/undertow-node\" ] || [ ! -f \"$UT_EX/undertow-node\" ]; then echo \"[!] Archive did not extract regular undertow-node\" >&2; exit 1; fi\n\
+               chmod 700 \"$UT_EX/undertow-node\"\n\
+               mv -f -- \"$UT_EX/undertow-node\" \"$D/undertow-node\"\n\
+               rm -rf -- \"$UT_EX\" && UT_EX=\"\"\n\
+               rm -f -- \"$UT_TMP\" && UT_TMP=\"\"\n\
              else\n\
-               chmod 700 \"$TMP\"\n\
-               mv -f -- \"$TMP\" \"$D/undertow-node\"\n\
+               chmod 700 \"$UT_TMP\"\n\
+               mv -f -- \"$UT_TMP\" \"$D/undertow-node\"\n\
+               UT_TMP=\"\"\n\
              fi\n\
              B=\"$D/undertow-node\"\n\
            fi\n\
@@ -270,24 +303,29 @@ pub(super) fn build_hosted_unix_script(
 }
 
 /// Safe POSIX manifest-only uninstall body (NO single quotes; embeds inside `sh -c '...'`).
+/// - Rejects any symlink path component before touching anything.
+/// - Matches systemd/launchd config path strictly (exact quoted/XML argument, never substring).
+/// - Validates all manifest item types, marks non-regular entries as failure, and deletes
+///   `.undertow-managed` LAST (only when all other removals succeed so retry remains possible).
 fn unix_safe_uninstall_body(is_macos: bool) -> String {
     let dir_expr = if is_macos {
         "D=\"${UNDERTOW_DIR:-$HOME/.undertow-node}\""
     } else {
         "D=\"${UNDERTOW_DIR:-$([ \"$(id -u)\" -eq 0 ] && echo /etc/undertow-node || echo \"$HOME/.undertow-node\")}\""
     };
+    let walk = unix_reject_symlink_components();
     let svc_stop = if is_macos {
         "P=\"$HOME/Library/LaunchAgents/io.undertow.node.plist\"; \
-         if [ -f \"$P\" ] && grep -Fq \"$CD/node.toml\" \"$P\" 2>/dev/null; then \
+         if [ -f \"$P\" ] && [ ! -L \"$P\" ] && grep -Fq -- \"<string>$CD/node.toml</string>\" \"$P\" 2>/dev/null; then \
            launchctl bootout \"gui/$(id -u)/io.undertow.node\" 2>/dev/null || launchctl unload \"$P\" 2>/dev/null || true; \
            rm -f -- \"$P\"; \
          fi"
     } else {
-        "if [ \"$(id -u)\" -eq 0 ] && [ -f /etc/systemd/system/undertow-node.service ] && grep -Fq \"$CD/node.toml\" /etc/systemd/system/undertow-node.service 2>/dev/null; then \
+        "if [ \"$(id -u)\" -eq 0 ] && [ -f /etc/systemd/system/undertow-node.service ] && [ ! -L /etc/systemd/system/undertow-node.service ] && grep -Fq -- \" --config \\\"$CD/node.toml\\\"\" /etc/systemd/system/undertow-node.service 2>/dev/null; then \
            command -v systemctl >/dev/null 2>&1 && systemctl disable --now undertow-node 2>/dev/null || true; \
            rm -f -- /etc/systemd/system/undertow-node.service; \
            command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload 2>/dev/null || true; \
-         elif [ -f \"$HOME/.config/systemd/user/undertow-node.service\" ] && grep -Fq \"$CD/node.toml\" \"$HOME/.config/systemd/user/undertow-node.service\" 2>/dev/null; then \
+         elif [ -f \"$HOME/.config/systemd/user/undertow-node.service\" ] && [ ! -L \"$HOME/.config/systemd/user/undertow-node.service\" ] && grep -Fq -- \" --config \\\"$CD/node.toml\\\"\" \"$HOME/.config/systemd/user/undertow-node.service\" 2>/dev/null; then \
            command -v systemctl >/dev/null 2>&1 && systemctl --user disable --now undertow-node 2>/dev/null || true; \
            rm -f -- \"$HOME/.config/systemd/user/undertow-node.service\"; \
            command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload 2>/dev/null || true; \
@@ -298,6 +336,7 @@ fn unix_safe_uninstall_body(is_macos: bool) -> String {
         "set -eu; {dir_expr}; \
          if [ -z \"$D\" ] || [ -L \"$D\" ]; then echo \"[!] Refusing unsafe or symlinked UNDERTOW_DIR=$D\" >&2; exit 1; fi; \
          case \"/$D/\" in */../*|*/./*) echo \"[!] Refusing relative path segment in UNDERTOW_DIR=$D\" >&2; exit 1;; esac; \
+         {walk}; \
          if [ ! -d \"$D\" ]; then echo \"[!] Undertow directory not found: $D\" >&2; exit 1; fi; \
          CD=\"$(cd -P -- \"$D\" && pwd -P)\"; \
          HD=\"$(cd -P -- \"${{HOME:-/nonexistent}}\" 2>/dev/null && pwd -P || printf \"%s\" \"${{HOME:-}}\")\"; \
@@ -309,17 +348,16 @@ fn unix_safe_uninstall_body(is_macos: bool) -> String {
            if [ -x \"$B\" ]; then \"$B\" --config \"$CD/node.toml\" --stop || true; fi; \
          fi; \
          FAIL=0; \
-         for mf in node.toml enroll.token node.cert.bundle node.id node.key node.cert node.pid node.log undertow-node .undertow-node.dl .undertow-managed; do \
+         for mf in node.toml enroll.token node.cert.bundle node.id node.key node.cert node.pid node.log undertow-node; do \
            FP=\"$CD/$mf\"; \
-           if [ -L \"$FP\" ]; then echo \"[!] Skipping symlink in $CD: $mf\" >&2; FAIL=1; \
+           if [ -L \"$FP\" ]; then echo \"[!] Unexpected symlink for manifest item in $CD: $mf\" >&2; FAIL=1; \
+           elif [ -e \"$FP\" ] && [ ! -f \"$FP\" ]; then echo \"[!] Unexpected non-regular manifest item in $CD: $mf\" >&2; FAIL=1; \
            elif [ -f \"$FP\" ]; then rm -f -- \"$FP\" || {{ echo \"[!] Failed to remove $FP\" >&2; FAIL=1; }}; fi; \
          done; \
-         if [ -d \"$CD/.ut-extract\" ] && [ ! -L \"$CD/.ut-extract\" ]; then \
-           rm -f -- \"$CD/.ut-extract/undertow-node\" 2>/dev/null || true; \
-           rmdir -- \"$CD/.ut-extract\" 2>/dev/null || {{ echo \"[!] Residual items in $CD/.ut-extract\" >&2; FAIL=1; }}; \
-         fi; \
-         if [ \"$FAIL\" -ne 0 ]; then echo \"[!] Uninstall incomplete with residuals in $CD\" >&2; exit 1; fi; \
-         if [ -z \"$(ls -A -- \"$CD\")\" ]; then rmdir -- \"$CD\"; echo \"[OK] undertow-node stopped and removed ($CD)\"; \
+         if [ \"$FAIL\" -ne 0 ]; then echo \"[!] Uninstall incomplete; preserved .undertow-managed for retry in $CD\" >&2; exit 1; fi; \
+         rm -f -- \"$CD/.undertow-managed\" || {{ echo \"[!] Failed to remove $CD/.undertow-managed\" >&2; exit 1; }}; \
+         REM=\"$(ls -A -- \"$CD\")\" || {{ echo \"[!] Failed to verify remaining files in $CD\" >&2; exit 1; }}; \
+         if [ -z \"$REM\" ]; then rmdir -- \"$CD\"; echo \"[OK] undertow-node stopped and removed ($CD)\"; \
          else echo \"[OK] undertow-node manifest removed; kept non-empty directory with unknown files ($CD)\"; fi"
     )
 }
@@ -358,8 +396,9 @@ pub(super) fn build_unix_setup(
     };
 
     format!(
-        "set -eu; umask 077; {prep_dir}; \
-         trap \"rm -rf -- \\\"$D/.undertow-node.dl\\\" \\\"$D/.ut-extract\\\"\" EXIT INT TERM HUP; \
+        "set -eu; umask 077; UT_TMP=\"\"; UT_EX=\"\"; \
+         trap \"[ -n \\\"$UT_TMP\\\" ] && rm -f -- \\\"$UT_TMP\\\"; [ -n \\\"$UT_EX\\\" ] && rm -rf -- \\\"$UT_EX\\\"\" EXIT INT TERM HUP; \
+         {prep_dir}; \
          b64d(){{ if echo YQ== | base64 -d >/dev/null 2>&1; then base64 -d; else base64 -D; fi; }}; \
          rm -f -- \"$D/node.toml\" \"$D/{cred_file}\"; \
          printf \"%s\" \"{cfg_b64}\" | b64d > \"$D/node.toml\"; \
@@ -376,11 +415,11 @@ pub(super) fn build_unix_setup(
            if [ -z \"$U\" ]; then echo \"[!] Config written to $D (0600), but undertow-node binary not found. Put undertow-node in PATH or set UNDERTOW_BIN_URL=https://... and re-run.\" >&2; exit 1; fi; \
            A=\"$(uname -m)\"; case \"$A\" in x86_64|amd64) T=\"x86_64\";; aarch64|arm64) T=\"aarch64\";; *) echo \"Unsupported arch: $A\" >&2; exit 1;; esac; \
            case \"$U\" in *.tar.gz|*.tgz|*/undertow-node) DL=\"$U\";; *) DL=\"${{U%/}}/undertow-client-${{T}}-{archive_suffix}\";; esac; \
-           TMP=\"$D/.undertow-node.dl\"; \
-           if command -v curl >/dev/null 2>&1; then curl -fsSL \"$DL\" -o \"$TMP\"; \
-           elif command -v wget >/dev/null 2>&1; then wget -qO \"$TMP\" \"$DL\"; \
+           UT_TMP=\"$(mktemp \"$D/.ut-dl.XXXXXX\")\"; \
+           if command -v curl >/dev/null 2>&1; then curl -fsSL \"$DL\" -o \"$UT_TMP\"; \
+           elif command -v wget >/dev/null 2>&1; then wget -qO \"$UT_TMP\" \"$DL\"; \
            else echo \"[!] Need curl or wget to download $DL\" >&2; exit 1; fi; \
-           case \"$DL\" in *.tar.gz|*.tgz) rm -rf -- \"$D/.ut-extract\" && mkdir -m 700 -- \"$D/.ut-extract\" && tar -xzf \"$TMP\" -C \"$D/.ut-extract\" undertow-node && chmod 700 \"$D/.ut-extract/undertow-node\" && mv -f -- \"$D/.ut-extract/undertow-node\" \"$D/undertow-node\" && rm -rf -- \"$D/.ut-extract\" \"$TMP\";; *) chmod 700 \"$TMP\" && mv -f -- \"$TMP\" \"$D/undertow-node\";; esac; \
+           case \"$DL\" in *.tar.gz|*.tgz) UT_EX=\"$(mktemp -d \"$D/.ut-ex.XXXXXX\")\" && chmod 700 \"$UT_EX\" && tar -xzf \"$UT_TMP\" -C \"$UT_EX\" undertow-node && [ ! -L \"$UT_EX/undertow-node\" ] && [ -f \"$UT_EX/undertow-node\" ] && chmod 700 \"$UT_EX/undertow-node\" && mv -f -- \"$UT_EX/undertow-node\" \"$D/undertow-node\" && rm -rf -- \"$UT_EX\" && UT_EX=\"\" && rm -f -- \"$UT_TMP\" && UT_TMP=\"\";; *) chmod 700 \"$UT_TMP\" && mv -f -- \"$UT_TMP\" \"$D/undertow-node\" && UT_TMP=\"\";; esac; \
            B=\"$D/undertow-node\"; \
          fi; \
          {mac_xattr}\
