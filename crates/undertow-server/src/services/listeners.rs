@@ -20,6 +20,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
 use tracing::{info, warn};
 use undertow_transport::endpoint::WireMode;
+use undertow_transport::profile::{DecoyKind, WireProfile};
 use undertow_transport::{fill_random, validate_private_file, write_private_file};
 
 use crate::app::ControllerInner;
@@ -54,6 +55,8 @@ pub struct ListenerSpec {
     pub ws_path: Option<String>,
     #[serde(default)]
     pub domain: String,
+    #[serde(default)]
+    pub wire_profile: Option<WireProfile>,
     #[serde(default = "default_true")]
     pub auto_restore: bool,
 }
@@ -90,6 +93,8 @@ struct StoredListener {
     ws_path: Option<String>,
     #[serde(default)]
     domain: String,
+    #[serde(default)]
+    wire_profile: Option<WireProfile>,
     #[serde(default = "default_true")]
     auto_restore: bool,
 }
@@ -105,6 +110,7 @@ impl StoredListener {
             tls_enable: self.tls_enable,
             ws_path: self.ws_path.clone(),
             domain: self.domain.clone(),
+            wire_profile: self.wire_profile.clone(),
             is_primary,
             auto_restore: self.auto_restore,
         }
@@ -159,6 +165,8 @@ pub struct ServerListenerView {
     pub tls_enable: bool,
     pub ws_path: Option<String>,
     pub domain: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire_profile: Option<WireProfile>,
     pub is_primary: bool,
     pub auto_restore: bool,
 }
@@ -332,6 +340,7 @@ impl ServerListenerRegistry {
         tls_enable: bool,
         ws_path: Option<String>,
         domain: String,
+        wire_profile: Option<WireProfile>,
     ) {
         let proto = match (wire_mode, tls_enable) {
             (WireMode::Raw, _) => "raw",
@@ -353,6 +362,7 @@ impl ServerListenerRegistry {
                     tls_enable,
                     ws_path,
                     domain,
+                    wire_profile,
                     auto_restore: true,
                 },
                 local_addr,
@@ -468,8 +478,52 @@ async fn add_listener_inner(
     let (proto_label, wire_mode, tls_enable) = normalize_protocol(&spec.protocol, spec.tls_enable)?;
     let bind_spec = spec.bind_addr.trim().to_string();
     anyhow::ensure!(!bind_spec.is_empty(), "bind_addr must not be empty");
-    let ws_path = validate_ws_path(spec.ws_path.as_deref())?;
-    let domain = spec.domain.trim().to_string();
+    let mut ws_path = validate_ws_path(spec.ws_path.as_deref())?;
+    let mut domain = spec.domain.trim().to_string();
+    let wire_profile = match spec.wire_profile {
+        Some(mut p) => {
+            if wire_mode != WireMode::Ws {
+                bail!("隐蔽伪装（Covert WireProfile）仅支持 ws / wss 传输协议");
+            }
+            p.mode = "ws".to_string();
+            if p.name.trim().is_empty() {
+                p.name = "web-covert".to_string();
+            }
+            if p.host.trim().is_empty() && !domain.is_empty() {
+                p.host = domain.clone();
+            }
+            if p.path.trim().is_empty() {
+                p.path = ws_path
+                    .clone()
+                    .unwrap_or_else(|| "/api/v2/events".to_string());
+            }
+            p.validate()
+                .map_err(|e| anyhow::anyhow!("隐蔽伪装配置无效：{e}"))?;
+            match p.decoy.kind {
+                DecoyKind::Static => {
+                    if let Some(dir) = &p.decoy.root {
+                        if !dir.is_dir() {
+                            bail!("静态伪装目录不存在或不是目录：{}", dir.display());
+                        }
+                    }
+                }
+                DecoyKind::Proxy => {
+                    if let Some(up) = p.decoy.upstream.as_deref() {
+                        let trimmed = up.trim();
+                        if trimmed.is_empty() {
+                            p.decoy.upstream = None;
+                        } else {
+                            p.decoy.upstream = Some(validate_dial_target(trimmed)?);
+                        }
+                    }
+                }
+            }
+            ws_path = Some(p.path.clone());
+            domain = p.host.clone();
+            Some(p)
+        }
+        None => None,
+    };
 
     {
         let g = inner.listeners.state.lock().unwrap();
@@ -495,6 +549,7 @@ async fn add_listener_inner(
         } else {
             Some(domain.as_str())
         },
+        wire_profile.clone(),
         None,
         inner.security.server_identity(),
         inner.security.e2e_keyring(),
@@ -519,6 +574,7 @@ async fn add_listener_inner(
         tls_enable,
         ws_path: ws_path.clone(),
         domain: domain.clone(),
+        wire_profile,
         auto_restore: spec.auto_restore,
     };
 
@@ -642,6 +698,7 @@ async fn add_active_dial_inner(
         } else {
             Some(domain.as_str())
         },
+        None,
         Some(&target_addr),
         inner.security.server_identity(),
         inner.security.e2e_keyring(),
@@ -752,7 +809,8 @@ pub(crate) fn spawn_restore_persisted(inner: Arc<ControllerInner>) {
             let Some(l) = next_l else { break };
             let spec = ListenerSpec {
                 name: l.name.clone(), bind_addr: l.bind_addr.clone(), protocol: l.protocol.clone(),
-                tls_enable: l.tls_enable, ws_path: l.ws_path.clone(), domain: l.domain.clone(), auto_restore: l.auto_restore,
+                tls_enable: l.tls_enable, ws_path: l.ws_path.clone(), domain: l.domain.clone(),
+                wire_profile: l.wire_profile.clone(), auto_restore: l.auto_restore,
             };
             match add_listener_inner(&inner, spec, false).await {
                 Ok(v) => info!(id = %v.id, addr = %v.local_addr, proto = %v.protocol, "restored dynamic server listener"),

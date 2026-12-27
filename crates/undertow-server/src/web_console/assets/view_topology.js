@@ -34,7 +34,7 @@ window.UTViews.topology = function (st, h) {
           ${listeners.map((l) => `<tr>
             <td><b>${esc(l.name)}</b> ${l.is_primary ? (l.name === '启动主监听' ? '<span class="tag">配置文件</span>' : '<span class="tag">启动主监听</span>') : '<span class="tag ok">动态监听</span>'}</td>
             <td class="mono">${esc(l.local_addr)}</td>
-            <td><span class="tag blue">${esc(l.protocol.toUpperCase())}${l.tls_enable && l.protocol !== 'wss' && l.protocol !== 'quic' ? ' + TLS' : ''}</span>${l.ws_path ? ` <span class="xs mono">${esc(l.ws_path)}</span>` : ''}</td>
+            <td><span class="tag blue">${esc(l.protocol.toUpperCase())}${l.tls_enable && l.protocol !== 'wss' && l.protocol !== 'quic' ? ' + TLS' : ''}</span>${l.wire_profile ? ` <span class="tag ok">隐蔽 · ${esc(String(l.wire_profile.auth_kind || 'cookie').toUpperCase())}</span>${(l.wire_profile.padding && ((l.wire_profile.padding.buckets && l.wire_profile.padding.buckets.length) || l.wire_profile.padding.max_pad > 0)) ? ' <span class="tag">Padding</span>' : ''}` : ''}${l.ws_path ? ` <span class="xs mono">${esc(l.ws_path)}</span>` : ''}</td>
             <td><span class="tag ${l.auto_restore ? 'ok' : ''}">${l.auto_restore ? '重启自动恢复' : '仅本次会话'}</span></td>
             ${canListeners ? `<td>${l.is_primary ? '<span class="xs">随配置文件启停</span>' : `<button class="btn danger-outline sm ${st.armedAct === ('del-listener:' + l.id) ? 'armed' : ''}" data-act="del-listener:${esc(l.id)}" data-label="停止" data-armed-label="再按确认停止">${st.armedAct === ('del-listener:' + l.id) ? '再按确认停止' : '停止'}</button>`}</td>` : ''}
           </tr>`).join('')}

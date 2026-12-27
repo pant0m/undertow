@@ -977,10 +977,24 @@
         if (isCdn) {
           const cdnProto = m.cdnProto === 'wss' ? 'wss' : 'ws';
           const wsListeners = listeners.filter((l) => l.protocol === 'ws' || l.protocol === 'wss');
-          const defWs = wsListeners[0] || null;
+          const covertListeners = wsListeners.filter((l) => !!l.wire_profile);
+          const defWs = covertListeners[0] || wsListeners[0] || null;
+          const defProf = defWs && defWs.wire_profile ? defWs.wire_profile : null;
+          const useCovert = m.useCovert !== undefined ? !!m.useCovert : !!defProf;
+          const covertAuth = m.covertAuth || (defProf && defProf.auth_kind) || 'cookie';
+          const covertAuthName = m.covertAuthName !== undefined
+            ? m.covertAuthName
+            : (covertAuth === 'subprotocol'
+              ? ((defProf && defProf.subprotocol_value) || 'graphql-ws')
+              : ((defProf && defProf.auth_name) || 'ut_sid'));
+          const covertPad = m.covertPad !== undefined
+            ? !!m.covertPad
+            : !!(defProf && defProf.padding && ((defProf.padding.buckets && defProf.padding.buckets.length) || defProf.padding.max_pad > 0));
           const cdnAddr = m.cdnAddrDraft !== undefined ? m.cdnAddrDraft : '';
-          const cdnDomain = m.domainDraft !== undefined ? m.domainDraft : ((defWs && defWs.domain) || '');
-          const cdnWsPath = m.wsPathDraft !== undefined ? m.wsPathDraft : ((defWs && defWs.ws_path) || '/api/v1/stream');
+          const cdnDomain = m.domainDraft !== undefined ? m.domainDraft : ((defProf && defProf.host) || (defWs && defWs.domain) || '');
+          const cdnWsPath = m.wsPathDraft !== undefined
+            ? m.wsPathDraft
+            : ((defProf && defProf.path) || (defWs && defWs.ws_path) || (useCovert ? '/api/v2/events' : '/api/v1/stream'));
           const addrPh = cdnProto === 'wss'
             ? '例如 122.228.223.14:443 或 edge.example.com:443'
             : '例如 122.228.223.14:80 或 xxx.w.kunlunpi.com:80';
@@ -999,17 +1013,32 @@
             </div>
             <div class="field"><label for="ob-addr">CDN 边缘节点地址 (边缘 IP:端口 或 CNAME:端口)</label><input id="ob-addr" class="input mono" value="${esc(cdnAddr)}" placeholder="${addrPh}"></div>
             <div class="field"><label for="ob-domain">CDN 绑定域名 (Host / SNI)</label><input id="ob-domain" class="input mono" value="${esc(cdnDomain)}" placeholder="例如 edge.example.com"><span class="xs">节点直接连向上方边缘 IP，握手时自动携带此域名作为 Host 头（及 SNI），无需改动公网 DNS。</span></div>
-            <div class="field"><label for="ob-ttl">一次性令牌有效期</label>
+            <label class="row"><input id="ob-covert" type="checkbox" ${useCovert ? 'checked' : ''}><span>启用隐蔽伪装（Covert WireProfile：伪装站回退 + 标准门票头 + Padding）</span></label>
+            ${useCovert ? `
+              <div class="notice">隐蔽伪装监听仅放行已登记节点证书（防主动探测）。新节点请先运行 <code>undertow-node --init-identity node.id</code> 并把 64 位公钥贴在下方，一次生成证书包 + 内嵌隐蔽配置的 <code>node.toml</code>；已登记节点可留空公钥。</div>
+              <div class="field"><label for="ob-pubkey">节点公钥（64 位十六进制，首次接入隐蔽监听填写）</label><input id="ob-pubkey" class="input mono" value="${esc(m.pubkeyDraft || '')}" placeholder="留空则仅签发在线令牌与 node.toml"></div>
+              <div class="field"><label for="ob-covert-auth">门票鉴权方式（需与服务端隐蔽监听一致）</label>
+                <select id="ob-covert-auth" class="select">
+                  <option value="cookie" ${covertAuth === 'cookie' ? 'selected' : ''}>Cookie（最通用，兼容所有 CDN）</option>
+                  <option value="bearer" ${covertAuth === 'bearer' ? 'selected' : ''}>Authorization: Bearer</option>
+                  <option value="subprotocol" ${covertAuth === 'subprotocol' ? 'selected' : ''}>Sec-WebSocket-Protocol</option>
+                </select>
+              </div>
+              ${covertAuth !== 'bearer' ? `<div class="field"><label for="ob-covert-authname">${covertAuth === 'subprotocol' ? '子协议名称' : 'Cookie 键名'}</label><input id="ob-covert-authname" class="input mono" value="${esc(covertAuthName)}" placeholder="${covertAuth === 'subprotocol' ? 'graphql-ws' : 'ut_sid'}"></div>` : ''}
+              <label class="row"><input id="ob-covert-pad" type="checkbox" ${covertPad ? 'checked' : ''}><span>开启流量分桶填充（Padding：[256, 1024, 4096]）</span></label>
+            ` : ''}
+            <div class="field"><label for="ob-ttl">${useCovert && (m.pubkeyDraft || '').trim() ? '离线证书有效期' : '一次性令牌有效期'}</label>
               <select id="ob-ttl" class="select">
                 <option value="600" ${ttlVal === '600' ? 'selected' : ''}>10 分钟（推荐）</option>
                 <option value="3600" ${ttlVal === '3600' ? 'selected' : ''}>1 小时</option>
                 <option value="86400" ${ttlVal === '86400' ? 'selected' : ''}>24 小时</option>
+                ${useCovert ? `<option value="2592000" ${ttlVal === '2592000' ? 'selected' : ''}>30 天（离线证书推荐）</option>` : ''}
               </select>
             </div>
             <details class="details-box" ${m.wsPathDraft && m.wsPathDraft !== '/api/v1/stream' ? 'open' : ''}>
               <summary>高级选项（WebSocket 路径，默认自动匹配 ${esc(cdnWsPath)}）</summary>
               <div class="details-body">
-                <div class="field"><label for="ob-wspath">WebSocket 路径</label><input id="ob-wspath" class="input mono" value="${esc(cdnWsPath)}" placeholder="/api/v1/stream"></div>
+                <div class="field"><label for="ob-wspath">WebSocket 路径</label><input id="ob-wspath" class="input mono" value="${esc(cdnWsPath)}" placeholder="${useCovert ? '/api/v2/events' : '/api/v1/stream'}"></div>
               </div>
             </details>`;
         } else {
@@ -1051,20 +1080,26 @@
         foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="ob-issue" ${busyAttr}>生成配置与令牌</button>`;
       } else {
         const r = m.result;
+        const isBundle = !!r.bundle_delivery_id;
         body = `<div class="notice warn">${esc(r.security_note)}</div>
-          <dl class="kv"><dt>令牌序号</dt><dd class="mono">${esc(r.serial)}</dd><dt>控制端根指纹</dt><dd class="mono">${esc(h.shortFp(r.server_pubkey))}</dd></dl>
+          <dl class="kv">${r.uuid ? `<dt>节点 UUID</dt><dd class="mono">${esc(r.uuid)}</dd>` : ''}<dt>${isBundle ? '证书序号' : '令牌序号'}</dt><dd class="mono">${esc(r.serial)}</dd><dt>控制端根指纹</dt><dd class="mono">${esc(h.shortFp(r.server_pubkey))}</dd></dl>
           <p class="xs">将两个文件放进同一目录后执行（<code>undertow-node</code> 会自动读取当前目录 <code>node.toml</code>）：</p>
           <div class="code-wrap"><div class="pre">${esc(r.bootstrap_hint)}</div><button class="copy-btn" data-copy="${esc(r.bootstrap_hint)}">复制</button></div>
           <div class="row wrap">
-            <a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.token_delivery_id)}">下载 enroll.token（仅限一次）</a>
-            <a class="btn" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.config_delivery_id)}">下载 node.toml（仅限一次）</a>
+            ${isBundle
+              ? `<a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.bundle_delivery_id)}">下载 ${esc(r.bundle_filename || 'node.bundle')}（仅限一次）</a>`
+              : `<a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.token_delivery_id)}">下载 enroll.token（仅限一次）</a>`}
+            ${r.config_delivery_id ? `<a class="btn" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.config_delivery_id)}">下载 node.toml（仅限一次）</a>` : ''}
           </div>`;
         foot = `<button class="btn primary" data-act="close-modal">完成</button>`;
       }
     } else if (m.type === 'add_listener') {
       const proto = m.proto || 'wss';
       const showWs = proto === 'ws' || proto === 'wss';
-      const showDomain = proto === 'raw_tls' || proto === 'wss' || proto === 'quic';
+      const showDomain = proto === 'raw_tls' || proto === 'ws' || proto === 'wss' || proto === 'quic';
+      const covertOn = showWs && !!m.covert;
+      const cAuth = m.covertAuth || 'cookie';
+      const cDecoy = m.covertDecoy || 'static';
       const defPort = proto === 'raw' ? '9000' : proto === 'quic' ? '8443' : '9443';
       const defBind = m.bindDraft !== undefined ? m.bindDraft : ('127.0.0.1:' + defPort);
       const scope = /^0\.0\.0\.0:/.test(defBind.trim()) ? 'all' : /^127\.0\.0\.1:/.test(defBind.trim()) ? 'loop' : 'custom';
@@ -1088,14 +1123,36 @@
           <input id="ls-bind" class="input mono mt-xs" value="${esc(defBind)}" placeholder="127.0.0.1:9443">
         </div>
         <label class="row"><input id="ls-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复此监听</span></label>
-        <details class="details-box" ${(m.nameDraft || m.wsPathDraft || m.domainDraft) ? 'open' : ''}>
-          <summary>高级选项（名称 / 路径 / SNI，可选）</summary>
-          <div class="details-body">
-            <div class="field"><label for="ls-name">显示名称（留空自动命名）</label><input id="ls-name" class="input" value="${esc(m.nameDraft || '')}" placeholder="例如 公网 WSS 入口"></div>
-            ${showWs ? `<div class="field"><label for="ls-wspath">WebSocket 路径（可选）</label><input id="ls-wspath" class="input mono" value="${esc(m.wsPathDraft || '')}" placeholder="/ws"></div>` : ''}
-            ${showDomain ? `<div class="field"><label for="ls-domain">TLS SNI 域名（可选）</label><input id="ls-domain" class="input mono" value="${esc(m.domainDraft || '')}" placeholder="edge.example.com"></div>` : ''}
+        ${showWs ? `<label class="row"><input id="ls-covert" type="checkbox" ${covertOn ? 'checked' : ''}><span>启用隐蔽伪装（Covert WireProfile：伪装站回退 + 门票鉴权 + Padding）</span></label>` : ''}
+        ${covertOn ? `
+          <div class="field"><label for="ls-domain">伪装绑定域名 Host（必填，需与 CDN 域名一致）</label><input id="ls-domain" class="input mono" value="${esc(m.domainDraft || '')}" placeholder="例如 edge.example.com"></div>
+          <div class="field"><label for="ls-wspath">隐蔽 WebSocket 路径</label><input id="ls-wspath" class="input mono" value="${esc(m.wsPathDraft || '/api/v2/events')}" placeholder="/api/v2/events"></div>
+          <div class="field"><label for="ls-covert-auth">门票鉴权方式</label>
+            <select id="ls-covert-auth" class="select">
+              <option value="cookie" ${cAuth === 'cookie' ? 'selected' : ''}>Cookie（最通用，兼容全部 CDN）</option>
+              <option value="bearer" ${cAuth === 'bearer' ? 'selected' : ''}>Authorization: Bearer</option>
+              <option value="subprotocol" ${cAuth === 'subprotocol' ? 'selected' : ''}>Sec-WebSocket-Protocol</option>
+            </select>
           </div>
-        </details>`;
+          ${cAuth !== 'bearer' ? `<div class="field"><label for="ls-covert-authname">${cAuth === 'subprotocol' ? '子协议名' : 'Cookie 键名'}</label><input id="ls-covert-authname" class="input mono" value="${esc(m.covertAuthName !== undefined ? m.covertAuthName : (cAuth === 'subprotocol' ? 'graphql-ws' : 'ut_sid'))}"></div>` : ''}
+          <div class="field"><label for="ls-covert-decoy">非法探测伪装回退方式</label>
+            <select id="ls-covert-decoy" class="select">
+              <option value="static" ${cDecoy === 'static' ? 'selected' : ''}>静态伪装网页（留空目录使用内置 200 OK 页面）</option>
+              <option value="proxy" ${cDecoy === 'proxy' ? 'selected' : ''}>反向代理到真实上游服务 (host:port)</option>
+            </select>
+          </div>
+          <div class="field"><label for="ls-covert-decoyval">${cDecoy === 'proxy' ? '真实上游地址 (host:port)' : '静态网页目录路径（可选，留空用内置页）'}</label><input id="ls-covert-decoyval" class="input mono" value="${esc(m.covertDecoyVal || '')}" placeholder="${cDecoy === 'proxy' ? '例如 127.0.0.1:8080' : '例如 /var/www/html（留空返回内置页）'}"></div>
+          <label class="row"><input id="ls-covert-pad" type="checkbox" ${m.covertPad !== false ? 'checked' : ''}><span>开启流量分桶填充（Padding：[256, 1024, 4096] + 5ms 抖动）</span></label>
+        ` : `
+          <details class="details-box" ${(m.nameDraft || m.wsPathDraft || m.domainDraft) ? 'open' : ''}>
+            <summary>高级选项（名称 / 路径 / SNI，可选）</summary>
+            <div class="details-body">
+              <div class="field"><label for="ls-name">显示名称（留空自动命名）</label><input id="ls-name" class="input" value="${esc(m.nameDraft || '')}" placeholder="例如 公网 WSS 入口"></div>
+              ${showWs ? `<div class="field"><label for="ls-wspath">WebSocket 路径（可选）</label><input id="ls-wspath" class="input mono" value="${esc(m.wsPathDraft || '')}" placeholder="/api/v1/stream"></div>` : ''}
+              ${showDomain ? `<div class="field"><label for="ls-domain">TLS SNI / Host 域名（可选）</label><input id="ls-domain" class="input mono" value="${esc(m.domainDraft || '')}" placeholder="edge.example.com"></div>` : ''}
+            </div>
+          </details>
+        `}`;
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="ls-submit" ${busyAttr}>开启监听</button>`;
     } else if (m.type === 'add_dial') {
       const proto = m.proto || 'raw';
@@ -2164,6 +2221,10 @@
       st.modal.wsPathDraft = el.value;
     } else if (el.id === 'ls-domain' && st.modal.type === 'add_listener') {
       st.modal.domainDraft = el.value;
+    } else if (el.id === 'ls-covert-authname' && st.modal.type === 'add_listener') {
+      st.modal.covertAuthName = el.value;
+    } else if (el.id === 'ls-covert-decoyval' && st.modal.type === 'add_listener') {
+      st.modal.covertDecoyVal = el.value;
     } else if (el.id === 'sk-bind' && st.modal.type === 'socks') {
       st.modal.bindDraft = el.value;
     } else if (el.id === 'sk-user' && st.modal.type === 'socks') {
@@ -2194,6 +2255,10 @@
       st.modal.domainDraft = el.value;
     } else if (el.id === 'ob-wspath' && st.modal.type === 'onboard') {
       st.modal.wsPathDraft = el.value;
+    } else if (el.id === 'ob-pubkey' && st.modal.type === 'onboard') {
+      st.modal.pubkeyDraft = el.value;
+    } else if (el.id === 'ob-covert-authname' && st.modal.type === 'onboard') {
+      st.modal.covertAuthName = el.value;
     } else if (el.id === 'ic-pub' && st.modal.type === 'issue_cert') {
       st.modal.pubDraft = el.value;
     } else if (el.id === 'rg-uuid' && st.modal.type === 'restore_grant') {
@@ -2262,6 +2327,42 @@
     if (!st.modal) return;
     if (el.id === 'ls-auto' && st.modal.type === 'add_listener') {
       st.modal.auto = el.checked;
+      return;
+    }
+    if (el.id === 'ls-covert' && st.modal.type === 'add_listener') {
+      st.modal.covert = el.checked;
+      renderModalLayer({ animateBody: false, focusSel: '#ls-covert' });
+      return;
+    }
+    if (el.id === 'ls-covert-auth' && st.modal.type === 'add_listener') {
+      st.modal.covertAuth = el.value;
+      st.modal.covertAuthName = el.value === 'subprotocol' ? 'graphql-ws' : 'ut_sid';
+      renderModalLayer({ animateBody: false, focusSel: '#ls-covert-auth' });
+      return;
+    }
+    if (el.id === 'ls-covert-decoy' && st.modal.type === 'add_listener') {
+      st.modal.covertDecoy = el.value;
+      st.modal.covertDecoyVal = '';
+      renderModalLayer({ animateBody: false, focusSel: '#ls-covert-decoy' });
+      return;
+    }
+    if (el.id === 'ls-covert-pad' && st.modal.type === 'add_listener') {
+      st.modal.covertPad = el.checked;
+      return;
+    }
+    if (el.id === 'ob-covert' && st.modal.type === 'onboard') {
+      st.modal.useCovert = el.checked;
+      renderModalLayer({ animateBody: false, focusSel: '#ob-covert' });
+      return;
+    }
+    if (el.id === 'ob-covert-auth' && st.modal.type === 'onboard') {
+      st.modal.covertAuth = el.value;
+      st.modal.covertAuthName = el.value === 'subprotocol' ? 'graphql-ws' : 'ut_sid';
+      renderModalLayer({ animateBody: false, focusSel: '#ob-covert-auth' });
+      return;
+    }
+    if (el.id === 'ob-covert-pad' && st.modal.type === 'onboard') {
+      st.modal.covertPad = el.checked;
       return;
     }
     if (el.id === 'dl-auto' && st.modal.type === 'add_dial') {
@@ -3050,13 +3151,48 @@
         const bindEl = $('#ls-bind');
         const bindVal = (bindEl && bindEl.value.trim()) || '';
         if (!bindVal) { shakeEl(bindEl); toast('请填写监听地址 (ip:port)'); return; }
+        const rawP = ($('#ls-proto') && $('#ls-proto').value) || 'raw';
+        const protocol = rawP === 'raw_tls' ? 'raw' : rawP;
+        const tls_enable = rawP === 'raw_tls' || rawP === 'wss' || rawP === 'quic';
+        const covertOn = (protocol === 'ws' || protocol === 'wss') && !!($('#ls-covert') && $('#ls-covert').checked);
+        let wire_profile = null;
+        if (covertOn) {
+          const domEl = $('#ls-domain');
+          const domVal = (domEl && domEl.value.trim()) || '';
+          if (!domVal) { shakeEl(domEl); toast('隐蔽伪装监听必须填写绑定域名 Host'); return; }
+          const pathVal = (($('#ls-wspath') && $('#ls-wspath').value.trim()) || '/api/v2/events');
+          const authKind = ($('#ls-covert-auth') && $('#ls-covert-auth').value) || 'cookie';
+          const authName = ($('#ls-covert-authname') && $('#ls-covert-authname').value.trim()) || '';
+          const decoyKind = ($('#ls-covert-decoy') && $('#ls-covert-decoy').value) || 'static';
+          const decoyVal = ($('#ls-covert-decoyval') && $('#ls-covert-decoyval').value.trim()) || '';
+          if (decoyKind === 'proxy' && !decoyVal) {
+            shakeEl($('#ls-covert-decoyval'));
+            toast('反向代理伪装需填写真实上游地址 (host:port)');
+            return;
+          }
+          const padOn = !!($('#ls-covert-pad') && $('#ls-covert-pad').checked);
+          wire_profile = {
+            name: (($('#ls-name') && $('#ls-name').value.trim()) || 'web-covert'),
+            mode: 'ws',
+            host: domVal,
+            path: pathVal,
+            auth_kind: authKind,
+            auth_name: authKind === 'cookie' ? (authName || 'ut_sid') : null,
+            subprotocol_value: authKind === 'subprotocol' ? (authName || 'graphql-ws') : null,
+            decoy: decoyKind === 'proxy'
+              ? { kind: 'proxy', upstream: decoyVal, root: null }
+              : { kind: 'static', upstream: null, root: decoyVal || null },
+            padding: padOn
+              ? { buckets: [256, 1024, 4096], max_pad: 512, jitter_ms: 5 }
+              : { buckets: [], max_pad: 0, jitter_ms: 0 },
+            tls_webpki: false,
+            ticket_ttl_secs: 60
+          };
+        }
         const mRef = st.modal;
         mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
-          const rawP = ($('#ls-proto') && $('#ls-proto').value) || 'raw';
-          const protocol = rawP === 'raw_tls' ? 'raw' : rawP;
-          const tls_enable = rawP === 'raw_tls' || rawP === 'wss' || rawP === 'quic';
           const res = await apiFetch('/api/v1/listeners', {
             method: 'POST',
             json: {
@@ -3066,11 +3202,12 @@
               tls_enable,
               ws_path: ($('#ls-wspath') && $('#ls-wspath').value.trim()) || null,
               domain: ($('#ls-domain') && $('#ls-domain').value.trim()) || '',
+              wire_profile,
               auto_restore: !!($('#ls-auto') && $('#ls-auto').checked)
             }
           });
           if (seq === modalReqSeq) closeModal();
-          toast('监听已开启：' + res.local_addr + ' (' + res.protocol.toUpperCase() + ')');
+          toast('监听已开启：' + res.local_addr + ' (' + res.protocol.toUpperCase() + (res.wire_profile ? ' · 隐蔽伪装' : '') + ')');
           await refreshAll(seq === modalReqSeq);
         }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
       }
@@ -3223,6 +3360,8 @@
         }
         let domainVal = null;
         let wsPathVal = null;
+        let wireProfile = null;
+        let pubkeyVal = '';
         if (isCdn) {
           const domEl = $('#ob-domain');
           domainVal = (domEl && domEl.value.trim()) || '';
@@ -3234,33 +3373,74 @@
           const wpEl = $('#ob-wspath');
           const wpRaw = (wpEl && wpEl.value.trim()) || (mRef.wsPathDraft && mRef.wsPathDraft.trim()) || '';
           if (wpRaw) wsPathVal = wpRaw;
+          const useCovert = !!($('#ob-covert') && $('#ob-covert').checked);
+          if (useCovert) {
+            const authKind = ($('#ob-covert-auth') && $('#ob-covert-auth').value) || mRef.covertAuth || 'cookie';
+            const authName = ($('#ob-covert-authname') && $('#ob-covert-authname').value.trim()) || '';
+            const padOn = !!($('#ob-covert-pad') && $('#ob-covert-pad').checked);
+            wireProfile = {
+              name: 'web-covert',
+              mode: 'ws',
+              host: domainVal,
+              path: wsPathVal || '/api/v2/events',
+              auth_kind: authKind,
+              auth_name: authKind === 'cookie' ? (authName || 'ut_sid') : null,
+              subprotocol_value: authKind === 'subprotocol' ? (authName || 'graphql-ws') : null,
+              decoy: { kind: 'static', upstream: null, root: null },
+              padding: padOn
+                ? { buckets: [256, 1024, 4096], max_pad: 512, jitter_ms: 5 }
+                : { buckets: [], max_pad: 0, jitter_ms: 0 },
+              tls_webpki: false,
+              ticket_ttl_secs: 60
+            };
+            pubkeyVal = ($('#ob-pubkey') && $('#ob-pubkey').value.trim()) || '';
+          }
         }
         mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
-          const payload = isCdn
-            ? {
-                listener_id: null,
+          let res;
+          if (isCdn && wireProfile && pubkeyVal) {
+            res = await apiFetch('/api/v1/fleet/issue-cert', {
+              method: 'POST',
+              json: {
+                node_pubkey: pubkeyVal,
+                ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 2592000),
+                scopes: ['relay'],
+                connect_addr: addrVal,
                 scene: mRef.cdnProto === 'wss' ? 'wss' : 'ws',
                 tls_enable: mRef.cdnProto === 'wss',
-                connect_addr: addrVal,
                 domain: domainVal,
                 ws_path: wsPathVal,
-                ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
+                wire_profile: wireProfile
               }
-            : {
-                listener_id: (() => {
-                  const lidRaw = ($('#ob-listener') && $('#ob-listener').value) || '';
-                  return lidRaw && lidRaw !== '__manual__' ? lidRaw : null;
-                })(),
-                scene: ($('#ob-scene') && $('#ob-scene').value) || 'raw',
-                connect_addr: addrVal,
-                ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
-              };
-          const res = await apiFetch('/api/v1/fleet/enroll-token', {
-            method: 'POST',
-            json: payload
-          });
+            });
+          } else {
+            const payload = isCdn
+              ? {
+                  listener_id: null,
+                  scene: mRef.cdnProto === 'wss' ? 'wss' : 'ws',
+                  tls_enable: mRef.cdnProto === 'wss',
+                  connect_addr: addrVal,
+                  domain: domainVal,
+                  ws_path: wsPathVal,
+                  wire_profile: wireProfile,
+                  ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
+                }
+              : {
+                  listener_id: (() => {
+                    const lidRaw = ($('#ob-listener') && $('#ob-listener').value) || '';
+                    return lidRaw && lidRaw !== '__manual__' ? lidRaw : null;
+                  })(),
+                  scene: ($('#ob-scene') && $('#ob-scene').value) || 'raw',
+                  connect_addr: addrVal,
+                  ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
+                };
+            res = await apiFetch('/api/v1/fleet/enroll-token', {
+              method: 'POST',
+              json: payload
+            });
+          }
           if (seq === modalReqSeq && st.modal === mRef) {
             mRef.result = res;
             mRef.busy = false;

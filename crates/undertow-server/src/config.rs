@@ -192,6 +192,7 @@ impl ControllerConfig {
         tls_enable: bool,
         ws_path: Option<String>,
         domain_override: Option<&str>,
+        wire_profile_override: Option<undertow_transport::profile::WireProfile>,
         connect_addr: Option<&str>,
         server_identity: &IdentityKeyPair,
         keyring: &E2eKeyring,
@@ -203,7 +204,26 @@ impl ControllerConfig {
         if let Some(d) = domain_override {
             ep.domain = d.to_string();
         }
-        if wire_mode != WireMode::Ws {
+        if wire_mode == WireMode::Ws {
+            if let Some(p) = wire_profile_override {
+                ep.ws_path = Some(p.path.clone());
+                ep.domain = p.host.clone();
+                ep.wire_profile = Some(p);
+                ep.ticket_verifier = self.fleet_registry.as_ref().map(|f| {
+                    let weak = std::sync::Arc::downgrade(f);
+                    std::sync::Arc::new(
+                        move |payload: &undertow_transport::ticket::TicketV3Payload| {
+                            weak.upgrade().is_some_and(|reg| {
+                                reg.pubkey_authorized_for_ticket(&payload.signer_pub)
+                            })
+                        },
+                    ) as undertow_transport::ticket::TicketVerifier
+                });
+            } else {
+                ep.wire_profile = None;
+                ep.ticket_verifier = None;
+            }
+        } else {
             ep.wire_profile = None;
             ep.ticket_verifier = None;
         }

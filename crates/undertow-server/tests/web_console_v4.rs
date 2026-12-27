@@ -579,6 +579,72 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     .await;
     assert_eq!(st_bad_wp, 400, "ws_path without leading / must be rejected with 400");
 
+    // 4c) Dynamic Covert WireProfile listener + one-click offline bundle+node.toml (decoy stripped!)
+    let (st_cov_ls, _, cov_ls_body) = http_req(
+        port,
+        "POST",
+        "/api/v1/listeners",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"name":"covert-edge","bind_addr":"127.0.0.1:0","protocol":"wss","tls_enable":true,"domain":"covert.example.com","ws_path":"/api/v2/feed","auto_restore":false,"wire_profile":{"name":"covert-edge","mode":"ws","host":"covert.example.com","path":"/api/v2/feed","auth_kind":"cookie","auth_name":"ut_sid","decoy":{"kind":"proxy","upstream":"127.0.0.1:18881"},"padding":{"buckets":[256,1024],"max_pad":256,"jitter_ms":5},"tls_webpki":false,"ticket_ttl_secs":60}}"#,
+    )
+    .await;
+    assert_eq!(st_cov_ls, 201, "dynamic covert listener failed: {cov_ls_body}");
+    let cov_ls: Value = serde_json::from_str(&cov_ls_body).unwrap();
+    let cov_ls_id = cov_ls["id"].as_str().unwrap();
+    assert_eq!(cov_ls["wire_profile"]["auth_kind"].as_str(), Some("cookie"));
+
+    let offline_node_id = undertow_transport::IdentityKeyPair::generate().unwrap();
+    let issue_payload = serde_json::json!({
+        "node_pubkey": offline_node_id.public_key_hex(),
+        "ttl_secs": 3600,
+        "scopes": ["relay"],
+        "listener_id": cov_ls_id,
+        "connect_addr": "122.228.223.14:80",
+        "tls_enable": false
+    });
+    let (st_ic, _, ic_body) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/issue-cert",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        issue_payload.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(st_ic, 201, "issue-cert with covert node.toml failed: {ic_body}");
+    let ic_v: Value = serde_json::from_str(&ic_body).unwrap();
+    let ic_cfg_dlv = ic_v["config_delivery_id"].as_str().unwrap();
+    let (st_ic_cfg, _, ic_cfg_txt) = http_req(
+        port,
+        "GET",
+        &format!("/api/v1/deliveries/{ic_cfg_dlv}"),
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_ic_cfg, 200);
+    assert!(ic_cfg_txt.contains("[profile]"), "must embed [profile]: {ic_cfg_txt}");
+    assert!(ic_cfg_txt.contains("auth_kind = \"cookie\""), "must preserve auth_kind: {ic_cfg_txt}");
+    assert!(ic_cfg_txt.contains("tls_enable = false"), "must honor explicit ws:80 tls_enable=false: {ic_cfg_txt}");
+    assert!(!ic_cfg_txt.contains("18881"), "must NEVER leak server-side decoy upstream into node.toml: {ic_cfg_txt}");
+    let parsed_cfg: undertow_node::config_file::NodeFileConfig =
+        toml::from_str(&ic_cfg_txt).expect("generated covert node.toml must parse cleanly");
+    parsed_cfg
+        .profile
+        .as_ref()
+        .expect("parsed node.toml must contain profile")
+        .validate()
+        .expect("sanitized client profile must pass WireProfile::validate()");
+
+    let (st_del_cov, _, _) = http_req(
+        port,
+        "DELETE",
+        &format!("/api/v1/listeners/{cov_ls_id}"),
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_del_cov, 200);
+
     // 5) Role-scoped audit visibility: viewer summary_only, operator self, admin global.
     let (st, _, av) = http_req(port, "GET", "/api/v1/audit", &[("Cookie", &view_ck)], &[]).await;
     assert_eq!(st, 200);

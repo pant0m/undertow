@@ -441,6 +441,7 @@ impl Controller {
                 endpoint.tls_enable,
                 endpoint.ws_path.clone(),
                 endpoint.domain.clone(),
+                endpoint.wire_profile.clone(),
             );
         }
         let inner = Arc::new(ControllerInner {

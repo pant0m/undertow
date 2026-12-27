@@ -5,9 +5,10 @@ use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use undertow_protocol::Sha256Hasher;
+use undertow_transport::profile::{DecoyConfig, DecoyKind, WireProfile};
 
 use crate::operators::OperatorRole;
 use crate::web_console::error::ApiError;
@@ -53,6 +54,36 @@ pub struct EnrollTokenReq {
     pub domain: Option<String>,
     #[serde(default)]
     pub ws_path: Option<String>,
+    #[serde(default)]
+    pub wire_profile: Option<WireProfile>,
+}
+
+#[derive(Serialize)]
+struct ClientProfileSection<'a> {
+    profile: &'a WireProfile,
+}
+
+fn sanitize_client_profile(mut p: WireProfile) -> Result<WireProfile, ApiError> {
+    p.mode = "ws".to_string();
+    if p.name.trim().is_empty() {
+        p.name = "web-covert".to_string();
+    }
+    // Never leak server-side decoy paths or internal upstream targets into node.toml!
+    // `DecoyKind::Static` with `root: None` satisfies client-side `WireProfile::validate()`
+    // without disclosing any server-side decoy path or internal upstream address.
+    p.decoy = DecoyConfig {
+        kind: DecoyKind::Static,
+        upstream: None,
+        root: None,
+    };
+    p.validate()
+        .map_err(|e| ApiError::bad_request(format!("隐蔽伪装配置无效：{e}")))?;
+    Ok(p)
+}
+
+fn render_client_profile_toml(profile: &WireProfile) -> Result<String, ApiError> {
+    toml::to_string_pretty(&ClientProfileSection { profile })
+        .map_err(|e| ApiError::bad_request(format!("生成隐蔽伪装配置失败：{e}")))
 }
 
 fn validate_optional_host_domain(raw: Option<&str>) -> Result<Option<String>, ApiError> {
@@ -92,6 +123,20 @@ pub struct IssueCertReq {
     pub ttl_secs: Option<u64>,
     #[serde(default)]
     pub scopes: Vec<String>,
+    #[serde(default)]
+    pub connect_addr: Option<String>,
+    #[serde(default)]
+    pub scene: Option<String>,
+    #[serde(default)]
+    pub tls_enable: Option<bool>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub ws_path: Option<String>,
+    #[serde(default)]
+    pub listener_id: Option<String>,
+    #[serde(default)]
+    pub wire_profile: Option<WireProfile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,7 +204,7 @@ pub async fn post_issue_enroll_token(
     let req_domain = validate_optional_host_domain(req.domain.as_deref())?;
     let req_ws_path = validate_optional_ws_path(req.ws_path.as_deref())?;
 
-    let (up_wire, mut tls_enable, mut ws_path_opt, mut domain_opt, default_addr) =
+    let (mut up_wire, mut tls_enable, mut ws_path_opt, mut domain_opt, mut profile_opt, default_addr) =
         if let Some(l) = selected_listener {
             let up = match l.protocol.as_str() {
                 "quic" => "quic",
@@ -172,6 +217,7 @@ pub async fn post_issue_enroll_token(
                 l.tls_enable || l.protocol == "wss" || l.protocol == "quic",
                 l.ws_path,
                 if l.domain.is_empty() { None } else { Some(l.domain) },
+                l.wire_profile,
                 Some(l.local_addr),
             )
         } else {
@@ -187,8 +233,11 @@ pub async fn post_issue_enroll_token(
                 "ws" | "raw" | "http" => false,
                 _ => summary.tls_enable,
             };
-            (up, tls, None, None, summary.listen_addr.clone())
+            (up, tls, None, None, None, summary.listen_addr.clone())
         };
+    if let Some(explicit_profile) = req.wire_profile {
+        profile_opt = Some(explicit_profile);
+    }
     if let Some(explicit_tls) = req.tls_enable {
         tls_enable = if up_wire == "quic" { true } else { explicit_tls };
     }
@@ -198,6 +247,21 @@ pub async fn post_issue_enroll_token(
     if let Some(wp) = req_ws_path {
         ws_path_opt = Some(wp);
     }
+    let profile_toml_block = if let Some(mut p) = profile_opt {
+        up_wire = "ws";
+        if let Some(d) = &domain_opt {
+            p.host = d.clone();
+        }
+        if let Some(wp) = &ws_path_opt {
+            p.path = wp.clone();
+        }
+        let clean = sanitize_client_profile(p)?;
+        domain_opt = Some(clean.host.clone());
+        ws_path_opt = Some(clean.path.clone());
+        format!("\n{}", render_client_profile_toml(&clean)?)
+    } else {
+        String::new()
+    };
     if up_wire == "ws" && ws_path_opt.is_none() {
         ws_path_opt = Some("/api/v1/stream".to_string());
     }
@@ -221,8 +285,8 @@ pub async fn post_issue_enroll_token(
     // P0-13: `enroll_token_file` belongs under `[fleet]` (strict `NodeFileConfig` schema).
     // Locked A4: generated node.toml defaults to automatic reconnect (3s base, 30s backoff max).
     let node_toml = format!(
-        "version = 2\n\n[network]\nconnect = {:?}\nup = {:?}\n{}reconnect = 3\n\n[security]\nserver_pubkey = {:?}\nid_file = \"node.id\"\n\n[fleet]\nenroll_token_file = \"enroll.token\"\n\n[lifecycle]\nreconnect_base_secs = 3\nreconnect_max_secs = 30\n",
-        connect_target, up_wire, net_extra, summary.server_pubkey
+        "version = 2\n\n[network]\nconnect = {:?}\nup = {:?}\n{}reconnect = 3\n\n[security]\nserver_pubkey = {:?}\nid_file = \"node.id\"\n\n[fleet]\nenroll_token_file = \"enroll.token\"\n\n[lifecycle]\nreconnect_base_secs = 3\nreconnect_max_secs = 30\n{}",
+        connect_target, up_wire, net_extra, summary.server_pubkey, profile_toml_block
     );
 
     let (serial, expires_at, token_hex) = st
@@ -271,6 +335,99 @@ pub async fn post_issue_cert(
     Json(req): Json<IssueCertReq>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
+    let summary = st.controller.fleet_summary();
+    let selected_listener = match req.listener_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(lid) => {
+            let found = st
+                .controller
+                .list_listeners()
+                .into_iter()
+                .find(|l| l.id == lid);
+            let Some(l) = found else {
+                return Err(ApiError::not_found(
+                    "所选监听器已不存在，请刷新列表后重新选择。",
+                ));
+            };
+            Some(l)
+        }
+        None => None,
+    };
+
+    // Validate optional node.toml fields BEFORE minting certificate so invalid requests never burn a serial.
+    let mut cfg_toml_opt: Option<(String, String)> = None;
+    if let Some(raw_conn) = req.connect_addr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_conn
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'"' | b'\''))
+        {
+            return Err(ApiError::bad_request(
+                "节点连接地址不能包含空格或控制字符，请填写 host:port。",
+            ));
+        }
+        let req_domain = validate_optional_host_domain(req.domain.as_deref())?;
+        let req_ws_path = validate_optional_ws_path(req.ws_path.as_deref())?;
+        let scene_norm = req
+            .scene
+            .as_deref()
+            .unwrap_or("ws")
+            .trim()
+            .to_ascii_lowercase();
+        let mut up_wire = match selected_listener.as_ref().map(|l| l.protocol.as_str()).unwrap_or(scene_norm.as_str()) {
+            "quic" => "quic",
+            "ws" | "wss" => "ws",
+            "http" | "https" => "http",
+            _ => "raw",
+        };
+        let tls_enable = match req.tls_enable {
+            Some(v) => if up_wire == "quic" { true } else { v },
+            None => selected_listener
+                .as_ref()
+                .map(|l| l.tls_enable || l.protocol == "wss" || l.protocol == "quic")
+                .unwrap_or_else(|| matches!(scene_norm.as_str(), "wss" | "quic" | "https" | "raw_tls")),
+        };
+        let mut domain_opt = req_domain.or_else(|| {
+            selected_listener
+                .as_ref()
+                .map(|l| l.domain.clone())
+                .filter(|d| !d.is_empty())
+        });
+        let mut ws_path_opt = req_ws_path.or_else(|| selected_listener.as_ref().and_then(|l| l.ws_path.clone()));
+        let profile_opt = req
+            .wire_profile
+            .or_else(|| selected_listener.as_ref().and_then(|l| l.wire_profile.clone()));
+        let profile_toml_block = if let Some(mut wp) = profile_opt {
+            up_wire = "ws";
+            if let Some(d) = &domain_opt {
+                wp.host = d.clone();
+            }
+            if let Some(path) = &ws_path_opt {
+                wp.path = path.clone();
+            }
+            let clean = sanitize_client_profile(wp)?;
+            domain_opt = Some(clean.host.clone());
+            ws_path_opt = Some(clean.path.clone());
+            format!("\n{}", render_client_profile_toml(&clean)?)
+        } else {
+            String::new()
+        };
+        if up_wire == "ws" && ws_path_opt.is_none() {
+            ws_path_opt = Some("/api/v1/stream".to_string());
+        }
+        let mut net_extra = String::new();
+        if up_wire == "ws" {
+            net_extra.push_str(&format!("tls_enable = {}\n", tls_enable));
+        } else if tls_enable {
+            net_extra.push_str("tls_enable = true\n");
+        }
+        if let Some(wp) = ws_path_opt {
+            net_extra.push_str(&format!("ws_path = {:?}\n", wp));
+        }
+        if let Some(d) = domain_opt {
+            net_extra.push_str(&format!("domain = {:?}\n", d));
+        }
+        cfg_toml_opt = Some((raw_conn.to_string(), format!("{up_wire}\n{net_extra}|{profile_toml_block}")));
+    }
+
     let (uuid, serial, bundle_hex) = st
         .controller
         .fleet_issue_cert_bundle_mem(
@@ -281,15 +438,39 @@ pub async fn post_issue_cert(
         )
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
+    let bundle_filename = format!("node-{uuid}.bundle");
     let delivery_id = st
         .deliveries
         .put(
             p.actor.clone(),
-            format!("node-{uuid}.bundle"),
+            bundle_filename.clone(),
             "text/plain; charset=utf-8".to_string(),
             format!("{bundle_hex}\n").into_bytes(),
         )
         .map_err(delivery_put_err)?;
+
+    let config_delivery_id = if let Some((connect_target, encoded)) = cfg_toml_opt {
+        let (head, profile_block) = encoded.split_once('|').unwrap_or((&encoded, ""));
+        let mut lines = head.splitn(2, '\n');
+        let up_wire = lines.next().unwrap_or("ws");
+        let net_extra = lines.next().unwrap_or("");
+        let node_toml = format!(
+            "version = 2\n\n[network]\nconnect = {:?}\nup = {:?}\n{}reconnect = 3\n\n[security]\nserver_pubkey = {:?}\nid_file = \"node.id\"\n\n[fleet]\nbundle_file = {:?}\n\n[lifecycle]\nreconnect_base_secs = 3\nreconnect_max_secs = 30\n{}",
+            connect_target, up_wire, net_extra, summary.server_pubkey, bundle_filename, profile_block
+        );
+        Some(
+            st.deliveries
+                .put(
+                    p.actor.clone(),
+                    "node.toml".to_string(),
+                    "application/toml; charset=utf-8".to_string(),
+                    node_toml.into_bytes(),
+                )
+                .map_err(delivery_put_err)?,
+        )
+    } else {
+        None
+    };
 
     st.next_event_rev();
     Ok((
@@ -297,7 +478,12 @@ pub async fn post_issue_cert(
         Json(json!({
             "uuid": uuid,
             "serial": serial.to_string(),
+            "server_pubkey": summary.server_pubkey,
+            "bundle_filename": bundle_filename,
             "bundle_delivery_id": delivery_id,
+            "config_delivery_id": config_delivery_id,
+            "bootstrap_hint": format!("chmod 600 node.id {bundle_filename} node.toml && undertow-node"),
+            "security_note": "已签发离线 V3 节点证书包与隐蔽接入配置（单次交付拉取后立即作废，不含任何源站伪装目录信息）。",
         })),
     ))
 }
