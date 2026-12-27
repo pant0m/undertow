@@ -359,4 +359,25 @@ impl Controller {
         self.audit_event(ev);
         Ok(snap.revision)
     }
+
+    /// Exports a root-signed `FleetStateSnapshot` in memory as hex for one-time admin cold-standby download.
+    pub fn fleet_export_snapshot_hex_mem(&self, actor: Option<&str>) -> Result<(u64, usize, String)> {
+        let Some(fleet) = &self.inner.config.fleet_registry else {
+            bail!("fleet registry is disabled on this controller");
+        };
+        let snap = fleet
+            .export_snapshot(&self.inner.security)
+            .map_err(anyhow::Error::msg)?;
+        let rev = snap.revision;
+        let count = snap.nodes.len();
+        let raw_hex = hex::encode(snap.to_bytes().map_err(anyhow::Error::msg)?);
+        let mut ev = AuditEvent::new(AuditAction::FleetSnapshotExported, AuditOutcome::Success)
+            .with_subject(rev.to_string())
+            .with_detail("web_snapshot_exported");
+        if let Some(a) = actor {
+            ev = ev.with_actor(a);
+        }
+        self.audit_event(ev);
+        Ok((rev, count, raw_hex))
+    }
 }

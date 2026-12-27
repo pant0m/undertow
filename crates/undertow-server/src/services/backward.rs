@@ -25,7 +25,7 @@ struct BackwardServiceEntry {
 pub(crate) struct BackwardRegistry {
     op_lock: tokio::sync::Mutex<()>,
     services: Mutex<HashMap<String, Vec<BackwardServiceEntry>>>,
-    seq_rport: Mutex<HashMap<u64, String>>,
+    seq_owner_rport: Mutex<HashMap<u64, (String, String)>>,
 }
 
 impl BackwardRegistry {
@@ -62,16 +62,19 @@ impl BackwardRegistry {
             })
     }
 
-    fn bind_seq(&self, seq: u64, key: String) {
-        self.seq_rport.lock().unwrap().insert(seq, key);
+    fn bind_seq(&self, seq: u64, node_uuid: String, key: String) {
+        self.seq_owner_rport
+            .lock()
+            .unwrap()
+            .insert(seq, (node_uuid, key));
     }
 
     pub fn unbind_seq(&self, seq: u64) {
-        self.seq_rport.lock().unwrap().remove(&seq);
+        self.seq_owner_rport.lock().unwrap().remove(&seq);
     }
 
     pub fn clear_seqs(&self) {
-        self.seq_rport.lock().unwrap().clear();
+        self.seq_owner_rport.lock().unwrap().clear();
     }
 
     fn resolve_choice_rport(&self, node_uuid: &str, choice: usize) -> Option<String> {
@@ -96,10 +99,10 @@ impl BackwardRegistry {
     fn remove_all_for_node(&self, node_uuid: &str, mux: &StreamMux) {
         self.services.lock().unwrap().remove(node_uuid);
         mux.remove_by_node(node_uuid);
-        self.seq_rport
+        self.seq_owner_rport
             .lock()
             .unwrap()
-            .retain(|seq, _| mux.contains(*seq));
+            .retain(|seq, (owner, _)| owner != node_uuid && mux.contains(*seq));
     }
 
     fn remove_port_for_node(&self, node_uuid: &str, rport: &str, mux: &StreamMux) {
@@ -107,11 +110,13 @@ impl BackwardRegistry {
         if let Some(vec) = self.services.lock().unwrap().get_mut(node_uuid) {
             vec.retain(|e| port_key(&e.rport) != key);
         }
+        // Strictly scope stream cleanup to `(node_uuid, rport)` (P0-06) so identical ports on
+        // sibling nodes are never disrupted!
         let seqs: Vec<u64> = {
-            let mut seq_map = self.seq_rport.lock().unwrap();
+            let mut seq_map = self.seq_owner_rport.lock().unwrap();
             let matched: Vec<u64> = seq_map
                 .iter()
-                .filter(|(_, rp)| rp.as_str() == key)
+                .filter(|(_, (owner, rp))| owner == node_uuid && rp.as_str() == key)
                 .map(|(k, _)| *k)
                 .collect();
             for s in &matched {
@@ -243,7 +248,9 @@ pub(crate) fn handle_backward_start(
         let rx = inner.backward_mux.register_stream(seq, &node_uuid, 1024);
         let close_rx = inner.backward_mux.close_watch(seq);
         inner.fin_tracker.register(seq);
-        inner.backwards.bind_seq(seq, port_key(&rport));
+        inner
+            .backwards
+            .bind_seq(seq, node_uuid.clone(), port_key(&rport));
         metrics.on_open();
 
         let seq_hdr = match Header::new(
@@ -299,6 +306,10 @@ pub(crate) fn handle_backward_start(
                         mux: inner.backward_mux.clone(),
                         metrics: metrics.clone(),
                         fin_tracker: inner.fin_tracker.clone(),
+                        initial_rx_to_client: bytes::Bytes::new(),
+                        initial_tx_to_node: bytes::Bytes::new(),
+                        client_tx_closed: false,
+                        user_traffic: None,
                     },
                 )
                 .await;

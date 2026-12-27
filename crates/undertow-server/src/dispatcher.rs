@@ -296,12 +296,21 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
             }
             let is_root = parent_uuid == CONTROLLER_UUID;
             let id_opt = inner.reonline_node(&uuid, &ip, &parent_uuid, is_root);
+            inner.rtt.record_reconnect(&uuid);
             inner.bump_epoch();
             if let Some(id_num) = id_opt {
                 inner.notify_event(ControllerEvent::NodeReonline { id_num, uuid });
             }
         }
-        Message::HeartbeatAck { .. } | Message::Heartbeat { .. } => {
+        Message::HeartbeatAck { pong } => {
+            if let Some(root_uuid) = inner.root_for_node(&sender) {
+                inner.roots.touch_rx(&root_uuid);
+            }
+            if inner.rtt.record_pong(&sender, pong) {
+                inner.bump_epoch();
+            }
+        }
+        Message::Heartbeat { .. } => {
             if let Some(root_uuid) = inner.root_for_node(&sender) {
                 inner.roots.touch_rx(&root_uuid);
             }

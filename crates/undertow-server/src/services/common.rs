@@ -13,6 +13,8 @@ use undertow_core::{wait_closed, StreamMux, TunnelMetrics};
 use undertow_protocol::{Header, Message, CONTROLLER_UUID};
 use undertow_transport::channel::FrameSender;
 
+use crate::services::allowlist::ProxyAllowlistRegistry;
+
 #[derive(Default)]
 struct FinState {
     remote_started: bool,
@@ -132,6 +134,10 @@ pub struct BridgeParams {
     pub mux: Arc<StreamMux>,
     pub metrics: Arc<TunnelMetrics>,
     pub fin_tracker: Arc<FinTracker>,
+    pub initial_rx_to_client: Bytes,
+    pub initial_tx_to_node: Bytes,
+    pub client_tx_closed: bool,
+    pub user_traffic: Option<(Arc<ProxyAllowlistRegistry>, String)>,
 }
 
 pub async fn bridge_local_tcp(
@@ -149,57 +155,107 @@ pub async fn bridge_local_tcp(
         mux,
         metrics,
         fin_tracker,
+        initial_rx_to_client,
+        initial_tx_to_node,
+        client_tx_closed,
+        user_traffic,
     } = params;
     let _ = stream.set_nodelay(true);
     let (mut rd, mut wr) = tokio::io::split(stream);
     let mut buf = vec![0u8; 20_480];
+    let mut pre_failed = false;
 
-    loop {
-        tokio::select! {
-            biased;
-            _ = async {
-                if let Some(w) = close_rx.as_mut() {
-                    wait_closed(w).await;
+    if !initial_rx_to_client.is_empty() {
+        if wr.write_all(&initial_rx_to_client).await.is_err() {
+            pre_failed = true;
+        } else {
+            metrics.record_rx(initial_rx_to_client.len());
+            if let Some((reg, owner)) = &user_traffic {
+                reg.record_rx(owner, initial_rx_to_client.len());
+            }
+        }
+    }
+
+    if !pre_failed && !initial_tx_to_node.is_empty() {
+        metrics.record_tx(initial_tx_to_node.len());
+        if let Some((reg, owner)) = &user_traffic {
+            reg.record_tx(owner, initial_tx_to_node.len());
+        }
+        match Header::new(
+            CONTROLLER_UUID,
+            &node_uuid,
+            kind.data_type(),
+            route.clone(),
+        ) {
+            Ok(hdr) => {
+                if tx
+                    .send_message(hdr, &kind.data_msg(seq, initial_tx_to_node))
+                    .await
+                    .is_err()
+                {
+                    pre_failed = true;
                 } else {
-                    std::future::pending::<()>().await;
-                }
-            } => break,
-            maybe = rx.recv() => {
-                match maybe {
-                    Some(data) => {
-                        if wr.write_all(&data).await.is_err() {
-                            break;
-                        }
-                        metrics.record_rx(data.len());
-                    }
-                    None => break,
+                    fin_tracker.mark_remote_started(seq);
                 }
             }
-            res = rd.read(&mut buf) => {
-                match res {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        metrics.record_tx(n);
-                        let hdr = match Header::new(
-                            CONTROLLER_UUID,
-                            &node_uuid,
-                            kind.data_type(),
-                            route.clone(),
-                        ) {
-                            Ok(h) => h,
-                            Err(_) => break,
-                        };
-                        if tx
-                            .send_message(
-                                hdr,
-                                &kind.data_msg(seq, Bytes::copy_from_slice(&buf[..n])),
-                            )
-                            .await
-                            .is_err()
-                        {
-                            break;
+            Err(_) => pre_failed = true,
+        }
+    }
+
+    if !pre_failed {
+        loop {
+            tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(w) = close_rx.as_mut() {
+                        wait_closed(w).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => break,
+                maybe = rx.recv() => {
+                    match maybe {
+                        Some(data) => {
+                            if wr.write_all(&data).await.is_err() {
+                                break;
+                            }
+                            metrics.record_rx(data.len());
+                            if let Some((reg, owner)) = &user_traffic {
+                                reg.record_rx(owner, data.len());
+                            }
                         }
-                        fin_tracker.mark_remote_started(seq);
+                        None => break,
+                    }
+                }
+                res = rd.read(&mut buf), if !client_tx_closed => {
+                    match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            metrics.record_tx(n);
+                            if let Some((reg, owner)) = &user_traffic {
+                                reg.record_tx(owner, n);
+                            }
+                            let hdr = match Header::new(
+                                CONTROLLER_UUID,
+                                &node_uuid,
+                                kind.data_type(),
+                                route.clone(),
+                            ) {
+                                Ok(h) => h,
+                                Err(_) => break,
+                            };
+                            if tx
+                                .send_message(
+                                    hdr,
+                                    &kind.data_msg(seq, Bytes::copy_from_slice(&buf[..n])),
+                                )
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            fin_tracker.mark_remote_started(seq);
+                        }
                     }
                 }
             }
@@ -214,6 +270,9 @@ pub async fn bridge_local_tcp(
         }
     }
     metrics.on_close();
+    if let Some((reg, owner)) = &user_traffic {
+        reg.record_conn_close(owner);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

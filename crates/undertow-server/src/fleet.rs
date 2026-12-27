@@ -44,6 +44,10 @@ struct PersistedFleetState {
     trusted_roots: Vec<(String, u64)>,
     revoked_serials: Vec<u64>,
     #[serde(default)]
+    revoked_uuids: Vec<String>,
+    #[serde(default)]
+    revoked_pubkeys: Vec<String>,
+    #[serde(default)]
     rotation_records: Vec<String>,
 }
 
@@ -171,6 +175,18 @@ impl FleetRegistry {
                 }
                 for s in p.revoked_serials {
                     initial_revocation.serials.insert(s);
+                }
+                for u in p.revoked_uuids {
+                    initial_revocation.uuids.insert(u);
+                }
+                for pk_hex in p.revoked_pubkeys {
+                    if let Ok(b) = hex::decode(&pk_hex) {
+                        if b.len() == 32 {
+                            let mut arr = [0u8; 32];
+                            arr.copy_from_slice(&b);
+                            initial_revocation.pubkeys.insert(arr);
+                        }
+                    }
                 }
             }
         }
@@ -481,10 +497,18 @@ impl FleetRegistry {
         let mut new_nodes = 0usize;
         let mut conflicts = 0usize;
         for rec in &snap.nodes {
-            match inner.nodes.get(&rec.uuid) {
-                None => new_nodes += 1,
-                Some(existing) if existing.ed25519_pub != rec.ed25519_pub => conflicts += 1,
-                Some(_) => {}
+            let uuid_conflict = inner
+                .nodes
+                .get(&rec.uuid)
+                .is_some_and(|existing| existing.ed25519_pub != rec.ed25519_pub);
+            let pk_conflict = inner
+                .by_pubkey
+                .get(&rec.ed25519_pub)
+                .is_some_and(|existing_uuid| existing_uuid != &rec.uuid);
+            if uuid_conflict || pk_conflict {
+                conflicts += 1;
+            } else if !inner.nodes.contains_key(&rec.uuid) {
+                new_nodes += 1;
             }
         }
         let rev_view = self.revocation.snapshot_view();
@@ -492,7 +516,17 @@ impl FleetRegistry {
             .revoked_uuids
             .iter()
             .filter(|u| !rev_view.uuids.contains(*u))
-            .count();
+            .count()
+            + snap
+                .revoked_pubkeys
+                .iter()
+                .filter(|pk| !rev_view.pubkeys.contains(*pk))
+                .count()
+            + snap
+                .revoked_serials
+                .iter()
+                .filter(|s| !rev_view.serials.contains(*s))
+                .count();
         Ok((
             inner.revision,
             snap.revision,
@@ -579,28 +613,33 @@ impl FleetRegistry {
         let trust_roots = self.trust_roots();
         let inner = self.inner.lock().unwrap();
         let nodes = inner.nodes.values().cloned().collect();
+        let revision = inner.revision.max(1);
+        let used_enroll_serials: Vec<u64> = inner.used_enroll_serials.iter().copied().collect();
+        drop(inner);
+
+        // Lossless union of both Fleet revocation source and NodeSecurityRegistry (P0-08):
+        // preserves off-roster UUIDs, imported pubkeys, and imported serials across round-trips.
+        let fleet_view = self.revocation.snapshot_view();
+        let sec_view = security.revocation_view();
+        let mut uuids: Vec<String> = fleet_view.uuids.union(&sec_view.uuids).cloned().collect();
+        uuids.sort();
+        let mut pubkeys: Vec<[u8; 32]> = fleet_view.pubkeys.union(&sec_view.pubkeys).copied().collect();
+        pubkeys.sort();
+        let mut serials: Vec<u64> = fleet_view.serials.union(&sec_view.serials).copied().collect();
+        serials.sort_unstable();
+
         let mut snap = FleetStateSnapshot {
-            revision: inner.revision.max(1),
+            revision,
             issued_at: 0,
             issuer_pub: self.root_pubkey(),
             trusted_roots: trust_roots,
             nodes,
-            revoked_uuids: inner
-                .nodes
-                .keys()
-                .filter(|u| self.revocation.is_uuid_revoked(u))
-                .cloned()
-                .collect(),
-            revoked_pubkeys: Vec::new(),
-            revoked_serials: security.revoked_serials_list(),
-            used_enroll_serials: inner.used_enroll_serials.iter().copied().collect(),
+            revoked_uuids: uuids,
+            revoked_pubkeys: pubkeys,
+            revoked_serials: serials,
+            used_enroll_serials,
             signature: [0u8; 64],
         };
-        drop(inner);
-        {
-            let view = self.revocation.snapshot_view();
-            snap.revoked_pubkeys = view.pubkeys.into_iter().collect();
-        }
         snap.sign(&self.root, now_unix_secs())
             .map_err(|e| e.to_string())?;
         Ok(snap)
@@ -620,6 +659,14 @@ impl FleetRegistry {
         let mut new_nodes = inner.nodes.clone();
         let mut new_by_pk = inner.by_pubkey.clone();
         for rec in &snap.nodes {
+            if let Some(existing_node) = new_nodes.get(&rec.uuid) {
+                if existing_node.ed25519_pub != rec.ed25519_pub {
+                    return Err(format!(
+                        "snapshot key binding conflict for uuid {}",
+                        rec.uuid
+                    ));
+                }
+            }
             if let Some(existing) = new_by_pk.get(&rec.ed25519_pub) {
                 if existing != &rec.uuid {
                     return Err(format!(
@@ -685,19 +732,17 @@ impl FleetRegistry {
         nodes.sort_by(|a, b| a.uuid.cmp(&b.uuid));
         let mut used: Vec<u64> = inner.used_enroll_serials.iter().copied().collect();
         used.sort_unstable();
-        let mut trusted: Vec<(String, u64)> = inner
-            .extra_trust_roots
-            .iter()
-            .map(|(k, v)| (hex::encode(k), *v))
-            .collect();
+        let mut trusted: Vec<(String, u64)> = inner.extra_trust_roots.iter().map(|(k, v)| (hex::encode(k), *v)).collect();
         trusted.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut rev_serials: Vec<u64> = self
-            .revocation
-            .snapshot_view()
-            .serials
-            .into_iter()
-            .collect();
-        rev_serials.sort_unstable();
+        let rev = self.revocation.snapshot_view();
+        let (mut revoked_serials, mut revoked_uuids, mut revoked_pubkeys): (Vec<u64>, Vec<String>, Vec<String>) = (
+            rev.serials.into_iter().collect(),
+            rev.uuids.into_iter().collect(),
+            rev.pubkeys.into_iter().map(hex::encode).collect(),
+        );
+        revoked_serials.sort_unstable();
+        revoked_uuids.sort();
+        revoked_pubkeys.sort();
 
         let state = PersistedFleetState {
             version: FLEET_FILE_VERSION,
@@ -707,7 +752,9 @@ impl FleetRegistry {
             nodes,
             used_enroll_serials: used,
             trusted_roots: trusted,
-            revoked_serials: rev_serials,
+            revoked_serials,
+            revoked_uuids,
+            revoked_pubkeys,
             rotation_records: inner.rotation_records.clone(),
         };
         let mut bytes = serde_json::to_vec_pretty(&state)?;
@@ -723,20 +770,12 @@ fn inner_snapshot(m: &Mutex<FleetInner>) -> FleetInner {
 
 fn normalize_scopes(scopes: &[String]) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
-    for s in scopes {
-        let t = s.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if !out.iter().any(|x| x == t) {
-            out.push(t.to_string());
+    for s in scopes.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
         }
     }
-    if out.is_empty() {
-        out.push(SCOPE_RELAY.to_string());
-    }
-    // Every node cert needs relay scope to participate in the topology.
-    if !out.iter().any(|s| s == SCOPE_RELAY || s == "*") {
+    if out.is_empty() || !out.iter().any(|s| s == SCOPE_RELAY || s == "*") {
         out.push(SCOPE_RELAY.to_string());
     }
     Ok(out)

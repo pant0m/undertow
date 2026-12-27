@@ -20,6 +20,8 @@ use crate::services::common::{AckKind, AckRegistry, FinTracker};
 use crate::services::desired_tunnels::DesiredTunnelRegistry;
 use crate::services::file::{self, ServerFileRegistry};
 use crate::services::forward::ForwardRegistry;
+use crate::services::listeners::ServerListenerRegistry;
+use crate::services::proxy_acl::ProxyAclRegistry;
 use crate::services::session::SessionRegistry;
 use crate::services::socks::SocksRegistry;
 use crate::{heartbeat, link, services};
@@ -54,7 +56,10 @@ pub(crate) struct ControllerInner {
     pub(crate) forwards: ForwardRegistry,
     pub(crate) backwards: BackwardRegistry,
     pub(crate) desired_tunnels: DesiredTunnelRegistry,
-    pub(crate) allowlist: ProxyAllowlistRegistry,
+    pub(crate) allowlist: Arc<ProxyAllowlistRegistry>,
+    pub(crate) proxy_acl: ProxyAclRegistry,
+    pub(crate) listeners: ServerListenerRegistry,
+    pub(crate) rtt: heartbeat::RttTracker,
 
     pub(crate) socks_tcp_mux: Arc<StreamMux>,
     pub(crate) forward_mux: Arc<StreamMux>,
@@ -366,7 +371,7 @@ impl Controller {
         let connect_hint = match &config.mode {
             ControllerMode::Active { connect } => Some(connect.as_str()),
             ControllerMode::ActiveList { connects } => connects.first().map(String::as_str),
-            ControllerMode::Passive { .. } => None,
+            ControllerMode::Passive { .. } | ControllerMode::Standby => None,
         };
         let endpoint = config.endpoint_with_security(
             connect_hint,
@@ -384,7 +389,9 @@ impl Controller {
                 let addr = l.local_addr()?;
                 (Some(l), Some(addr))
             }
-            ControllerMode::Active { .. } | ControllerMode::ActiveList { .. } => (None, None),
+            ControllerMode::Active { .. }
+            | ControllerMode::ActiveList { .. }
+            | ControllerMode::Standby => (None, None),
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -399,24 +406,43 @@ impl Controller {
             None => None,
         };
         let audit_hub = crate::audit::AuditHub::new(audit.is_some());
-        let tunnels_state_path = config.tunnels_state_file.clone().or_else(|| {
-            config.identity_file.as_deref().and_then(|id| {
-                id.parent().filter(|p| !p.as_os_str().is_empty()).map(|d| {
-                    let stem = id
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "server".to_string());
-                    d.join(format!("{stem}.tunnels_state.json"))
-                })
+        let sibling_state = |suffix: &str| {
+            config.identity_file.as_deref().map(|id| {
+                let d = id
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let stem = id
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "server".to_string());
+                d.join(format!("{stem}.{suffix}"))
             })
-        });
+        };
+        let tunnels_state_path = config
+            .tunnels_state_file
+            .clone()
+            .or_else(|| sibling_state("tunnels_state.json"));
+        let acl_state_path = sibling_state("proxy_acl.json");
+        let listeners_state_path = sibling_state("listeners_state.json");
         let desired_tunnels = DesiredTunnelRegistry::open(
             security.server_identity(),
             tunnels_state_path,
             config.auto_restore_tunnels,
         )?;
-        let allowlist = ProxyAllowlistRegistry::new(config.proxy_require_allowlist);
+        let allowlist = Arc::new(ProxyAllowlistRegistry::new(config.proxy_require_allowlist));
+        let proxy_acl = ProxyAclRegistry::open(acl_state_path);
+        let listeners = ServerListenerRegistry::open(listeners_state_path);
+        if let Some(addr) = bound_addr {
+            listeners.register_primary(
+                addr,
+                endpoint.wire_mode,
+                endpoint.tls_enable,
+                endpoint.ws_path.clone(),
+                endpoint.domain.clone(),
+            );
+        }
         let inner = Arc::new(ControllerInner {
             config,
             audit,
@@ -443,6 +469,9 @@ impl Controller {
             backwards: BackwardRegistry::default(),
             desired_tunnels,
             allowlist,
+            proxy_acl,
+            listeners,
+            rtt: heartbeat::RttTracker::default(),
             socks_tcp_mux: Arc::new(StreamMux::new()),
             forward_mux: Arc::new(StreamMux::new()),
             backward_mux: Arc::new(StreamMux::new()),
@@ -453,6 +482,8 @@ impl Controller {
             link::run_root_supervisor(sup_inner, passive_listener).await;
         });
         heartbeat::spawn_heartbeat_if_enabled(inner.clone());
+        services::desired_tunnels::spawn_ttl_reaper(inner.clone());
+        services::listeners::spawn_restore_persisted(inner.clone());
 
         Ok(Self {
             inner,

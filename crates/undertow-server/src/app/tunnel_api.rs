@@ -1,10 +1,12 @@
 use std::net::{IpAddr, SocketAddr};
 
 use crate::config::{BackwardServiceInfo, ForwardServiceInfo, NodeStatusReport, SocksServiceInfo};
-use crate::services::allowlist::AllowlistEntryView;
+use crate::services::allowlist::{AllowlistEntryView, AllowlistUserStatsView};
 use crate::services::desired_tunnels::DesiredTunnelView;
+use crate::services::listeners::{ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView};
+use crate::services::proxy_acl::{ProxyAclPolicy, ProxyAclView};
 use crate::services::session::InteractiveSessionHandle;
-use crate::services::{backward, forward, session, socks};
+use crate::services::{backward, forward, listeners, session, socks};
 
 use super::{load_ssh_certificate, Controller};
 
@@ -30,17 +32,42 @@ impl Controller {
         name: &str,
         auto_restore: bool,
     ) -> anyhow::Result<(SocketAddr, String)> {
+        self.socks_start_with_ttl(
+            node_uuid,
+            bind_spec,
+            username,
+            password,
+            name,
+            auto_restore,
+            None,
+        )
+        .await
+        .map(|(addr, id, _)| (addr, id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn socks_start_with_ttl(
+        &self,
+        node_uuid: &str,
+        bind_spec: &str,
+        username: &str,
+        password: &str,
+        name: &str,
+        auto_restore: bool,
+        ttl_secs: Option<u64>,
+    ) -> anyhow::Result<(SocketAddr, String, Option<u64>)> {
         let addr = socks::start_socks(&self.inner, node_uuid, bind_spec, username, password).await?;
-        let id = self.inner.desired_tunnels.record_socks(
+        let (id, eff_ttl) = self.inner.desired_tunnels.record_socks_with_ttl(
             node_uuid,
             &addr.to_string(),
             username,
             password,
             name,
             auto_restore,
+            ttl_secs,
         );
         self.inner.bump_epoch();
-        Ok((addr, id))
+        Ok((addr, id, eff_ttl))
     }
 
     pub async fn socks_stop(&self, node_uuid: &str) -> anyhow::Result<bool> {
@@ -104,22 +131,54 @@ impl Controller {
         name: &str,
         auto_restore: bool,
     ) -> anyhow::Result<(SocketAddr, String)> {
+        self.forward_start_with_ttl(
+            node_uuid,
+            local_bind_spec,
+            remote_addr,
+            name,
+            auto_restore,
+            None,
+        )
+        .await
+        .map(|(addr, id, _)| (addr, id))
+    }
+
+    pub async fn forward_start_with_ttl(
+        &self,
+        node_uuid: &str,
+        local_bind_spec: &str,
+        remote_addr: &str,
+        name: &str,
+        auto_restore: bool,
+        ttl_secs: Option<u64>,
+    ) -> anyhow::Result<(SocketAddr, String, Option<u64>)> {
         let addr =
             forward::start_forward(&self.inner, node_uuid, local_bind_spec, remote_addr).await?;
-        let id = self.inner.desired_tunnels.record_forward(
+        let (id, eff_ttl) = self.inner.desired_tunnels.record_forward_with_ttl(
             node_uuid,
             &addr.to_string(),
             remote_addr,
             name,
             auto_restore,
+            ttl_secs,
         );
         self.inner.bump_epoch();
-        Ok((addr, id))
+        Ok((addr, id, eff_ttl))
     }
 
     pub async fn forward_stop(&self, node_uuid: &str, choice: usize) -> anyhow::Result<usize> {
+        self.forward_stop_verified(node_uuid, choice, None).await
+    }
+
+    pub async fn forward_stop_verified(
+        &self,
+        node_uuid: &str,
+        choice: usize,
+        expected_addr: Option<&str>,
+    ) -> anyhow::Result<usize> {
         let before = self.inner.forwards.info(node_uuid);
-        let removed = forward::stop_forward(&self.inner, node_uuid, choice).await?;
+        let removed =
+            forward::stop_forward_verified(&self.inner, node_uuid, choice, expected_addr).await?;
         if choice == 0 {
             self.inner
                 .desired_tunnels
@@ -173,13 +232,31 @@ impl Controller {
         name: &str,
         auto_restore: bool,
     ) -> anyhow::Result<String> {
+        self.backward_start_with_ttl(node_uuid, lport, rport, name, auto_restore, None)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    pub async fn backward_start_with_ttl(
+        &self,
+        node_uuid: &str,
+        lport: &str,
+        rport: &str,
+        name: &str,
+        auto_restore: bool,
+        ttl_secs: Option<u64>,
+    ) -> anyhow::Result<(String, Option<u64>)> {
         backward::start_backward(&self.inner, node_uuid, lport, rport).await?;
-        let id = self
-            .inner
-            .desired_tunnels
-            .record_backward(node_uuid, rport, lport, name, auto_restore);
+        let (id, eff_ttl) = self.inner.desired_tunnels.record_backward_with_ttl(
+            node_uuid,
+            rport,
+            lport,
+            name,
+            auto_restore,
+            ttl_secs,
+        );
         self.inner.bump_epoch();
-        Ok(id)
+        Ok((id, eff_ttl))
     }
 
     pub async fn backward_stop(
@@ -218,12 +295,16 @@ impl Controller {
         self.inner.desired_tunnels.list_views()
     }
 
-    pub fn set_tunnel_auto_restore(&self, rule_id: &str, enabled: bool) -> Option<DesiredTunnelView> {
-        let res = self.inner.desired_tunnels.set_auto_restore(rule_id, enabled);
+    pub fn set_tunnel_auto_restore(
+        &self,
+        rule_id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<Option<DesiredTunnelView>> {
+        let res = self.inner.desired_tunnels.set_auto_restore(rule_id, enabled)?;
         if res.is_some() {
             self.inner.bump_epoch();
         }
-        res
+        Ok(res)
     }
 
     pub fn allowlist_enforced(&self) -> bool {
@@ -255,6 +336,60 @@ impl Controller {
 
     pub fn allowlist_list(&self) -> Vec<AllowlistEntryView> {
         self.inner.allowlist.list()
+    }
+
+    pub fn allowlist_user_stats(&self) -> Vec<AllowlistUserStatsView> {
+        self.inner.allowlist.user_stats()
+    }
+
+    pub fn proxy_acl_view(&self) -> ProxyAclView {
+        self.inner.proxy_acl.view()
+    }
+
+    pub fn update_proxy_acl(
+        &self,
+        policy: ProxyAclPolicy,
+        expected_version: Option<u64>,
+    ) -> anyhow::Result<ProxyAclView> {
+        let view = self.inner.proxy_acl.update(policy, expected_version)?;
+        self.inner.bump_epoch();
+        Ok(view)
+    }
+
+    pub fn node_rtt(&self, node_uuid: &str) -> (Option<u64>, u64) {
+        self.inner.rtt.snapshot(node_uuid)
+    }
+
+    pub async fn add_listener(&self, spec: ListenerSpec) -> anyhow::Result<ServerListenerView> {
+        listeners::add_listener(&self.inner, spec).await
+    }
+
+    pub async fn remove_listener(&self, id: &str) -> anyhow::Result<bool> {
+        listeners::remove_listener(&self.inner, id).await
+    }
+
+    pub fn list_listeners(&self) -> Vec<ServerListenerView> {
+        self.inner.listeners.list_listeners()
+    }
+
+    pub async fn add_active_dial(&self, spec: ActiveDialSpec) -> anyhow::Result<ActiveDialView> {
+        listeners::add_active_dial(&self.inner, spec).await
+    }
+
+    pub async fn remove_active_dial(&self, id: &str) -> anyhow::Result<bool> {
+        listeners::remove_active_dial(&self.inner, id).await
+    }
+
+    pub fn list_active_dials(&self) -> Vec<ActiveDialView> {
+        self.inner.listeners.list_active_dials()
+    }
+
+    pub fn listeners_load_error(&self) -> Option<String> {
+        self.inner.listeners.load_error()
+    }
+
+    pub fn subscribe_epoch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.subscribe_epoch()
     }
 
     pub fn backward_info(&self, node_uuid: &str) -> Vec<BackwardServiceInfo> {

@@ -13,6 +13,8 @@ pub enum ControllerMode {
     Passive { listen: String },
     Active { connect: String },
     ActiveList { connects: Vec<String> },
+    /// Zero-listener boot: controller stays online while listeners/dials are added via Web Console.
+    Standby,
 }
 
 #[derive(Clone)]
@@ -181,6 +183,31 @@ impl ControllerConfig {
             frame_observer: self.frame_observer.clone(),
             ..Default::default()
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn endpoint_for_override(
+        &self,
+        wire_mode: WireMode,
+        tls_enable: bool,
+        ws_path: Option<String>,
+        domain_override: Option<&str>,
+        connect_addr: Option<&str>,
+        server_identity: &IdentityKeyPair,
+        keyring: &E2eKeyring,
+    ) -> EndpointConfig {
+        let mut ep = self.endpoint_with_security(connect_addr, server_identity, keyring);
+        ep.wire_mode = wire_mode;
+        ep.tls_enable = tls_enable || wire_mode == WireMode::Quic;
+        ep.ws_path = ws_path;
+        if let Some(d) = domain_override {
+            ep.domain = d.to_string();
+        }
+        if wire_mode != WireMode::Ws {
+            ep.wire_profile = None;
+            ep.ticket_verifier = None;
+        }
+        ep
     }
 }
 

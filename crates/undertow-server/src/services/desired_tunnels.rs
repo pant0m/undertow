@@ -44,6 +44,7 @@ pub enum TunnelRestoreStatus {
     WaitingNode,
     Restoring,
     Restored,
+    Expiring,
     Failed { reason: String },
 }
 
@@ -63,6 +64,8 @@ struct StoredTunnelRule {
     password_enc: String,
     #[serde(default = "default_true")]
     auto_restore: bool,
+    #[serde(default)]
+    expires_at_ms: Option<u64>,
     #[serde(default)]
     updated_at_ms: u64,
 }
@@ -89,6 +92,8 @@ pub struct DesiredTunnelView {
     pub target_addr: String,
     pub has_auth: bool,
     pub auto_restore: bool,
+    pub expires_at_ms: Option<u64>,
+    pub remaining_secs: Option<u64>,
     pub restore_status: TunnelRestoreStatus,
     pub updated_at_ms: u64,
 }
@@ -186,7 +191,11 @@ impl DesiredTunnelRegistry {
                         path.display()
                     );
                 }
+                let now = now_ms();
                 for r in doc.rules.into_iter().take(MAX_DESIRED_RULES) {
+                    if r.expires_at_ms.is_some_and(|exp| exp <= now) {
+                        continue;
+                    }
                     if r.auto_restore {
                         rules.push(RuleEntry {
                             stored: r,
@@ -234,7 +243,8 @@ impl DesiredTunnelRegistry {
         }
     }
 
-    pub fn record_socks(
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_socks_with_ttl(
         &self,
         node_uuid: &str,
         listen_addr: &str,
@@ -242,9 +252,14 @@ impl DesiredTunnelRegistry {
         password: &str,
         name: &str,
         auto_restore: bool,
-    ) -> String {
+        ttl_secs: Option<u64>,
+    ) -> (String, Option<u64>) {
         let password_enc =
             seal_password(&self.seal_key, node_uuid, listen_addr, password).unwrap_or_default();
+        let now = now_ms();
+        let eff_ttl = ttl_secs.filter(|&s| s > 0).map(|s| s.clamp(5, 30 * 86_400));
+        let expires_at_ms = eff_ttl.map(|s| now.saturating_add(s.saturating_mul(1000)));
+        let auto_restore = if eff_ttl.is_some() { false } else { auto_restore };
         let mut guard = self.inner.lock().unwrap();
         guard
             .rules
@@ -261,22 +276,28 @@ impl DesiredTunnelRegistry {
                 username: username.to_string(),
                 password_enc,
                 auto_restore,
-                updated_at_ms: now_ms(),
+                expires_at_ms,
+                updated_at_ms: now,
             },
             status: TunnelRestoreStatus::Active,
         });
         self.persist_locked(&guard.rules);
-        id
+        (id, eff_ttl)
     }
 
-    pub fn record_forward(
+    pub fn record_forward_with_ttl(
         &self,
         node_uuid: &str,
         listen_addr: &str,
         remote_addr: &str,
         name: &str,
         auto_restore: bool,
-    ) -> String {
+        ttl_secs: Option<u64>,
+    ) -> (String, Option<u64>) {
+        let now = now_ms();
+        let eff_ttl = ttl_secs.filter(|&s| s > 0).map(|s| s.clamp(5, 30 * 86_400));
+        let expires_at_ms = eff_ttl.map(|s| now.saturating_add(s.saturating_mul(1000)));
+        let auto_restore = if eff_ttl.is_some() { false } else { auto_restore };
         let mut guard = self.inner.lock().unwrap();
         guard.rules.retain(|r| {
             !(r.stored.node_uuid == node_uuid
@@ -295,22 +316,28 @@ impl DesiredTunnelRegistry {
                 username: String::new(),
                 password_enc: String::new(),
                 auto_restore,
-                updated_at_ms: now_ms(),
+                expires_at_ms,
+                updated_at_ms: now,
             },
             status: TunnelRestoreStatus::Active,
         });
         self.persist_locked(&guard.rules);
-        id
+        (id, eff_ttl)
     }
 
-    pub fn record_backward(
+    pub fn record_backward_with_ttl(
         &self,
         node_uuid: &str,
         rport: &str,
         lport: &str,
         name: &str,
         auto_restore: bool,
-    ) -> String {
+        ttl_secs: Option<u64>,
+    ) -> (String, Option<u64>) {
+        let now = now_ms();
+        let eff_ttl = ttl_secs.filter(|&s| s > 0).map(|s| s.clamp(5, 30 * 86_400));
+        let expires_at_ms = eff_ttl.map(|s| now.saturating_add(s.saturating_mul(1000)));
+        let auto_restore = if eff_ttl.is_some() { false } else { auto_restore };
         let mut guard = self.inner.lock().unwrap();
         guard.rules.retain(|r| {
             !(r.stored.node_uuid == node_uuid
@@ -329,12 +356,13 @@ impl DesiredTunnelRegistry {
                 username: String::new(),
                 password_enc: String::new(),
                 auto_restore,
-                updated_at_ms: now_ms(),
+                expires_at_ms,
+                updated_at_ms: now,
             },
             status: TunnelRestoreStatus::Active,
         });
         self.persist_locked(&guard.rules);
-        id
+        (id, eff_ttl)
     }
 
     pub fn remove_socks(&self, node_uuid: &str) {
@@ -400,11 +428,18 @@ impl DesiredTunnelRegistry {
         }
     }
 
-    pub fn set_auto_restore(&self, rule_id: &str, enabled: bool) -> Option<DesiredTunnelView> {
+    pub fn set_auto_restore(
+        &self,
+        rule_id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<Option<DesiredTunnelView>> {
         let mut guard = self.inner.lock().unwrap();
         let mut found = None;
         for r in &mut guard.rules {
             if r.stored.id == rule_id {
+                if enabled && r.stored.expires_at_ms.is_some() {
+                    anyhow::bail!("限时 TTL 规则不可开启重启自动恢复。");
+                }
                 r.stored.auto_restore = enabled;
                 r.stored.updated_at_ms = now_ms();
                 found = Some(to_view(r));
@@ -414,7 +449,7 @@ impl DesiredTunnelRegistry {
         if found.is_some() {
             self.persist_locked(&guard.rules);
         }
-        found
+        Ok(found)
     }
 
     pub fn list_views(&self) -> Vec<DesiredTunnelView> {
@@ -430,8 +465,12 @@ impl DesiredTunnelRegistry {
         if !guard.in_flight_nodes.insert(node_uuid.to_string()) {
             return Vec::new();
         }
+        let now = now_ms();
         let mut pending = Vec::new();
         for r in &mut guard.rules {
+            if r.stored.expires_at_ms.is_some_and(|exp| exp <= now) {
+                continue;
+            }
             if r.stored.node_uuid == node_uuid
                 && r.stored.auto_restore
                 && matches!(
@@ -459,9 +498,47 @@ impl DesiredTunnelRegistry {
             entry.status = status;
         }
     }
+
+    /// Marks expired rules as `Expiring` without deleting them until stop is confirmed (P0-05).
+    fn claim_expired(&self, now: u64) -> Vec<StoredTunnelRule> {
+        let mut guard = self.inner.lock().unwrap();
+        let mut expired = Vec::new();
+        for r in &mut guard.rules {
+            if r.stored.expires_at_ms.is_some_and(|exp| exp <= now)
+                && !matches!(r.status, TunnelRestoreStatus::Expiring)
+            {
+                r.status = TunnelRestoreStatus::Expiring;
+                expired.push(r.stored.clone());
+            }
+        }
+        expired
+    }
+
+    fn remove_rule_by_id(&self, rule_id: &str) {
+        let mut guard = self.inner.lock().unwrap();
+        let before = guard.rules.len();
+        guard.rules.retain(|r| r.stored.id != rule_id);
+        if guard.rules.len() != before {
+            self.persist_locked(&guard.rules);
+        }
+    }
+
+    fn rule_still_matches(&self, rule_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .rules
+            .iter()
+            .any(|r| r.stored.id == rule_id)
+    }
 }
 
 fn to_view(entry: &RuleEntry) -> DesiredTunnelView {
+    let now = now_ms();
+    let remaining_secs = entry
+        .stored
+        .expires_at_ms
+        .map(|exp| exp.saturating_sub(now) / 1000);
     DesiredTunnelView {
         id: entry.stored.id.clone(),
         node_uuid: entry.stored.node_uuid.clone(),
@@ -471,9 +548,121 @@ fn to_view(entry: &RuleEntry) -> DesiredTunnelView {
         target_addr: entry.stored.target_addr.clone(),
         has_auth: !entry.stored.username.is_empty() || !entry.stored.password_enc.is_empty(),
         auto_restore: entry.stored.auto_restore,
+        expires_at_ms: entry.stored.expires_at_ms,
+        remaining_secs,
         restore_status: entry.status.clone(),
         updated_at_ms: entry.stored.updated_at_ms,
     }
+}
+
+/// Spawns a 1s background reaper that stops TTL-expiring temporary tunnels concurrently,
+/// verifies exact instance match & real stop outcome before removing records (P0-05).
+pub(crate) fn spawn_ttl_reaper(inner: Arc<ControllerInner>) {
+    tokio::spawn(async move {
+        let mut shutdown_rx = inner.subscribe_shutdown();
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                    if inner.is_shutdown() {
+                        break;
+                    }
+                    let expired = inner.desired_tunnels.claim_expired(now_ms());
+                    for rule in expired {
+                        let task_inner = inner.clone();
+                        tokio::spawn(async move {
+                            // Verify rule was not already manually replaced/removed before stopping!
+                            if !task_inner.desired_tunnels.rule_still_matches(&rule.id) {
+                                return;
+                            }
+                            let stop_res: anyhow::Result<bool> = match rule.kind {
+                                DesiredTunnelKind::Socks => {
+                                    let matches_live = task_inner
+                                        .socks
+                                        .info(&rule.node_uuid)
+                                        .is_some_and(|s| s.listen_addr.to_string() == rule.listen_addr);
+                                    if matches_live {
+                                        socks::stop_socks(&task_inner, &rule.node_uuid).await
+                                    } else {
+                                        Ok(false)
+                                    }
+                                }
+                                DesiredTunnelKind::Forward => {
+                                    let matches_live = task_inner
+                                        .forwards
+                                        .info(&rule.node_uuid)
+                                        .into_iter()
+                                        .any(|f| f.local_addr.to_string() == rule.listen_addr);
+                                    if matches_live {
+                                        forward::stop_forward_verified(
+                                            &task_inner,
+                                            &rule.node_uuid,
+                                            0,
+                                            Some(&rule.listen_addr),
+                                        )
+                                        .await
+                                        .map(|n| n > 0)
+                                    } else {
+                                        Ok(false)
+                                    }
+                                }
+                                DesiredTunnelKind::Backward => {
+                                    let matches_live = task_inner
+                                        .backwards
+                                        .info(&rule.node_uuid)
+                                        .into_iter()
+                                        .any(|b| b.rport == rule.listen_addr);
+                                    if !matches_live {
+                                        Ok(false)
+                                    } else if task_inner.ensure_node_online(&rule.node_uuid).is_err() {
+                                        // Node already offline; service is no longer active.
+                                        Ok(false)
+                                    } else {
+                                        backward::stop_backward(
+                                            &task_inner,
+                                            &rule.node_uuid,
+                                            0,
+                                            Some(rule.listen_addr.clone()),
+                                        )
+                                        .await
+                                        .map(|n| n > 0)
+                                    }
+                                }
+                            };
+
+                            match stop_res {
+                                Ok(actually_stopped) => {
+                                    task_inner.desired_tunnels.remove_rule_by_id(&rule.id);
+                                    if actually_stopped {
+                                        task_inner.audit_event(
+                                            AuditEvent::new(AuditAction::TunnelClosed, AuditOutcome::Success)
+                                                .with_subject(format!("{:?}:{}", rule.kind, rule.node_uuid))
+                                                .with_detail("ttl_expired"),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(rule = %rule.id, error = %e, "TTL tunnel expiration stop failed");
+                                    task_inner.desired_tunnels.update_status(
+                                        &rule.id,
+                                        TunnelRestoreStatus::Failed {
+                                            reason: format!("到期停止失败: {e}"),
+                                        },
+                                    );
+                                    task_inner.audit_event(
+                                        AuditEvent::new(AuditAction::TunnelClosed, AuditOutcome::Error)
+                                            .with_subject(format!("{:?}:{}", rule.kind, rule.node_uuid))
+                                            .with_detail("ttl_expire_stop_failed"),
+                                    );
+                                }
+                            }
+                            task_inner.bump_epoch();
+                        });
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Spawns automatic replay of persisted `auto_restore = true` rules for `node_uuid`
@@ -492,9 +681,16 @@ pub(crate) fn maybe_restore_for_node(inner: Arc<ControllerInner>, node_uuid: Str
     }
     tokio::spawn(async move {
         for rule in pending {
-            if inner.is_shutdown() || inner.security.is_revoked(Some(&node_uuid), None) {
+            if inner.is_shutdown() {
+                break;
+            }
+            if inner.security.is_revoked(Some(&node_uuid), None) {
                 inner.desired_tunnels.purge_node(&node_uuid);
                 break;
+            }
+            if rule.expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
+                inner.desired_tunnels.remove_rule_by_id(&rule.id);
+                continue;
             }
             let outcome: anyhow::Result<()> = match rule.kind {
                 DesiredTunnelKind::Socks => {

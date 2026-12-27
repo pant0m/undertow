@@ -154,6 +154,7 @@ async fn main() -> Result<()> {
         &args.http_proxy,
     );
 
+    let web_enabled = args.web_console || args.web_manage || explicit_flags.contains("web-bind");
     let mode = match (&args.listen, args.connect.as_slice()) {
         (Some(l), []) if proxy == UpstreamProxy::Direct => {
             ControllerMode::Passive { listen: l.clone() }
@@ -164,11 +165,13 @@ async fn main() -> Result<()> {
         (None, many) if many.len() > 1 => ControllerMode::ActiveList {
             connects: many.to_vec(),
         },
+        (None, []) if web_enabled => ControllerMode::Standby,
         _ => anyhow::bail!(
             "specify either -l/--listen <port|ip:port> (without proxy), -c/--connect <ip:port>, --config <server.toml>, or run `undertow-server init` first"
         ),
     };
 
+    let is_standby = matches!(mode, ControllerMode::Standby);
     let fleet_secret = resolve_secret_with_toml(
         args.secret_file.as_deref(),
         &args.secret,
@@ -304,11 +307,11 @@ async fn main() -> Result<()> {
             None
         };
 
-    if args.daemon {
+    if args.daemon || (is_standby && args.exec.is_empty() && !std::io::stdin().is_terminal()) {
         return run_daemon_resident(controller, control_server).await;
     }
 
-    if !args.no_wait {
+    if !args.no_wait && !is_standby {
         if let Err(e) = controller
             .wait_until_ready(Duration::from_secs(args.ready_timeout.max(1)))
             .await

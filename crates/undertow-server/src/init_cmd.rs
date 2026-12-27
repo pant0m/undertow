@@ -75,6 +75,19 @@ fn toml_quote(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("{s:?}"))
 }
 
+fn shell_quote(p: &Path) -> String {
+    let s = p.display().to_string();
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':')
+        })
+    {
+        s
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 fn protocol_summary(down: &str, tls_enable: bool) -> &'static str {
     match (down, tls_enable) {
         ("raw", false) => "raw TCP (V3 证书双向认证 + ChaCha20-Poly1305 AEAD + E2E 加密)",
@@ -255,11 +268,17 @@ path = \"audit.jsonl\"\n",
     println!("    管理员令牌   : {} (0600)", tok_file.display());
     println!("    独立代理 Key : {} (0600)", key_file.display());
     if is_auto_dir {
-        println!("\n下一步直接零参数启动（会自动加载 {}）：", cfg_path.display());
-        println!("    undertow-server");
+        println!("\n下一步（2 步即用）：");
+        println!("  1) 零参数启动服务（自动加载 {}）：", cfg_path.display());
+        println!("       undertow-server");
+        println!("  2) 浏览器打开 {}，从本机受保护文件 {} 读取令牌登录（勿在公共终端或群聊粘贴）：", web_url, shell_quote(&tok_file));
+        println!("       cat {}", shell_quote(&tok_file));
     } else {
-        println!("\n下一步启动：");
-        println!("    undertow-server --config {}", cfg_path.display());
+        println!("\n下一步（2 步即用）：");
+        println!("  1) 启动服务：");
+        println!("       undertow-server --config {}", shell_quote(&cfg_path));
+        println!("  2) 浏览器打开 {}，从本机受保护文件 {} 读取令牌登录（勿在公共终端或群聊粘贴）：", web_url, shell_quote(&tok_file));
+        println!("       cat {}", shell_quote(&tok_file));
     }
     Ok(())
 }

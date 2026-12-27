@@ -9,6 +9,9 @@ pub mod common;
 pub mod desired_tunnels;
 pub mod file;
 pub mod forward;
+pub mod http_proxy;
+pub mod listeners;
+pub mod proxy_acl;
 pub mod session;
 pub mod socks;
 
@@ -25,6 +28,7 @@ pub(crate) async fn cleanup_node_services_ref(inner: &ControllerInner, node_uuid
     file::cleanup_files_for_node(inner, node_uuid);
     session::cleanup_sessions_for_node(inner, node_uuid);
     inner.acks.cancel_node(node_uuid);
+    inner.rtt.remove(node_uuid);
     inner.bump_epoch();
 }
 

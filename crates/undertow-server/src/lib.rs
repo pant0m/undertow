@@ -27,8 +27,10 @@ pub use config::{
     NodeStatusReport, SocksServiceInfo,
 };
 pub use security::StoreDurability;
-pub use services::allowlist::AllowlistEntryView;
+pub use services::allowlist::{AllowlistEntryView, AllowlistUserStatsView};
 pub use services::desired_tunnels::{DesiredTunnelKind, DesiredTunnelView, TunnelRestoreStatus};
+pub use services::listeners::{ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView};
+pub use services::proxy_acl::{ProxyAclPolicy, ProxyAclView};
 pub use services::session::{InteractiveSessionHandle, SessionEvent, SessionKind};
 
 pub use undertow_core::{FileProgress, ProgressCallback};

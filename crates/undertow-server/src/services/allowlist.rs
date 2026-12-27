@@ -1,8 +1,10 @@
-//! Dynamic per-user API-key IP allowlist (`curl` knock) for SOCKS5 and Forward listeners.
+//! Dynamic per-user API-key IP allowlist (`curl` knock) & per-user proxy traffic accounting.
 //!
 //! Disabled by default (opt-in via `--proxy-require-allowlist` or admin toggle in Web Console).
 //! When enabled, TCP connections from non-allowlisted source IPs are rejected immediately at
-//! accept() before any SOCKS5 or Forward handshake bytes are processed.
+//! accept() before any SOCKS5, HTTP CONNECT, or Forward handshake bytes are processed.
+//! Even when enforcement is off, allowlisted IPs still attribute TX/RX bytes and connections
+//! to their knocked operator for team visibility.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -25,6 +27,16 @@ struct AllowEntry {
     expires_at_ms: u64,
 }
 
+#[derive(Debug, Default, Clone)]
+struct UserTrafficAcc {
+    tx_bytes: u64,
+    rx_bytes: u64,
+    total_conns: u64,
+    active_conns: u64,
+    last_seen_ms: u64,
+    last_ip: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AllowlistEntryView {
     pub ip: String,
@@ -34,9 +46,22 @@ pub struct AllowlistEntryView {
     pub remaining_secs: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AllowlistUserStatsView {
+    pub owner: String,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub total_conns: u64,
+    pub active_conns: u64,
+    pub last_seen_ms: u64,
+    pub last_ip: String,
+    pub active_ips: usize,
+}
+
 pub(crate) struct ProxyAllowlistRegistry {
     enforced: AtomicBool,
     entries: Mutex<HashMap<IpAddr, AllowEntry>>,
+    user_stats: Mutex<HashMap<String, UserTrafficAcc>>,
 }
 
 impl Default for ProxyAllowlistRegistry {
@@ -57,6 +82,7 @@ impl ProxyAllowlistRegistry {
         Self {
             enforced: AtomicBool::new(enforced),
             entries: Mutex::new(HashMap::new()),
+            user_stats: Mutex::new(HashMap::new()),
         }
     }
 
@@ -68,7 +94,7 @@ impl ProxyAllowlistRegistry {
         self.enforced.store(enabled, Ordering::Release);
     }
 
-    /// Grants `ip` access to SOCKS5/Forward listeners on behalf of `owner` for `ttl_secs`.
+    /// Grants `ip` access to SOCKS5/HTTP/Forward listeners on behalf of `owner` for `ttl_secs`.
     pub fn grant(&self, ip: IpAddr, owner: &str, ttl_secs: u64) -> AllowlistEntryView {
         let clamped = ttl_secs.clamp(MIN_ALLOWLIST_TTL_SECS, MAX_ALLOWLIST_TTL_SECS);
         let now = Instant::now();
@@ -96,6 +122,13 @@ impl ProxyAllowlistRegistry {
                 expires_at_ms: exp_ms,
             },
         );
+        drop(g);
+
+        let mut st = self.user_stats.lock().unwrap();
+        let acc = st.entry(owner.to_string()).or_default();
+        acc.last_seen_ms = now_ms;
+        acc.last_ip = ip.to_string();
+
         AllowlistEntryView {
             ip: ip.to_string(),
             owner: owner.to_string(),
@@ -105,19 +138,50 @@ impl ProxyAllowlistRegistry {
         }
     }
 
-    pub fn is_allowed(&self, ip: IpAddr) -> bool {
-        if !self.is_enforced() {
-            return true;
-        }
+    /// Checks whether `ip` is allowed and resolves its allowlisted owner (if any) for traffic stats.
+    pub fn authorize_and_owner(&self, ip: IpAddr) -> Result<Option<String>, ()> {
         let now = Instant::now();
         let mut g = self.entries.lock().unwrap();
-        match g.get(&ip) {
-            Some(e) if e.expires_at > now => true,
+        let owner = match g.get(&ip) {
+            Some(e) if e.expires_at > now => Some(e.owner.clone()),
             Some(_) => {
                 g.remove(&ip);
-                false
+                None
             }
-            None => false,
+            None => None,
+        };
+        if self.is_enforced() && owner.is_none() {
+            return Err(());
+        }
+        Ok(owner)
+    }
+
+    pub fn record_conn_open(&self, owner: &str, peer_ip: IpAddr) {
+        let mut st = self.user_stats.lock().unwrap();
+        let acc = st.entry(owner.to_string()).or_default();
+        acc.total_conns = acc.total_conns.saturating_add(1);
+        acc.active_conns = acc.active_conns.saturating_add(1);
+        acc.last_seen_ms = now_unix_ms();
+        acc.last_ip = peer_ip.to_string();
+    }
+
+    pub fn record_tx(&self, owner: &str, bytes: usize) {
+        if let Some(acc) = self.user_stats.lock().unwrap().get_mut(owner) {
+            acc.tx_bytes = acc.tx_bytes.saturating_add(bytes as u64);
+            acc.last_seen_ms = now_unix_ms();
+        }
+    }
+
+    pub fn record_rx(&self, owner: &str, bytes: usize) {
+        if let Some(acc) = self.user_stats.lock().unwrap().get_mut(owner) {
+            acc.rx_bytes = acc.rx_bytes.saturating_add(bytes as u64);
+            acc.last_seen_ms = now_unix_ms();
+        }
+    }
+
+    pub fn record_conn_close(&self, owner: &str) {
+        if let Some(acc) = self.user_stats.lock().unwrap().get_mut(owner) {
+            acc.active_conns = acc.active_conns.saturating_sub(1);
         }
     }
 
@@ -163,6 +227,39 @@ impl ProxyAllowlistRegistry {
             })
             .collect();
         out.sort_by(|a, b| a.ip.cmp(&b.ip));
+        out
+    }
+
+    pub fn user_stats(&self) -> Vec<AllowlistUserStatsView> {
+        let now = Instant::now();
+        let active_counts = {
+            let mut g = self.entries.lock().unwrap();
+            g.retain(|_, v| v.expires_at > now);
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for e in g.values() {
+                *counts.entry(e.owner.clone()).or_default() += 1;
+            }
+            counts
+        };
+        let st = self.user_stats.lock().unwrap();
+        let mut out: Vec<AllowlistUserStatsView> = st
+            .iter()
+            .map(|(owner, acc)| AllowlistUserStatsView {
+                owner: owner.clone(),
+                tx_bytes: acc.tx_bytes,
+                rx_bytes: acc.rx_bytes,
+                total_conns: acc.total_conns,
+                active_conns: acc.active_conns,
+                last_seen_ms: acc.last_seen_ms,
+                last_ip: acc.last_ip.clone(),
+                active_ips: active_counts.get(owner).copied().unwrap_or(0),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            (b.tx_bytes + b.rx_bytes)
+                .cmp(&(a.tx_bytes + a.rx_bytes))
+                .then_with(|| a.owner.cmp(&b.owner))
+        });
         out
     }
 }

@@ -40,6 +40,7 @@ pub(crate) struct SocksRegistry {
     services: Mutex<HashMap<String, SocksServiceEntry>>,
     seq_owner: Mutex<HashMap<u64, String>>,
     seq_local_ip: Mutex<HashMap<u64, IpAddr>>,
+    seq_peer_ip: Mutex<HashMap<u64, IpAddr>>,
     udp_relays: Mutex<HashMap<u64, UdpRelayEntry>>,
 }
 
@@ -65,20 +66,24 @@ impl SocksRegistry {
         self.services.lock().unwrap().remove(node_uuid)
     }
 
-    fn bind_seq(&self, seq: u64, node_uuid: String, local_ip: IpAddr) {
+    fn bind_seq(&self, seq: u64, node_uuid: String, local_ip: IpAddr, peer_ip: Option<IpAddr>) {
         self.seq_owner.lock().unwrap().insert(seq, node_uuid);
         self.seq_local_ip.lock().unwrap().insert(seq, local_ip);
+        if let Some(pip) = peer_ip {
+            self.seq_peer_ip.lock().unwrap().insert(seq, pip);
+        }
     }
 
     fn unbind_seq_and_abort_udp(&self, seq: u64) {
         self.seq_owner.lock().unwrap().remove(&seq);
         self.seq_local_ip.lock().unwrap().remove(&seq);
+        self.seq_peer_ip.lock().unwrap().remove(&seq);
         if let Some(udp) = self.udp_relays.lock().unwrap().remove(&seq) {
             udp.abort.abort();
         }
     }
 
-    fn owner_and_ip(&self, seq: u64) -> Option<(String, IpAddr)> {
+    fn owner_and_ips(&self, seq: u64) -> Option<(String, IpAddr, Option<IpAddr>)> {
         let owner = self.seq_owner.lock().unwrap().get(&seq).cloned()?;
         let ip = self
             .seq_local_ip
@@ -87,7 +92,8 @@ impl SocksRegistry {
             .get(&seq)
             .copied()
             .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        Some((owner, ip))
+        let peer_ip = self.seq_peer_ip.lock().unwrap().get(&seq).copied();
+        Some((owner, ip, peer_ip))
     }
 
     pub fn is_seq_owned_by(&self, seq: u64, sender_uuid: &str) -> bool {
@@ -125,6 +131,7 @@ impl SocksRegistry {
         }
         self.seq_owner.lock().unwrap().clear();
         self.seq_local_ip.lock().unwrap().clear();
+        self.seq_peer_ip.lock().unwrap().clear();
     }
 
     pub fn info(&self, node_uuid: &str) -> Option<SocksServiceInfo> {
@@ -207,6 +214,8 @@ pub(crate) async fn start_socks(
     let metrics_for_cb = metrics.clone();
     let inner_cb = inner.clone();
     let node_for_cb = node_uuid.to_string();
+    let user_for_cb = username.to_string();
+    let pass_for_cb = password.to_string();
 
     let (local_addr, stopper) = spawn_managed_listener(
         listener,
@@ -215,54 +224,123 @@ pub(crate) async fn start_socks(
             let node_uuid = node_for_cb.clone();
             let seqs = seqs_for_cb.clone();
             let metrics = metrics_for_cb.clone();
+            let username = user_for_cb.clone();
+            let password = pass_for_cb.clone();
             tokio::spawn(async move {
+                let mut user_traffic = None;
                 if let Ok(peer) = conn.peer_addr() {
-                    if !inner.allowlist.is_allowed(peer.ip()) {
-                        inner.audit_event(
-                            crate::audit::AuditEvent::new(
-                                crate::audit::AuditAction::PolicyDenied,
-                                crate::audit::AuditOutcome::Denied,
-                            )
-                            .with_subject(peer.ip().to_string())
-                            .with_detail("socks_allowlist_denied"),
-                        );
-                        return;
+                    match inner.allowlist.authorize_and_owner(peer.ip()) {
+                        Ok(Some(owner)) => {
+                            inner.allowlist.record_conn_open(&owner, peer.ip());
+                            user_traffic = Some((inner.allowlist.clone(), owner));
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            inner.audit_event(
+                                crate::audit::AuditEvent::new(
+                                    crate::audit::AuditAction::PolicyDenied,
+                                    crate::audit::AuditOutcome::Denied,
+                                )
+                                .with_subject(peer.ip().to_string())
+                                .with_detail("socks_allowlist_denied"),
+                            );
+                            return;
+                        }
                     }
                 }
+                let peer_ip = conn.peer_addr().ok().map(|p| p.ip());
                 let local_ip = local_ip_of(&conn);
                 let seq = inner.next_global_seq();
                 let rx = inner.socks_tcp_mux.register_stream(seq, &node_uuid, 1024);
                 let close_rx = inner.socks_tcp_mux.close_watch(seq);
                 inner.fin_tracker.register(seq);
                 seqs.lock().unwrap().insert(seq);
-                inner.socks.bind_seq(seq, node_uuid.clone(), local_ip);
+                inner.socks.bind_seq(seq, node_uuid.clone(), local_ip, peer_ip);
                 metrics.on_open();
 
                 let Some((route, tx)) = inner.route_and_sender(&node_uuid) else {
                     inner.socks_tcp_mux.remove(seq);
                     inner.fin_tracker.bridge_exit_claim_fin(seq);
                     metrics.on_close();
+                    if let Some((reg, owner)) = &user_traffic {
+                        reg.record_conn_close(owner);
+                    }
                     seqs.lock().unwrap().remove(&seq);
                     inner.socks.unbind_seq_and_abort_udp(seq);
                     return;
                 };
 
-                bridge_local_tcp(
-                    conn,
-                    rx,
-                    close_rx,
-                    BridgeParams {
-                        seq,
-                        node_uuid: node_uuid.clone(),
-                        route,
-                        kind: StreamKind::SocksTcp,
-                        tx,
-                        mux: inner.socks_tcp_mux.clone(),
-                        metrics: metrics.clone(),
-                        fin_tracker: inner.fin_tracker.clone(),
-                    },
-                )
-                .await;
+                // Peek first byte: 0x05 -> SOCKS5 (direct or ACL-inspected), ASCII -> HTTP CONNECT / HTTP proxy.
+                let mut first = [0u8; 1];
+                let peek_res =
+                    tokio::time::timeout(Duration::from_secs(10), conn.peek(&mut first)).await;
+                let first_byte = match peek_res {
+                    Ok(Ok(1)) => first[0],
+                    _ => {
+                        inner.socks_tcp_mux.remove(seq);
+                        inner.fin_tracker.bridge_exit_claim_fin(seq);
+                        metrics.on_close();
+                        if let Some((reg, owner)) = &user_traffic {
+                            reg.record_conn_close(owner);
+                        }
+                        seqs.lock().unwrap().remove(&seq);
+                        inner.socks.unbind_seq_and_abort_udp(seq);
+                        return;
+                    }
+                };
+
+                let negotiated = if super::http_proxy::looks_like_http(first_byte) {
+                    super::http_proxy::negotiate_http_proxy(
+                        &inner, conn, &tx, rx, &node_uuid, &route, seq, &username, &password,
+                    )
+                    .await
+                } else if first_byte == 0x05 && inner.proxy_acl.is_enabled() {
+                    super::http_proxy::negotiate_acl_socks5(
+                        &inner, conn, &tx, rx, &node_uuid, &route, seq, &username, &password,
+                    )
+                    .await
+                } else {
+                    Some((conn, rx, Bytes::new(), Bytes::new(), false))
+                };
+
+                if let Some((conn, rx, pre_rx, pre_tx, client_tx_closed)) = negotiated {
+                    bridge_local_tcp(
+                        conn,
+                        rx,
+                        close_rx,
+                        BridgeParams {
+                            seq,
+                            node_uuid: node_uuid.clone(),
+                            route,
+                            kind: StreamKind::SocksTcp,
+                            tx,
+                            mux: inner.socks_tcp_mux.clone(),
+                            metrics: metrics.clone(),
+                            fin_tracker: inner.fin_tracker.clone(),
+                            initial_rx_to_client: pre_rx,
+                            initial_tx_to_node: pre_tx,
+                            client_tx_closed,
+                            user_traffic,
+                        },
+                    )
+                    .await;
+                } else {
+                    inner.socks_tcp_mux.remove(seq);
+                    if inner.fin_tracker.bridge_exit_claim_fin(seq) {
+                        if let Ok(hdr) = undertow_protocol::Header::new(
+                            undertow_protocol::CONTROLLER_UUID,
+                            &node_uuid,
+                            undertow_protocol::msg_type::SOCKS_TCP_FIN,
+                            route,
+                        ) {
+                            let _ = tx.send_message(hdr, &Message::SocksTcpFin { seq }).await;
+                        }
+                    }
+                    metrics.on_close();
+                    if let Some((reg, owner)) = &user_traffic {
+                        reg.record_conn_close(owner);
+                    }
+                }
 
                 seqs.lock().unwrap().remove(&seq);
                 inner.socks.unbind_seq_and_abort_udp(seq);
@@ -347,7 +425,7 @@ pub(crate) fn handle_udp_ass_start(inner: Arc<ControllerInner>, seq: u64, _sourc
 }
 
 async fn run_udp_ass_start(inner: &Arc<ControllerInner>, seq: u64) -> anyhow::Result<()> {
-    let Some((node_uuid, local_ip)) = inner.socks.owner_and_ip(seq) else {
+    let Some((node_uuid, local_ip, expected_peer_ip)) = inner.socks.owner_and_ips(seq) else {
         debug!(seq, "UDPASSSTART arrived for unknown TCP seq");
         return Ok(());
     };
@@ -381,8 +459,37 @@ async fn run_udp_ass_start(inner: &Arc<ControllerInner>, seq: u64) -> anyhow::Re
                 res = udp.recv_from(&mut buf) => {
                     match res {
                         Ok((n, from)) => {
+                            // RFC 1928 §7 + P1-14: enforce source IP matches the authorized TCP control peer.
+                            if let Some(exp_ip) = expected_peer_ip {
+                                if from.ip() != exp_ip {
+                                    continue;
+                                }
+                            }
                             if client_addr.is_none() {
                                 client_addr = Some(from);
+                            }
+                            if inner_for_task.proxy_acl.is_enabled() {
+                                // Fail-closed: drop truncated/malformed UDP headers when ACL is enabled.
+                                if n <= 3 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+                                    continue;
+                                }
+                                match undertow_protocol::socks5::SocksAddr::decode_from(&buf[3..n]) {
+                                    Ok((dst, _)) => {
+                                        let (host, port) = super::http_proxy::socks_addr_host_port(&dst);
+                                        if let Err(reason) = inner_for_task.proxy_acl.check_target(&host, port) {
+                                            inner_for_task.audit_event(
+                                                crate::audit::AuditEvent::new(
+                                                    crate::audit::AuditAction::PolicyDenied,
+                                                    crate::audit::AuditOutcome::Denied,
+                                                )
+                                                .with_subject(format!("{host}:{port}"))
+                                                .with_detail(&format!("socks5_udp_acl:{reason}")),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    Err(_) => continue,
+                                }
                             }
                             if inner_for_task
                                 .send_to_node(

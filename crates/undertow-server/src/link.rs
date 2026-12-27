@@ -12,6 +12,7 @@ use undertow_protocol::{
     HI_GREETING_PASSIVE, TEMP_ROUTE, TEMP_UUID,
 };
 use undertow_transport::channel::{FrameReader, FrameSender};
+use undertow_transport::endpoint::EndpointConfig;
 use undertow_transport::listener::{AcceptedConn, TransportListener};
 use undertow_transport::{BoxStream, TransportError};
 
@@ -56,8 +57,17 @@ pub(crate) async fn run_root_supervisor(
                 let _ = h.await;
             }
         }
+        ControllerMode::Standby => {
+            let mut shutdown_rx = inner.subscribe_shutdown();
+            while !inner.is_shutdown() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
     }
 
+    inner.listeners.stop_all_and_wait().await;
     inner.roots.disconnect_all();
     for root_uuid in inner.topology_root_uuids() {
         inner.clear_root_subtree(&root_uuid).await;
@@ -67,15 +77,26 @@ pub(crate) async fn run_root_supervisor(
 }
 
 async fn run_passive_multiroot_listener(inner: Arc<ControllerInner>, listener: TransportListener) {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    run_managed_passive_listener(inner.clone(), listener, inner.endpoint.clone(), rx).await;
+}
+
+pub(crate) async fn run_managed_passive_listener(
+    inner: Arc<ControllerInner>,
+    listener: TransportListener,
+    endpoint: EndpointConfig,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
     let mut shutdown_rx = inner.subscribe_shutdown();
     let sem = inner.roots.handshake_semaphore();
 
     loop {
-        if inner.is_shutdown() {
+        if inner.is_shutdown() || *stop_rx.borrow() {
             break;
         }
         let accepted = tokio::select! {
             biased;
+            _ = stop_rx.changed() => break,
             _ = shutdown_rx.changed() => break,
             res = listener.accept() => res,
         };
@@ -84,6 +105,7 @@ async fn run_passive_multiroot_listener(inner: Arc<ControllerInner>, listener: T
             Err(e) => {
                 debug!(error = %e, "passive root listener accept error");
                 tokio::select! {
+                    _ = stop_rx.changed() => break,
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                     _ = shutdown_rx.changed() => break,
                 }
@@ -97,12 +119,14 @@ async fn run_passive_multiroot_listener(inner: Arc<ControllerInner>, listener: T
             Err(_) => break,
         };
         let conn_inner = inner.clone();
+        let ep = endpoint.clone();
         tokio::spawn(async move {
-            let hs = handshake_passive_conn(&conn_inner, conn, peer_addr).await;
+            let hs = handshake_passive_conn(&conn_inner, &ep, conn, peer_addr).await;
             drop(permit);
             match hs {
                 Ok(link) => {
-                    let _ = activate_and_serve_root(conn_inner, link, false).await;
+                    let (_tx, never_stop) = tokio::sync::watch::channel(false);
+                    let _ = activate_and_serve_root(conn_inner, link, false, never_stop).await;
                 }
                 Err(e) => {
                     debug!(%peer_addr, error = %e, "rejected invalid incoming root node candidate");
@@ -110,21 +134,34 @@ async fn run_passive_multiroot_listener(inner: Arc<ControllerInner>, listener: T
             }
         });
     }
+    drop(listener);
 }
 
 async fn run_active_target_supervisor(inner: Arc<ControllerInner>, connect_addr: String) {
+    let ep = inner.endpoint_for_target(Some(&connect_addr));
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    run_managed_active_dial(inner, connect_addr, ep, rx).await;
+}
+
+pub(crate) async fn run_managed_active_dial(
+    inner: Arc<ControllerInner>,
+    connect_addr: String,
+    endpoint: EndpointConfig,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
     let mut shutdown_rx = inner.subscribe_shutdown();
     let mut had_previous_link = false;
 
     loop {
-        if inner.is_shutdown() {
+        if inner.is_shutdown() || *stop_rx.borrow() {
             break;
         }
 
         let attempt = tokio::select! {
             biased;
+            _ = stop_rx.changed() => break,
             _ = shutdown_rx.changed() => break,
-            r = establish_active_link(&inner, &connect_addr) => r,
+            r = establish_active_link(&inner, &endpoint, &connect_addr) => r,
         };
 
         let link = match attempt {
@@ -137,6 +174,7 @@ async fn run_active_target_supervisor(inner: Arc<ControllerInner>, connect_addr:
                     Duration::from_millis(300)
                 };
                 tokio::select! {
+                    _ = stop_rx.changed() => break,
                     _ = tokio::time::sleep(dur) => {}
                     _ = shutdown_rx.changed() => break,
                 }
@@ -146,12 +184,15 @@ async fn run_active_target_supervisor(inner: Arc<ControllerInner>, connect_addr:
 
         let was_prev = had_previous_link;
         had_previous_link = true;
-        activate_and_serve_root(inner.clone(), link, was_prev).await;
+        // Pass stop_rx directly into activate_and_serve_root (P0-03) so deleting an active dial
+        // terminates reader_task, writer_task, root registration, and subtree cleanly before exit!
+        activate_and_serve_root(inner.clone(), link, was_prev, stop_rx.clone()).await;
 
-        if inner.is_shutdown() || !inner.config.root_reconnect {
+        if inner.is_shutdown() || *stop_rx.borrow() || !inner.config.root_reconnect {
             break;
         }
         tokio::select! {
+            _ = stop_rx.changed() => break,
             _ = tokio::time::sleep(Duration::from_millis(300)) => {}
             _ = shutdown_rx.changed() => break,
         }
@@ -162,6 +203,7 @@ async fn activate_and_serve_root(
     inner: Arc<ControllerInner>,
     link: RootLink,
     had_previous_link: bool,
+    mut dial_stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> bool {
     let RootLink {
         mut reader,
@@ -198,6 +240,9 @@ async fn activate_and_serve_root(
     inner.mark_root_online();
 
     let reconnect_flag = is_reconnect || had_previous_link || preempted;
+    if reconnect_flag {
+        inner.rtt.record_reconnect(&node_uuid);
+    }
     inner.notify_event(ControllerEvent::RootOnline {
         uuid: node_uuid.clone(),
         id_num,
@@ -229,8 +274,12 @@ async fn activate_and_serve_root(
         let mut shutdown_rx = reader_inner.subscribe_shutdown();
         let mut link_drop_rx = reader_inner.subscribe_link_drop();
         loop {
+            if *dial_stop_rx.borrow() {
+                break;
+            }
             tokio::select! {
                 biased;
+                _ = dial_stop_rx.changed() => break,
                 _ = shutdown_rx.changed() => break,
                 _ = link_drop_rx.changed() => break,
                 frame = reader.read_frame() => {
@@ -335,9 +384,9 @@ fn resolve_enrolled_node_uuid(
 
 async fn establish_active_link(
     inner: &Arc<ControllerInner>,
+    ep: &EndpointConfig,
     connect_addr: &str,
 ) -> Result<RootLink, TransportError> {
-    let ep = inner.endpoint_for_target(Some(connect_addr));
     timeout(ROOT_HANDSHAKE_TIMEOUT, async {
         let (mut reader, tx, writer_task) = ep.connect(connect_addr, CONTROLLER_UUID, None).await?;
         if inner
@@ -425,12 +474,12 @@ async fn establish_active_link(
 
 async fn handshake_passive_conn(
     inner: &Arc<ControllerInner>,
+    endpoint: &EndpointConfig,
     conn: AcceptedConn,
     peer_addr: SocketAddr,
 ) -> Result<RootLink, TransportError> {
     timeout(ROOT_HANDSHAKE_TIMEOUT, async {
-        let (mut reader, tx, writer_task) = inner
-            .endpoint
+        let (mut reader, tx, writer_task) = endpoint
             .accept_conn(conn, CONTROLLER_UUID, None)
             .await?;
 

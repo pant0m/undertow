@@ -46,24 +46,35 @@ impl ForwardRegistry {
             .push(entry);
     }
 
-    fn drain_matching(&self, node_uuid: &str, choice: usize) -> Vec<ForwardServiceEntry> {
+    fn drain_matching(
+        &self,
+        node_uuid: &str,
+        choice: usize,
+        expected_addr: Option<&str>,
+    ) -> anyhow::Result<Vec<ForwardServiceEntry>> {
         let mut map = self.services.lock().unwrap();
         let Some(vec) = map.get_mut(node_uuid) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
+        if let Some(exp) = expected_addr.map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(pos) = vec.iter().position(|e| e.local_addr.to_string() == exp) else {
+                anyhow::bail!("forward_target_changed: target {exp} is no longer active");
+            };
+            return Ok(vec![vec.remove(pos)]);
+        }
         if choice == 0 {
             let drained = std::mem::take(vec);
             map.remove(node_uuid);
-            drained
+            Ok(drained)
         } else if choice <= vec.len() {
-            vec![vec.remove(choice - 1)]
+            Ok(vec![vec.remove(choice - 1)])
         } else {
             match vec
                 .iter()
                 .position(|e| e.local_addr.port() as usize == choice)
             {
-                Some(i) => vec![vec.remove(i)],
-                None => Vec::new(),
+                Some(i) => Ok(vec![vec.remove(i)]),
+                None => Ok(Vec::new()),
             }
         }
     }
@@ -105,6 +116,24 @@ pub(crate) async fn start_forward(
     inner.ensure_node_online(node_uuid)?;
 
     let target_addr = normalize_target_addr(remote_addr)?;
+    if inner.proxy_acl.is_enabled() {
+        if let Some((host, port)) = target_addr
+            .rsplit_once(':')
+            .and_then(|(h, p)| p.parse::<u16>().ok().map(|pn| (h, pn)))
+        {
+            if let Err(reason) = inner.proxy_acl.check_target(host, port) {
+                inner.audit_event(
+                    crate::audit::AuditEvent::new(
+                        crate::audit::AuditAction::PolicyDenied,
+                        crate::audit::AuditOutcome::Denied,
+                    )
+                    .with_subject(target_addr.clone())
+                    .with_detail(&format!("forward_acl:{reason}")),
+                );
+                anyhow::bail!("forward target {target_addr} blocked by proxy ACL ({reason})");
+            }
+        }
+    }
     let bind_addr = normalize_local_bind(local_bind_spec)?;
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -159,17 +188,25 @@ pub(crate) async fn start_forward(
             let seqs = seqs_for_cb.clone();
             let metrics = metrics_for_cb.clone();
             tokio::spawn(async move {
+                let mut user_traffic = None;
                 if let Ok(peer) = conn.peer_addr() {
-                    if !inner.allowlist.is_allowed(peer.ip()) {
-                        inner.audit_event(
-                            crate::audit::AuditEvent::new(
-                                crate::audit::AuditAction::PolicyDenied,
-                                crate::audit::AuditOutcome::Denied,
-                            )
-                            .with_subject(peer.ip().to_string())
-                            .with_detail("forward_allowlist_denied"),
-                        );
-                        return;
+                    match inner.allowlist.authorize_and_owner(peer.ip()) {
+                        Ok(Some(owner)) => {
+                            inner.allowlist.record_conn_open(&owner, peer.ip());
+                            user_traffic = Some((inner.allowlist.clone(), owner));
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            inner.audit_event(
+                                crate::audit::AuditEvent::new(
+                                    crate::audit::AuditAction::PolicyDenied,
+                                    crate::audit::AuditOutcome::Denied,
+                                )
+                                .with_subject(peer.ip().to_string())
+                                .with_detail("forward_allowlist_denied"),
+                            );
+                            return;
+                        }
                     }
                 }
                 let seq = inner.next_global_seq();
@@ -205,6 +242,10 @@ pub(crate) async fn start_forward(
                                 mux: inner.forward_mux.clone(),
                                 metrics: metrics.clone(),
                                 fin_tracker: inner.fin_tracker.clone(),
+                                initial_rx_to_client: bytes::Bytes::new(),
+                                initial_tx_to_node: bytes::Bytes::new(),
+                                client_tx_closed: false,
+                                user_traffic: user_traffic.clone(),
                             },
                         )
                         .await;
@@ -220,6 +261,9 @@ pub(crate) async fn start_forward(
                     inner.forward_mux.remove(seq);
                     inner.fin_tracker.bridge_exit_claim_fin(seq);
                     metrics.on_close();
+                    if let Some((reg, owner)) = &user_traffic {
+                        reg.record_conn_close(owner);
+                    }
                 }
                 seqs.lock().unwrap().remove(&seq);
             });
@@ -249,13 +293,14 @@ pub(crate) async fn start_forward(
     Ok(local_addr)
 }
 
-pub(crate) async fn stop_forward(
+pub(crate) async fn stop_forward_verified(
     inner: &Arc<ControllerInner>,
     node_uuid: &str,
     choice: usize,
+    expected_addr: Option<&str>,
 ) -> anyhow::Result<usize> {
     let _op = inner.forwards.op_lock.lock().await;
-    stop_forward_inner(inner, node_uuid, choice).await
+    stop_forward_inner_verified(inner, node_uuid, choice, expected_addr).await
 }
 
 pub(crate) async fn stop_forward_inner(
@@ -263,7 +308,18 @@ pub(crate) async fn stop_forward_inner(
     node_uuid: &str,
     choice: usize,
 ) -> anyhow::Result<usize> {
-    let removed = inner.forwards.drain_matching(node_uuid, choice);
+    stop_forward_inner_verified(inner, node_uuid, choice, None).await
+}
+
+async fn stop_forward_inner_verified(
+    inner: &ControllerInner,
+    node_uuid: &str,
+    choice: usize,
+    expected_addr: Option<&str>,
+) -> anyhow::Result<usize> {
+    let removed = inner
+        .forwards
+        .drain_matching(node_uuid, choice, expected_addr)?;
     let count = removed.len();
     if count == 0 && choice != 0 {
         return Ok(0);
