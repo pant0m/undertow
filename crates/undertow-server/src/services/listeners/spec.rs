@@ -195,8 +195,15 @@ pub(super) fn validate_ws_path(ws_path: Option<&str>) -> Result<Option<String>> 
     let Some(s) = ws_path.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if !s.starts_with('/') || s.len() > 256 || s.chars().any(char::is_whitespace) {
-        bail!("invalid ws_path {s:?}: must start with '/' without whitespace");
+    let valid = s.starts_with('/')
+        && s.len() <= 256
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':')
+        });
+    if !valid {
+        bail!(
+            "invalid ws_path {s:?}: must start with '/' and contain only URL path characters (A-Z, a-z, 0-9, /, -, _, ., ~, :)"
+        );
     }
     Ok(Some(s.to_string()))
 }

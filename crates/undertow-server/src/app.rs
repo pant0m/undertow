@@ -22,6 +22,7 @@ use crate::services::desired_tunnels::DesiredTunnelRegistry;
 use crate::services::file::{self, ServerFileRegistry};
 use crate::services::forward::ForwardRegistry;
 use crate::services::listeners::ServerListenerRegistry;
+use crate::services::node_bins::BootstrapDownloadStore;
 use crate::services::proxy_acl::ProxyAclRegistry;
 use crate::services::session::SessionRegistry;
 use crate::services::socks::SocksRegistry;
@@ -61,6 +62,7 @@ pub(crate) struct ControllerInner {
     pub(crate) allowlist: Arc<ProxyAllowlistRegistry>,
     pub(crate) proxy_acl: ProxyAclRegistry,
     pub(crate) listeners: ServerListenerRegistry,
+    pub(crate) bootstrap_dl: Arc<BootstrapDownloadStore>,
     pub(crate) rtt: heartbeat::RttTracker,
 
     pub(crate) socks_tcp_mux: Arc<StreamMux>,
@@ -439,6 +441,13 @@ impl Controller {
         let allowlist = Arc::new(ProxyAllowlistRegistry::new(config.proxy_require_allowlist));
         let proxy_acl = ProxyAclRegistry::open(acl_state_path);
         let listeners = ServerListenerRegistry::open(listeners_state_path);
+        let state_dir = config
+            .identity_file
+            .as_deref()
+            .and_then(|id| id.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf);
+        let bootstrap_dl = Arc::new(BootstrapDownloadStore::new(state_dir));
         if let Some(addr) = bound_addr {
             listeners.register_primary(
                 addr,
@@ -478,6 +487,7 @@ impl Controller {
             allowlist,
             proxy_acl,
             listeners,
+            bootstrap_dl,
             rtt: heartbeat::RttTracker::default(),
             socks_tcp_mux: Arc::new(StreamMux::new()),
             forward_mux: Arc::new(StreamMux::new()),
@@ -696,6 +706,10 @@ impl Controller {
 
     pub async fn del_memo(&self, node_uuid: &str) -> anyhow::Result<()> {
         self.add_memo(node_uuid, "").await
+    }
+
+    pub fn bootstrap_download_store(&self) -> Arc<BootstrapDownloadStore> {
+        self.inner.bootstrap_dl.clone()
     }
 
     pub fn force_disconnect_root(&self) {

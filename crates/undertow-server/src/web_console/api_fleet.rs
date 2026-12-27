@@ -5,14 +5,16 @@ use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use undertow_protocol::Sha256Hasher;
-use undertow_transport::profile::{DecoyConfig, DecoyKind, WireProfile};
+use undertow_transport::profile::WireProfile;
 
 use crate::operators::OperatorRole;
 use crate::web_console::bootstrap::{
-    env_default_bin_url, store_bootstrap_delivery, validate_optional_bin_url,
+    env_default_bin_url, render_client_profile_toml, sanitize_client_profile,
+    store_bootstrap_delivery, validate_connect_endpoints, validate_optional_bin_url,
+    validate_optional_host_domain, validate_optional_ws_path, BootstrapContext,
 };
 use crate::web_console::error::ApiError;
 use crate::web_console::state::SharedWebState;
@@ -63,95 +65,6 @@ pub struct EnrollTokenReq {
     pub wire_profile: Option<WireProfile>,
     #[serde(default)]
     pub bin_url: Option<String>,
-}
-
-#[derive(Serialize)]
-struct ClientProfileSection<'a> {
-    profile: &'a WireProfile,
-}
-
-fn sanitize_client_profile(mut p: WireProfile) -> Result<WireProfile, ApiError> {
-    p.mode = "ws".to_string();
-    if p.name.trim().is_empty() {
-        p.name = "web-covert".to_string();
-    }
-    // Never leak server-side decoy paths or internal upstream targets into node.toml!
-    // `DecoyKind::Static` with `root: None` satisfies client-side `WireProfile::validate()`
-    // without disclosing any server-side decoy path or internal upstream address.
-    p.decoy = DecoyConfig {
-        kind: DecoyKind::Static,
-        upstream: None,
-        root: None,
-    };
-    p.validate()
-        .map_err(|e| ApiError::bad_request(format!("隐蔽伪装配置无效：{e}")))?;
-    Ok(p)
-}
-
-fn render_client_profile_toml(profile: &WireProfile) -> Result<String, ApiError> {
-    toml::to_string_pretty(&ClientProfileSection { profile })
-        .map_err(|e| ApiError::bad_request(format!("生成隐蔽伪装配置失败：{e}")))
-}
-
-fn validate_optional_host_domain(raw: Option<&str>) -> Result<Option<String>, ApiError> {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if s.len() > 253
-        || s.bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'"' | b'\''))
-    {
-        return Err(ApiError::bad_request(
-            "CDN 绑定域名（Host / SNI）格式无效，请填写纯域名（如 edge.example.com），不要包含空格、斜杠或协议前缀。",
-        ));
-    }
-    Ok(Some(s.to_string()))
-}
-
-fn validate_optional_ws_path(raw: Option<&str>) -> Result<Option<String>, ApiError> {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if !s.starts_with('/')
-        || s.len() > 256
-        || s.bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'"' | b'\''))
-    {
-        return Err(ApiError::bad_request(
-            "服务路径（WS / gRPC Path）必须以 / 开头且不能包含空格或控制字符（如 /api/v1/stream 或 /undertow.v1.Tunnel/Stream）。",
-        ));
-    }
-    Ok(Some(s.to_string()))
-}
-
-fn validate_connect_endpoints(
-    raw_list: &[String],
-    primary: &str,
-) -> Result<Vec<String>, ApiError> {
-    let mut out = Vec::new();
-    for item in raw_list {
-        let s = item.trim();
-        if s.is_empty() {
-            continue;
-        }
-        if s.len() > 255
-            || !s.contains(':')
-            || s.bytes()
-                .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'"' | b'\''))
-            || undertow_core::parse_listen_addr(s).is_err()
-        {
-            return Err(ApiError::bad_request(format!(
-                "备用上级地址格式无效（{s}），请填写 host:port，每行或逗号分隔。"
-            )));
-        }
-        if s != primary && !out.iter().any(|x| x == s) {
-            if out.len() >= 8 {
-                return Err(ApiError::bad_request("备用上级地址最多配置 8 个。"));
-            }
-            out.push(s.to_string());
-        }
-    }
-    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,10 +242,10 @@ pub async fn post_issue_enroll_token(
     } else if tls_enable {
         net_extra.push_str("tls_enable = true\n");
     }
-    if let Some(wp) = ws_path_opt {
+    if let Some(wp) = &ws_path_opt {
         net_extra.push_str(&format!("ws_path = {:?}\n", wp));
     }
-    if let Some(d) = domain_opt {
+    if let Some(d) = &domain_opt {
         net_extra.push_str(&format!("domain = {:?}\n", d));
     }
     let connect_target = if !connect_trimmed.is_empty() {
@@ -358,22 +271,13 @@ pub async fn post_issue_enroll_token(
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     let token_body = format!("{token_hex}\n");
-    let bootstrap_delivery_id = store_bootstrap_delivery(
-        &st,
-        &p.actor,
-        &node_toml,
-        "enroll.token",
-        &token_body,
-        false,
-        eff_bin_url.as_deref(),
-    )?;
     let token_delivery_id = st
         .deliveries
         .put(
             p.actor.clone(),
             "enroll.token".to_string(),
             "text/plain; charset=utf-8".to_string(),
-            token_body.into_bytes(),
+            token_body.as_bytes().to_vec(),
         )
         .map_err(delivery_put_err)?;
     let config_delivery_id = st
@@ -382,9 +286,27 @@ pub async fn post_issue_enroll_token(
             p.actor.clone(),
             "node.toml".to_string(),
             "application/toml; charset=utf-8".to_string(),
-            node_toml.into_bytes(),
+            node_toml.as_bytes().to_vec(),
         )
         .map_err(delivery_put_err)?;
+    let (bootstrap_delivery_id, _grant_tok) = store_bootstrap_delivery(
+        &st,
+        &p.actor,
+        &BootstrapContext {
+            node_toml: &node_toml,
+            cred_filename: "enroll.token",
+            cred_content: &token_body,
+            is_bundle: false,
+            custom_bin_url: eff_bin_url.as_deref(),
+            connect_target: &connect_target,
+            up_wire,
+            tls_enable,
+            domain: domain_opt.as_deref(),
+            ws_path: ws_path_opt.as_deref(),
+            ttl_secs: req.ttl_secs,
+        },
+    )
+    .await?;
 
     st.next_event_rev();
     Ok((
@@ -429,7 +351,16 @@ pub async fn post_issue_cert(
 
     // Validate optional bin_url and node.toml fields BEFORE minting certificate so invalid requests never burn a serial.
     let eff_bin_url = validate_optional_bin_url(req.bin_url.as_deref())?.or_else(env_default_bin_url);
-    let mut cfg_toml_opt: Option<(String, String)> = None;
+    struct CertCfgDraft {
+        connect_target: String,
+        up_wire: &'static str,
+        tls_enable: bool,
+        domain: Option<String>,
+        ws_path: Option<String>,
+        net_extra: String,
+        profile_block: String,
+    }
+    let mut cfg_toml_opt: Option<CertCfgDraft> = None;
     if let Some(raw_conn) = req.connect_addr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if raw_conn
             .bytes()
@@ -498,10 +429,10 @@ pub async fn post_issue_cert(
         } else if tls_enable {
             net_extra.push_str("tls_enable = true\n");
         }
-        if let Some(wp) = ws_path_opt {
+        if let Some(wp) = &ws_path_opt {
             net_extra.push_str(&format!("ws_path = {:?}\n", wp));
         }
-        if let Some(d) = domain_opt {
+        if let Some(d) = &domain_opt {
             net_extra.push_str(&format!("domain = {:?}\n", d));
         }
         let backup_endpoints = validate_connect_endpoints(&req.connect_endpoints, raw_conn)?;
@@ -509,7 +440,15 @@ pub async fn post_issue_cert(
             let quoted: Vec<String> = backup_endpoints.iter().map(|e| format!("{e:?}")).collect();
             net_extra.push_str(&format!("connect_endpoints = [{}]\n", quoted.join(", ")));
         }
-        cfg_toml_opt = Some((raw_conn.to_string(), format!("{up_wire}\n{net_extra}|{profile_toml_block}")));
+        cfg_toml_opt = Some(CertCfgDraft {
+            connect_target: raw_conn.to_string(),
+            up_wire,
+            tls_enable,
+            domain: domain_opt,
+            ws_path: ws_path_opt,
+            net_extra,
+            profile_block: profile_toml_block,
+        });
     }
 
     let (uuid, serial, bundle_hex) = st
@@ -534,33 +473,38 @@ pub async fn post_issue_cert(
         )
         .map_err(delivery_put_err)?;
 
-    let (config_delivery_id, bootstrap_delivery_id) = if let Some((connect_target, encoded)) = cfg_toml_opt {
-        let (head, profile_block) = encoded.split_once('|').unwrap_or((&encoded, ""));
-        let mut lines = head.splitn(2, '\n');
-        let up_wire = lines.next().unwrap_or("ws");
-        let net_extra = lines.next().unwrap_or("");
+    let (config_delivery_id, bootstrap_delivery_id) = if let Some(d) = cfg_toml_opt {
         let node_toml = format!(
             "version = 2\n\n[network]\nconnect = {:?}\nup = {:?}\n{}reconnect = 3\n\n[security]\nserver_pubkey = {:?}\nid_file = \"node.id\"\n\n[fleet]\nbundle_file = {:?}\n\n[lifecycle]\nreconnect_base_secs = 3\nreconnect_max_secs = 30\n{}",
-            connect_target, up_wire, net_extra, summary.server_pubkey, bundle_filename, profile_block
+            d.connect_target, d.up_wire, d.net_extra, summary.server_pubkey, bundle_filename, d.profile_block
         );
-        let b_id = store_bootstrap_delivery(
-            &st,
-            &p.actor,
-            &node_toml,
-            &bundle_filename,
-            &bundle_body,
-            true,
-            eff_bin_url.as_deref(),
-        )?;
         let c_id = st
             .deliveries
             .put(
                 p.actor.clone(),
                 "node.toml".to_string(),
                 "application/toml; charset=utf-8".to_string(),
-                node_toml.into_bytes(),
+                node_toml.as_bytes().to_vec(),
             )
             .map_err(delivery_put_err)?;
+        let (b_id, _grant_tok) = store_bootstrap_delivery(
+            &st,
+            &p.actor,
+            &BootstrapContext {
+                node_toml: &node_toml,
+                cred_filename: &bundle_filename,
+                cred_content: &bundle_body,
+                is_bundle: true,
+                custom_bin_url: eff_bin_url.as_deref(),
+                connect_target: &d.connect_target,
+                up_wire: d.up_wire,
+                tls_enable: d.tls_enable,
+                domain: d.domain.as_deref(),
+                ws_path: d.ws_path.as_deref(),
+                ttl_secs: req.ttl_secs.unwrap_or(3600),
+            },
+        )
+        .await?;
         (Some(c_id), Some(b_id))
     } else {
         (None, None)

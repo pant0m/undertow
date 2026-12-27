@@ -39,7 +39,15 @@ use wire::{
 use crate::{BoxStream, TransportError};
 
 const MAX_ICMP_SESSIONS: usize = 256;
+const MAX_ICMP_SESSIONS_PER_IP: usize = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct AbortOnDrop(AbortHandle);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 type SessionTx = mpsc::Sender<(Ipv4Addr, IcmpTunnelPacket)>;
 type SessionTable = Arc<Mutex<HashMap<(Ipv4Addr, u64), SessionTx>>>;
@@ -94,6 +102,7 @@ impl IcmpListener {
 
         let handle = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_ICMP_PACKET_BUF];
+            let mut err_streak: u32 = 0;
             loop {
                 let recv = tokio::select! {
                     biased;
@@ -101,8 +110,17 @@ impl IcmpListener {
                     r = sock.recv_from(&mut buf) => r,
                 };
                 let (n, src_sa) = match recv {
-                    Ok(pair) => pair,
-                    Err(_) => continue,
+                    Ok(pair) => {
+                        err_streak = 0;
+                        pair
+                    }
+                    Err(_) => {
+                        err_streak = err_streak.saturating_add(1);
+                        if err_streak > 4 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        continue;
+                    }
                 };
                 let SocketAddr::V4(src_v4) = src_sa else {
                     continue;
@@ -160,12 +178,13 @@ pub(crate) async fn dispatch_server_packet(
         return;
     }
 
-    if (pkt.flags & FLAG_SYN) == 0 {
+    if (pkt.flags & FLAG_SYN) == 0 || accept_tx.capacity() == 0 {
         return;
     }
 
-    // Create new session under session cap.
+    // Create new session under global and per-IP session caps (mitigates SYN-flood DoS).
     let (in_tx, in_rx) = mpsc::channel::<(Ipv4Addr, IcmpTunnelPacket)>(256);
+    let tx_ident = in_tx.clone();
     {
         let mut map = sessions.lock().unwrap();
         if map.contains_key(&key) {
@@ -175,6 +194,10 @@ pub(crate) async fn dispatch_server_packet(
             return;
         }
         if map.len() >= MAX_ICMP_SESSIONS {
+            return;
+        }
+        let per_ip_count = map.keys().filter(|(ip, _)| *ip == src_ip).count();
+        if per_ip_count >= MAX_ICMP_SESSIONS_PER_IP {
             return;
         }
         map.insert(key, in_tx);
@@ -195,7 +218,7 @@ pub(crate) async fn dispatch_server_packet(
     });
     let _ = sender.send_packet(src_ip, syn_ack).await;
 
-    let sessions_cleanup = sessions.clone();
+    let sessions_weak = Arc::downgrade(sessions);
     let stream = spawn_session_driver(SessionDriverArgs {
         role: SessionRole {
             is_client: false,
@@ -207,7 +230,12 @@ pub(crate) async fn dispatch_server_packet(
         sender: sender.clone(),
         inbound_rx: in_rx,
         on_close: Some(Box::new(move || {
-            sessions_cleanup.lock().unwrap().remove(&key);
+            if let Some(sessions_strong) = sessions_weak.upgrade() {
+                let mut map = sessions_strong.lock().unwrap();
+                if map.get(&key).is_some_and(|cur| cur.same_channel(&tx_ident)) {
+                    map.remove(&key);
+                }
+            }
         })),
     });
 
@@ -237,10 +265,28 @@ pub async fn icmp_connect(target_addr: &str) -> Result<BoxStream, TransportError
     let reader_sock = sock.clone();
     let reader_handle = tokio::spawn(async move {
         let mut buf = vec![0u8; MAX_ICMP_PACKET_BUF];
-        while let Ok((n, src_sa)) = reader_sock.recv_from(&mut buf).await {
+        let mut err_streak: u32 = 0;
+        loop {
+            let (n, src_sa) = match reader_sock.recv_from(&mut buf).await {
+                Ok(pair) => {
+                    err_streak = 0;
+                    pair
+                }
+                Err(_) => {
+                    // Tolerate Windows WSAEMSGSIZE on unrelated large pings without killing tunnel.
+                    err_streak = err_streak.saturating_add(1);
+                    if err_streak > 4 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    continue;
+                }
+            };
             let SocketAddr::V4(src_v4) = src_sa else {
                 continue;
             };
+            if *src_v4.ip() != dst_ip {
+                continue;
+            }
             let Some(pkt) = decode_icmp_packet(&buf[..n], ICMP_TYPE_ECHO_REPLY, MAGIC_S2C) else {
                 continue;
             };
@@ -252,22 +298,17 @@ pub async fn icmp_connect(target_addr: &str) -> Result<BoxStream, TransportError
             }
         }
     });
+    let reader_guard = AbortOnDrop(reader_handle.abort_handle());
 
-    let stream = match connect_over_channel(
+    let stream = connect_over_channel(
         dst_ip,
         conn_id,
         client_icmp_id,
         sender,
         in_rx,
-        Some(Box::new(move || reader_handle.abort())),
+        Some(Box::new(move || drop(reader_guard))),
     )
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            return Err(e);
-        }
-    };
+    .await?;
     Ok(Box::new(stream))
 }
 

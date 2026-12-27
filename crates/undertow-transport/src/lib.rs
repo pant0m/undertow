@@ -7,6 +7,7 @@ pub mod envelope;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod http;
+pub mod http_hook;
 #[cfg(feature = "icmp")]
 pub mod icmp;
 pub mod lifecycle;
@@ -85,4 +86,6 @@ pub enum TransportError {
     CoverAuthFailed,
     #[error("unauthenticated cover traffic handled by decoy")]
     DecoyHandled,
+    #[error("authenticated bootstrap HTTP download served")]
+    HttpHookServed,
 }

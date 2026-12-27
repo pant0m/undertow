@@ -89,6 +89,10 @@ pub(crate) async fn run_managed_passive_listener(
 ) {
     let mut shutdown_rx = inner.subscribe_shutdown();
     let sem = inner.roots.handshake_semaphore();
+    let mut base_ep = endpoint;
+    if base_ep.wire_mode == undertow_transport::endpoint::WireMode::Ws {
+        base_ep.http_get_hook = Some(inner.bootstrap_dl.http_get_hook());
+    }
 
     loop {
         if inner.is_shutdown() || *stop_rx.borrow() {
@@ -119,7 +123,7 @@ pub(crate) async fn run_managed_passive_listener(
             Err(_) => break,
         };
         let conn_inner = inner.clone();
-        let ep = endpoint.clone();
+        let ep = base_ep.clone();
         tokio::spawn(async move {
             let hs = handshake_passive_conn(&conn_inner, &ep, conn, peer_addr).await;
             drop(permit);
@@ -128,6 +132,7 @@ pub(crate) async fn run_managed_passive_listener(
                     let (_tx, never_stop) = tokio::sync::watch::channel(false);
                     let _ = activate_and_serve_root(conn_inner, link, false, never_stop).await;
                 }
+                Err(TransportError::HttpHookServed) => {}
                 Err(e) => {
                     debug!(%peer_addr, error = %e, "rejected invalid incoming root node candidate");
                 }

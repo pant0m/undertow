@@ -851,6 +851,127 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     .await;
     assert_eq!(st_bad_bin, 400, "shell-injection bin_url must be rejected with 400");
 
+    // 4h) Server-hosted 1-command download + dual SHA-256 verification directly over WS listener port!
+    let fake_node_bins = dir.path.join("node-bins");
+    std::fs::create_dir_all(&fake_node_bins).unwrap();
+    let fake_bin_bytes = b"UNDERTOW-NODE-HOSTED-BINARY-TEST-PAYLOAD-V1";
+    std::fs::write(fake_node_bins.join("undertow-node-linux-amd64"), fake_bin_bytes).unwrap();
+    let mut exp_bin_h = undertow_protocol::Sha256Hasher::new();
+    exp_bin_h.update(fake_bin_bytes);
+    let exp_bin_sha = hex::encode(exp_bin_h.finish());
+
+    let (st_ws_ls, _, ws_ls_body) = http_req(
+        port,
+        "POST",
+        "/api/v1/listeners",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"name":"hosted-ws","bind_addr":"127.0.0.1:0","protocol":"ws","tls_enable":false,"auto_restore":false}"#,
+    )
+    .await;
+    assert_eq!(st_ws_ls, 201, "create ws listener failed: {ws_ls_body}");
+    let ws_ls: Value = serde_json::from_str(&ws_ls_body).unwrap();
+    let ws_ls_id = ws_ls["id"].as_str().unwrap();
+    let ws_port: u16 = ws_ls["local_addr"]
+        .as_str()
+        .unwrap()
+        .rsplit_once(':')
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+
+    let (st_htok, _, htok_body) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/enroll-token",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        format!(r#"{{"ttl_secs":300,"listener_id":"{ws_ls_id}","connect_addr":"127.0.0.1:{ws_port}"}}"#).as_bytes(),
+    )
+    .await;
+    assert_eq!(st_htok, 201, "hosted enroll-token failed: {htok_body}");
+    let htok: Value = serde_json::from_str(&htok_body).unwrap();
+    let hbs_dlv = htok["bootstrap_delivery_id"].as_str().unwrap();
+    let (st_hbs, _, hbs_body) = http_req(
+        port,
+        "GET",
+        &format!("/api/v1/deliveries/{hbs_dlv}"),
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_hbs, 200);
+    let hbs: Value = serde_json::from_str(&hbs_body).unwrap();
+    assert_eq!(
+        hbs["download_source"].as_str(),
+        Some("server"),
+        "expected server-hosted bootstrap when node-bins + ws listener exist: {hbs_body}"
+    );
+    let cmd = hbs["linux_daemon"].as_str().unwrap();
+    let tok_start = cmd.find("?_utb=").expect("hosted cmd must carry ?_utb=") + 6;
+    let dl_tok = &cmd[tok_start..tok_start + 64];
+
+    // Valid token serves installer script (HTTP 200) whose SHA-256 matches the pinned digest!
+    let (st_sh, _, sh_body) = http_req(
+        ws_port,
+        "GET",
+        &format!("/api/v1/stream?_utb={dl_tok}&t=sh"),
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(st_sh, 200, "hosted script fetch failed");
+    assert!(sh_body.contains("node.toml") && sh_body.contains(&exp_bin_sha));
+    let mut sh_h = undertow_protocol::Sha256Hasher::new();
+    sh_h.update(sh_body.as_bytes());
+    let actual_sha = hex::encode(sh_h.finish());
+    assert!(cmd.contains(&actual_sha), "pinned script SHA-256 mismatch");
+
+    // Valid token serves exact binary payload bytes directly over the WS listener port!
+    let (st_bin, _, bin_body) = http_req(
+        ws_port,
+        "GET",
+        &format!("/api/v1/stream?_utb={dl_tok}&t=linux-amd64"),
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(st_bin, 200, "hosted binary fetch failed");
+    assert_eq!(bin_body.as_bytes(), fake_bin_bytes, "hosted binary payload mismatch");
+
+    // Invalid token on the exact same WS listener MUST be indistinguishable from an unknown path!
+    let (st_bad_tok, _, bad_tok_body) = http_req(
+        ws_port,
+        "GET",
+        &format!("/api/v1/stream?_utb={}&t=sh", "0".repeat(64)),
+        &[],
+        &[],
+    )
+    .await;
+    let (st_plain_probe, _, plain_probe_body) = http_req(
+        ws_port,
+        "GET",
+        "/unrelated-probe-path",
+        &[],
+        &[],
+    )
+    .await;
+    assert_ne!(st_bad_tok, 200, "bad _utb token must never return 200");
+    assert_eq!(
+        (st_bad_tok, bad_tok_body),
+        (st_plain_probe, plain_probe_body),
+        "bad _utb token must be behaviorally indistinguishable from an unrelated probe"
+    );
+
+    let (st_del_ws, _, _) = http_req(
+        port,
+        "DELETE",
+        &format!("/api/v1/listeners/{ws_ls_id}"),
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_del_ws, 200);
+
     // 5) Role-scoped audit visibility: viewer summary_only, operator self, admin global.
     let (st, _, av) = http_req(port, "GET", "/api/v1/audit", &[("Cookie", &view_ck)], &[]).await;
     assert_eq!(st, 200);

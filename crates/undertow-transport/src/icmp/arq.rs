@@ -205,6 +205,30 @@ fn compute_sack_bits(next_rx_seq: u32, ooo: &BTreeMap<u32, Bytes>) -> u32 {
     mask
 }
 
+/// Non-blocking drain from `rx_ooo` into `plain_tx`. Never awaits on channel capacity so full
+/// local buffers apply natural SR-ARQ window backpressure without deadlocking ACKs, TX, or ticks.
+/// Returns `false` if the local reader was dropped.
+fn flush_rx_to_plain(
+    plain_tx: &Option<mpsc::Sender<Bytes>>,
+    next_rx_seq: &mut u32,
+    rx_ooo: &mut BTreeMap<u32, Bytes>,
+) -> bool {
+    let Some(ref ptx) = plain_tx else {
+        return true;
+    };
+    while let Some(chunk) = rx_ooo.get(next_rx_seq).cloned() {
+        match ptx.try_send(chunk) {
+            Ok(()) => {
+                rx_ooo.remove(next_rx_seq);
+                *next_rx_seq = next_rx_seq.wrapping_add(1);
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => break,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
+    true
+}
+
 async fn run_arq_session(
     args: SessionDriverArgs,
     plain_tx: mpsc::Sender<Bytes>,
@@ -281,6 +305,20 @@ async fn run_arq_session(
     };
 
     loop {
+        // 0. Drain any previously backpressured in-order RX packets into local reader.
+        if !flush_rx_to_plain(&plain_tx, &mut next_rx_seq, &mut rx_ooo) {
+            break;
+        }
+        if let Some(fseq) = peer_fin_seq {
+            if seq_le(fseq, next_rx_seq) && !rx_closed {
+                if fseq == next_rx_seq {
+                    next_rx_seq = next_rx_seq.wrapping_add(1);
+                }
+                rx_closed = true;
+                plain_tx = None;
+            }
+        }
+
         // 1. Pump outbound application bytes into the sliding window (strictly bounded by WINDOW_SIZE).
         let mut to_send: Vec<(u32, u8, Bytes)> = Vec::new();
         {
@@ -379,6 +417,78 @@ async fn run_arq_session(
                 }
                 break;
             }
+            _ = tick.tick() => {
+                let now = Instant::now();
+                if now.duration_since(last_peer_rx) >= DEAD_PEER_TIMEOUT {
+                    break;
+                }
+                // LAST_ACK bound: if peer already sent FIN (rx_closed), we queued our FIN,
+                // peer has gone silent for >=3s, and every remaining unacked packet was retried >=4 times,
+                // the final ACK was lost after peer exited cleanly.
+                if rx_closed
+                    && local_fin_seq.is_some()
+                    && now.duration_since(last_peer_rx) >= Duration::from_secs(3)
+                    && !tx_window.is_empty()
+                    && tx_window.values().all(|e| e.sacked || e.retries >= 4)
+                {
+                    break;
+                }
+
+                // Retransmit unacked, non-SACKed packets whose RTO elapsed.
+                let sack = compute_sack_bits(next_rx_seq, &rx_ooo);
+                let mut retransmit_list: Vec<(u32, u8, Bytes)> = Vec::new();
+                for (&seq, entry) in &mut tx_window {
+                    if entry.sacked {
+                        continue;
+                    }
+                    let mult = 1u32 << entry.retries.min(4);
+                    let rto = BASE_RTO.saturating_mul(mult).min(MAX_RTO);
+                    if now.duration_since(entry.sent_at) >= rto {
+                        entry.sent_at = now;
+                        entry.retries = entry.retries.saturating_add(1);
+                        retransmit_list.push((seq, entry.flags, entry.payload.clone()));
+                    }
+                }
+                for (seq, flags, payload) in retransmit_list {
+                    send_pkt(
+                        &sender,
+                        peer_ip,
+                        flags,
+                        seq,
+                        next_rx_seq,
+                        sack,
+                        payload,
+                        &mut client_icmp_seq,
+                        &mut reply_tokens,
+                        last_token,
+                    ).await;
+                    last_tx_at = now;
+                }
+
+                // Client sends adaptive keepalive/NAT-token POLL so server can push unsolicited frames.
+                if role.is_client {
+                    let poll_gap = if now.duration_since(last_data_activity) < Duration::from_secs(3) {
+                        IDLE_POLL_ACTIVE
+                    } else {
+                        IDLE_POLL_QUIET
+                    };
+                    if now.duration_since(last_tx_at) >= poll_gap {
+                        send_pkt(
+                            &sender,
+                            peer_ip,
+                            FLAG_POLL | FLAG_ACK,
+                            0,
+                            next_rx_seq,
+                            sack,
+                            Bytes::new(),
+                            &mut client_icmp_seq,
+                            &mut reply_tokens,
+                            last_token,
+                        ).await;
+                        last_tx_at = now;
+                    }
+                }
+            }
             _ = tx_notify.notified() => {
                 continue;
             }
@@ -386,7 +496,9 @@ async fn run_arq_session(
                 let Some((src_ip, pkt)) = maybe_in else {
                     break;
                 };
-                peer_ip = src_ip;
+                if !role.is_client {
+                    peer_ip = src_ip;
+                }
                 last_peer_rx = Instant::now();
                 if !role.is_client {
                     let tok = (pkt.icmp_id, pkt.icmp_seq);
@@ -479,26 +591,14 @@ async fn run_arq_session(
                 if (pkt.flags & FLAG_DATA) != 0 && !pkt.payload.is_empty() {
                     need_ack = true;
                     last_data_activity = Instant::now();
-                    if pkt.seq == next_rx_seq {
-                        if let Some(ref ptx) = plain_tx {
-                            if ptx.send(pkt.payload).await.is_err() {
-                                break;
-                            }
-                        }
-                        next_rx_seq = next_rx_seq.wrapping_add(1);
-                        while let Some(next_chunk) = rx_ooo.remove(&next_rx_seq) {
-                            if let Some(ref ptx) = plain_tx {
-                                if ptx.send(next_chunk).await.is_err() {
-                                    break;
-                                }
-                            }
-                            next_rx_seq = next_rx_seq.wrapping_add(1);
-                        }
-                    } else if seq_lt(next_rx_seq, pkt.seq) {
+                    if seq_le(next_rx_seq, pkt.seq) {
                         let dist = pkt.seq.wrapping_sub(next_rx_seq) as usize;
                         if dist <= MAX_OOO_PACKETS {
                             rx_ooo.entry(pkt.seq).or_insert(pkt.payload);
                         }
+                    }
+                    if !flush_rx_to_plain(&plain_tx, &mut next_rx_seq, &mut rx_ooo) {
+                        break;
                     }
                 }
 
@@ -518,9 +618,11 @@ async fn run_arq_session(
                     }
                 }
 
-                // Immediately ACK received DATA/FIN (also replenishes server NAT reply token!).
-                let has_more_tx = !tx_shared.lock().unwrap().buf.is_empty();
-                if need_ack && !has_more_tx {
+                // Immediately ACK received DATA/FIN unless loop step 1 can actually send a new packet
+                // right now (piggyback only when tx_window has room, avoiding full-window ACK stall!).
+                let will_piggyback =
+                    !tx_shared.lock().unwrap().buf.is_empty() && tx_window.len() < WINDOW_SIZE;
+                if need_ack && !will_piggyback {
                     let ack_flags = if role.is_client { FLAG_ACK | FLAG_POLL } else { FLAG_ACK };
                     let sack = compute_sack_bits(next_rx_seq, &rx_ooo);
                     send_pkt(
@@ -555,78 +657,6 @@ async fn run_arq_session(
                         last_token,
                     ).await;
                     break;
-                }
-            }
-            _ = tick.tick() => {
-                let now = Instant::now();
-                if now.duration_since(last_peer_rx) >= DEAD_PEER_TIMEOUT {
-                    break;
-                }
-                // LAST_ACK bound: if peer already sent FIN (rx_closed), we queued our FIN,
-                // peer has gone silent for >=3s, and every remaining unacked packet was retried >=4 times,
-                // the final ACK was lost after peer exited cleanly.
-                if rx_closed
-                    && local_fin_seq.is_some()
-                    && now.duration_since(last_peer_rx) >= Duration::from_secs(3)
-                    && !tx_window.is_empty()
-                    && tx_window.values().all(|e| e.sacked || e.retries >= 4)
-                {
-                    break;
-                }
-
-                // Retransmit unacked, non-SACKed packets whose RTO elapsed.
-                let sack = compute_sack_bits(next_rx_seq, &rx_ooo);
-                let mut retransmit_list: Vec<(u32, u8, Bytes)> = Vec::new();
-                for (&seq, entry) in &mut tx_window {
-                    if entry.sacked {
-                        continue;
-                    }
-                    let mult = 1u32 << entry.retries.min(4);
-                    let rto = BASE_RTO.saturating_mul(mult).min(MAX_RTO);
-                    if now.duration_since(entry.sent_at) >= rto {
-                        entry.sent_at = now;
-                        entry.retries = entry.retries.saturating_add(1);
-                        retransmit_list.push((seq, entry.flags, entry.payload.clone()));
-                    }
-                }
-                for (seq, flags, payload) in retransmit_list {
-                    send_pkt(
-                        &sender,
-                        peer_ip,
-                        flags,
-                        seq,
-                        next_rx_seq,
-                        sack,
-                        payload,
-                        &mut client_icmp_seq,
-                        &mut reply_tokens,
-                        last_token,
-                    ).await;
-                    last_tx_at = now;
-                }
-
-                // Client sends adaptive keepalive/NAT-token POLL so server can push unsolicited frames.
-                if role.is_client {
-                    let poll_gap = if now.duration_since(last_data_activity) < Duration::from_secs(3) {
-                        IDLE_POLL_ACTIVE
-                    } else {
-                        IDLE_POLL_QUIET
-                    };
-                    if now.duration_since(last_tx_at) >= poll_gap {
-                        send_pkt(
-                            &sender,
-                            peer_ip,
-                            FLAG_POLL | FLAG_ACK,
-                            0,
-                            next_rx_seq,
-                            sack,
-                            Bytes::new(),
-                            &mut client_icmp_seq,
-                            &mut reply_tokens,
-                            last_token,
-                        ).await;
-                        last_tx_at = now;
-                    }
                 }
             }
         }

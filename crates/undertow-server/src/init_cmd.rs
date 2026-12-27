@@ -109,7 +109,11 @@ pub fn run_init(args: &InitCliArgs) -> Result<()> {
     if !matches!(down.as_str(), "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic" | "icmp") {
         bail!("unsupported --down {down:?} (choose one of: raw, ws, wss, grpc, grpcs, quic, icmp)");
     }
-    let tls_enable = args.tls_enable || matches!(down.as_str(), "wss" | "grpcs" | "quic");
+    let tls_enable = if down == "icmp" {
+        false
+    } else {
+        args.tls_enable || matches!(down.as_str(), "wss" | "grpcs" | "quic")
+    };
 
     let web_bind: SocketAddr = args
         .web_bind

@@ -1117,18 +1117,39 @@
         const cmdField = `${osKey}_${runKey}`;
         const activeCmd = bs && bs[cmdField] ? bs[cmdField] : '';
         const uninstCmd = bs && bs[`uninstall_${osKey}`] ? bs[`uninstall_${osKey}`] : '';
-        const osHint = osKey === 'windows'
-          ? (runKey === 'service'
-            ? '在 Windows PowerShell 粘贴运行：自动锁定目录仅当前用户/SYSTEM 可读，写入配置并注册开机/登录自启计划任务（UndertowNode）后立即启动。'
-            : '在 Windows PowerShell 粘贴运行：无需管理员权限，自动锁定目录权限、写入配置并后台拉起节点。')
+        const isServerHosted = !!(bs && bs.download_source === 'server');
+        const hostedPlats = (bs && Array.isArray(bs.hosted_platforms)) ? bs.hosted_platforms : [];
+        const osHosted = osKey === 'windows'
+          ? hostedPlats.includes('windows-amd64')
           : osKey === 'macos'
+            ? hostedPlats.some((p) => p.startsWith('darwin-'))
+            : hostedPlats.some((p) => p.startsWith('linux-'));
+        const osHint = isServerHosted
+          ? (osHosted
+            ? (osKey === 'windows'
+              ? (runKey === 'service'
+                ? '一条命令自动从本控制端下载 undertow-node.exe、校验 SHA-256、锁定目录权限并注册计划任务开机自启。'
+                : '一条命令自动从本控制端下载 undertow-node.exe、校验 SHA-256、锁定目录权限并后台立即启动（免管理员）。')
+              : osKey === 'macos'
+                ? (runKey === 'service'
+                  ? '一条命令自动从本控制端下载对应架构 undertow-node、校验 SHA-256、写入 0600 配置并注册 LaunchAgent 开机自启。'
+                  : '一条命令自动从本控制端下载对应架构 undertow-node、校验 SHA-256、写入 0600 配置并后台立即启动（免 sudo）。')
+                : (runKey === 'service'
+                  ? '一条命令自动从本控制端下载对应架构 undertow-node、校验 SHA-256、写入 0600 配置并注册 systemd 开机自启。'
+                  : '一条命令自动从本控制端下载对应架构 undertow-node、校验 SHA-256、写入 0600 配置并后台立即启动（免 root）。'))
+            : `控制端当前已托管 ${hostedPlats.join(' / ') || '无'}；如需空白 ${osKey} 机器自动下载，请将对应二进制放到控制端 /etc/undertow/node-bins/ 目录。`)
+          : (osKey === 'windows'
             ? (runKey === 'service'
-              ? '在 macOS 终端粘贴运行：无需 sudo，写入 0600 配置、解除隔离标记并注册 LaunchAgent 开机自启。'
-              : '在 macOS 终端粘贴运行：无需 sudo，写入 0600 配置、解除隔离标记并后台立即启动。')
-            : (runKey === 'service'
-              ? '在 Linux 终端粘贴运行：自动识别 root/非 root，写入 0600 配置并注册 systemd 开机自启（无 systemd 容器内自动回退后台常驻）。'
-              : '在 Linux 终端粘贴运行：兼容 Ubuntu / Debian / Alpine，无需 root，写入 0600 配置并后台立即启动。');
-        body = `<div class="notice warn">${esc(r.security_note)}</div>
+              ? '在 Windows PowerShell 粘贴运行：自动锁定目录仅当前用户/SYSTEM 可读，写入配置并注册开机/登录自启计划任务（UndertowNode）后立即启动。'
+              : '在 Windows PowerShell 粘贴运行：无需管理员权限，自动锁定目录权限、写入配置并后台拉起节点。')
+            : osKey === 'macos'
+              ? (runKey === 'service'
+                ? '在 macOS 终端粘贴运行：无需 sudo，写入 0600 配置、解除隔离标记并注册 LaunchAgent 开机自启。'
+                : '在 macOS 终端粘贴运行：无需 sudo，写入 0600 配置、解除隔离标记并后台立即启动。')
+              : (runKey === 'service'
+                ? '在 Linux 终端粘贴运行：自动识别 root/非 root，写入 0600 配置并注册 systemd 开机自启（无 systemd 容器内自动回退后台常驻）。'
+                : '在 Linux 终端粘贴运行：兼容 Ubuntu / Debian / Alpine，无需 root，写入 0600 配置并后台立即启动。'));
+        body = `<div class="notice ${isServerHosted && osHosted ? '' : 'warn'}">${isServerHosted && osHosted ? `本控制端已内置节点程序托管（${esc(hostedPlats.join(' / '))}），空白机器复制下方一条命令即可自动下载、双重 SHA-256 校验并启动。` : esc(r.security_note)}</div>
           <dl class="kv">${r.uuid ? `<dt>节点 UUID</dt><dd class="mono">${esc(r.uuid)}</dd>` : ''}<dt>${isBundle ? '证书序号' : '令牌序号'}</dt><dd class="mono">${esc(r.serial)}</dd><dt>控制端根指纹</dt><dd class="mono">${esc(h.shortFp(r.server_pubkey))}</dd></dl>
           ${activeCmd ? `
             <div class="ob-controls">
@@ -2355,6 +2376,10 @@
       st.modal.domainDraft = el.value;
     } else if (el.id === 'ob-wspath' && st.modal.type === 'onboard') {
       st.modal.wsPathDraft = el.value;
+    } else if (el.id === 'ob-backups' && st.modal.type === 'onboard') {
+      st.modal.backupsDraft = el.value;
+    } else if (el.id === 'ob-binurl' && st.modal.type === 'onboard') {
+      st.modal.binUrlDraft = el.value;
     } else if (el.id === 'ob-pubkey' && st.modal.type === 'onboard') {
       st.modal.pubkeyDraft = el.value;
     } else if (el.id === 'ob-covert-authname' && st.modal.type === 'onboard') {
@@ -3568,10 +3593,12 @@
           const seq = modalReqSeq;
           const cdnProtoVal = ['ws', 'wss', 'grpc', 'grpcs'].includes(mRef.cdnProto) ? mRef.cdnProto : 'ws';
           const cdnTls = cdnProtoVal === 'wss' || cdnProtoVal === 'grpcs';
-          const backupsRaw = ($('#ob-backups') && $('#ob-backups').value) || mRef.backupsDraft || '';
+          const backupsEl = $('#ob-backups');
+          const backupsRaw = backupsEl ? backupsEl.value : (mRef.backupsDraft || '');
           const backupEndpoints = backupsRaw.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
-          const binUrlVal = (($('#ob-binurl') && $('#ob-binurl').value) || mRef.binUrlDraft || '').trim();
-          if (binUrlVal) st.lastBinUrl = binUrlVal;
+          const binUrlEl = $('#ob-binurl');
+          const binUrlVal = (binUrlEl ? binUrlEl.value : (mRef.binUrlDraft || '')).trim();
+          st.lastBinUrl = binUrlVal;
           let res;
           if (isCdn && wireProfile && pubkeyVal) {
             res = await apiFetch('/api/v1/fleet/issue-cert', {

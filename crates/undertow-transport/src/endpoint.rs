@@ -363,7 +363,7 @@ impl EndpointConfig {
         } else {
             &[b"http/1.1"]
         };
-        let stream: BoxStream = if self.tls_enable {
+        let mut stream: BoxStream = if self.tls_enable {
             let cfg = match server_tls {
                 Some(c) => c,
                 None => build_server_tls_config(
@@ -377,6 +377,12 @@ impl EndpointConfig {
         } else {
             Box::new(tcp)
         };
+
+        if self.wire_mode == WireMode::Ws {
+            if let Some(hook) = &self.http_get_hook {
+                stream = crate::http_hook::maybe_serve_http_hook(stream, hook).await?;
+            }
+        }
 
         if let Some(profile) = &self.wire_profile {
             #[cfg(feature = "ws")]

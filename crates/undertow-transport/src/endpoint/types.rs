@@ -4,6 +4,7 @@ use undertow_protocol::E2eKeyring;
 
 use crate::channel::FrameObserver;
 use crate::envelope::EnvelopeKeyLookup;
+use crate::http_hook::HttpGetHook;
 use crate::preauth::HandshakeAuth;
 use crate::ratelimit::{IpRateLimiter, NonceReplayCache};
 
@@ -142,6 +143,8 @@ pub struct EndpointConfig {
     pub restore_grants_file: Option<PathBuf>,
     /// Optional static failover gateway list for active node connections (round-robin on retry).
     pub connect_endpoints: Vec<String>,
+    /// Optional stealth HTTP GET hook for tokenized bootstrap downloads on WS/HTTP listeners.
+    pub http_get_hook: Option<HttpGetHook>,
 }
 
 impl std::fmt::Debug for EndpointConfig {
@@ -185,6 +188,7 @@ impl Default for EndpointConfig {
             restore_listeners: crate::lifecycle::RestoreMode::default(),
             restore_grants_file: None,
             connect_endpoints: Vec::new(),
+            http_get_hook: None,
         }
     }
 }

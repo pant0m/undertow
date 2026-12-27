@@ -12,6 +12,7 @@ pub mod file;
 pub mod forward;
 pub mod http_proxy;
 pub mod listeners;
+pub mod node_bins;
 pub mod proxy_acl;
 pub mod session;
 pub mod socks;
