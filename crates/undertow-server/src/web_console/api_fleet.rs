@@ -242,6 +242,7 @@ pub async fn post_issue_enroll_token(
         if let Some(l) = selected_listener {
             let up = match l.protocol.as_str() {
                 "quic" => "quic",
+                "icmp" => "icmp",
                 "ws" | "wss" => "ws",
                 "grpc" | "grpcs" => "grpc",
                 "http" | "https" => "http",
@@ -249,7 +250,11 @@ pub async fn post_issue_enroll_token(
             };
             (
                 up,
-                l.tls_enable || l.protocol == "wss" || l.protocol == "grpcs" || l.protocol == "quic",
+                if up == "icmp" {
+                    false
+                } else {
+                    l.tls_enable || l.protocol == "wss" || l.protocol == "grpcs" || l.protocol == "quic"
+                },
                 l.ws_path,
                 if l.domain.is_empty() { None } else { Some(l.domain) },
                 l.wire_profile,
@@ -259,6 +264,7 @@ pub async fn post_issue_enroll_token(
             let scene_norm = req.scene.trim().to_ascii_lowercase();
             let up = match scene_norm.as_str() {
                 "quic" => "quic",
+                "icmp" => "icmp",
                 "wss" | "ws" => "ws",
                 "grpcs" | "grpc" => "grpc",
                 "http" | "https" => "http",
@@ -266,7 +272,7 @@ pub async fn post_issue_enroll_token(
             };
             let tls = match scene_norm.as_str() {
                 "wss" | "grpcs" | "quic" | "https" | "raw_tls" => true,
-                "ws" | "grpc" | "raw" | "http" => false,
+                "ws" | "grpc" | "icmp" | "raw" | "http" => false,
                 _ => summary.tls_enable,
             };
             (up, tls, None, None, None, summary.listen_addr.clone())
@@ -275,7 +281,13 @@ pub async fn post_issue_enroll_token(
         profile_opt = Some(explicit_profile);
     }
     if let Some(explicit_tls) = req.tls_enable {
-        tls_enable = if up_wire == "quic" { true } else { explicit_tls };
+        tls_enable = if up_wire == "quic" {
+            true
+        } else if up_wire == "icmp" {
+            false
+        } else {
+            explicit_tls
+        };
     }
     if let Some(d) = req_domain {
         domain_opt = Some(d);
@@ -417,16 +429,17 @@ pub async fn post_issue_cert(
             .to_ascii_lowercase();
         let mut up_wire = match selected_listener.as_ref().map(|l| l.protocol.as_str()).unwrap_or(scene_norm.as_str()) {
             "quic" => "quic",
+            "icmp" => "icmp",
             "ws" | "wss" => "ws",
             "grpc" | "grpcs" => "grpc",
             "http" | "https" => "http",
             _ => "raw",
         };
         let tls_enable = match req.tls_enable {
-            Some(v) => if up_wire == "quic" { true } else { v },
+            Some(v) => if up_wire == "quic" { true } else if up_wire == "icmp" { false } else { v },
             None => selected_listener
                 .as_ref()
-                .map(|l| l.tls_enable || l.protocol == "wss" || l.protocol == "grpcs" || l.protocol == "quic")
+                .map(|l| l.protocol != "icmp" && (l.tls_enable || l.protocol == "wss" || l.protocol == "grpcs" || l.protocol == "quic"))
                 .unwrap_or_else(|| matches!(scene_norm.as_str(), "wss" | "grpcs" | "quic" | "https" | "raw_tls")),
         };
         let mut domain_opt = req_domain.or_else(|| {

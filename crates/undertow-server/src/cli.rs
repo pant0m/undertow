@@ -40,7 +40,7 @@ pub struct CliArgs {
     #[arg(long = "http-proxy", default_value = "")]
     pub http_proxy: String,
 
-    /// Downstream wire mode: raw, ws, wss, grpc, grpcs, quic, or http (legacy)
+    /// Downstream wire mode: raw, ws, wss, grpc, grpcs, quic, icmp, or http (legacy)
     #[arg(long = "down", default_value = "raw")]
     pub down: String,
 

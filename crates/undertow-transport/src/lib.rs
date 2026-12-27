@@ -7,6 +7,8 @@ pub mod envelope;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod http;
+#[cfg(feature = "icmp")]
+pub mod icmp;
 pub mod lifecycle;
 pub mod listener;
 pub mod padding;
@@ -69,6 +71,8 @@ pub enum TransportError {
     WebSocketUpgrade(String),
     #[error("gRPC transport error: {0}")]
     Grpc(String),
+    #[error("ICMP transport error: {0}")]
+    Icmp(String),
     #[error("HTTP framing error: {0}")]
     HttpFraming(String),
     #[error("transport feature `{0}` is disabled in this build")]

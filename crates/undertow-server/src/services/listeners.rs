@@ -26,7 +26,7 @@ use undertow_transport::{validate_private_file, write_private_file};
 
 pub use spec::{ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView};
 use spec::{
-    normalize_protocol, random_id, validate_dial_target, validate_listener_wire_profile,
+    normalize_protocol, random_id, validate_dial_target_for_mode, validate_listener_wire_profile,
     validate_ws_path, ListenersStateFile, StoredActiveDial, StoredListener,
     LISTENERS_STATE_VERSION, MAX_MANAGED_DIALS, MAX_MANAGED_LISTENERS,
 };
@@ -151,6 +151,7 @@ impl ServerListenerRegistry {
             (WireMode::Grpc, true) => "grpcs",
             (WireMode::Grpc, false) => "grpc",
             (WireMode::Quic, _) => "quic",
+            (WireMode::Icmp, _) => "icmp",
             (WireMode::Http, true) => "https",
             (WireMode::Http, false) => "http",
         };
@@ -440,7 +441,7 @@ async fn add_active_dial_inner(
     persist_after: bool,
 ) -> Result<ActiveDialView> {
     let (proto_label, wire_mode, tls_enable) = normalize_protocol(&spec.protocol, spec.tls_enable)?;
-    let target_addr = validate_dial_target(&spec.target_addr)?;
+    let target_addr = validate_dial_target_for_mode(&spec.target_addr, wire_mode)?;
     let ws_path = validate_ws_path(spec.ws_path.as_deref())?;
     let domain = spec.domain.trim().to_string();
 

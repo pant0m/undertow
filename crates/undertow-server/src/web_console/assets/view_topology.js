@@ -48,7 +48,7 @@ window.UTViews.topology = function (st, h) {
           ${isViewerRedacted
             ? `<tr><td colspan="${canListeners ? 5 : 4}" class="center-cell sub">当前账号仅展示汇总：已开 ${esc(listenersCount)} 个监听、${esc(dialsCount)} 条主动外连（具体地址仅操作员与管理员可见）。</td></tr>`
             : (!listeners.length && !dials.length)
-              ? `<tr><td colspan="${canListeners ? 5 : 4}" class="center-cell sub">${canListeners ? '当前尚未开启节点监听端口。点击右上角「+ 新增监听端口」，免重启即可开启 raw / ws / wss / grpc / grpcs / quic 入口。' : '当前控制端处于待命模式，尚未开启节点监听端口。'}</td></tr>`
+              ? `<tr><td colspan="${canListeners ? 5 : 4}" class="center-cell sub">${canListeners ? '当前尚未开启节点监听端口。点击右上角「+ 新增监听端口」，免重启即可开启 raw / ws / wss / grpc / grpcs / quic / icmp 入口。' : '当前控制端处于待命模式，尚未开启节点监听端口。'}</td></tr>`
               : ''}
         </tbody>
       </table>

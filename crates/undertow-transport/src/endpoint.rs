@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+mod types;
+
 use std::sync::Arc;
 
 use crate::IdentityKeyPair;
@@ -6,27 +7,27 @@ use rustls::{ClientConfig, ServerConfig};
 use tokio::io::ReadHalf;
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
-use undertow_protocol::E2eKeyring;
 
 use crate::channel::{
-    spawn_frame_channel_with_security, ChannelSecurity, FrameObserver, FrameReader, FrameSender,
+    spawn_frame_channel_with_security, ChannelSecurity, FrameReader, FrameSender,
 };
-use crate::envelope::{EnvelopeKeyLookup, EnvelopeKeyResolver};
+use crate::envelope::EnvelopeKeyResolver;
 #[cfg(feature = "grpc")]
 use crate::grpc::{grpc_client_upgrade, grpc_server_upgrade};
+#[cfg(feature = "icmp")]
+use crate::icmp::{icmp_connect, IcmpListener};
 use crate::listener::{
     bind_reuse_tcp_listener, configure_tcp_stream, AcceptedConn, TransportListener,
 };
 use crate::preauth::{
-    active_handshake_auto, passive_handshake_auto, passive_handshake_auto_prefix, HandshakeAuth,
-    HandshakeOutcome, HANDSHAKE_M1_LEN,
+    active_handshake_auto, passive_handshake_auto, passive_handshake_auto_prefix, HandshakeOutcome,
+    HANDSHAKE_M1_LEN,
 };
 use crate::proxy::{dial_via_http_connect, dial_via_socks5};
 #[cfg(feature = "quic")]
 use crate::quic::{quic_connect_bi, QuicBiStream, QuicListener};
 #[cfg(feature = "quic")]
 use crate::quic_mux::spawn_quic_multistream_channel;
-use crate::ratelimit::{IpRateLimiter, NonceReplayCache};
 use crate::tls::{
     build_client_tls_config, build_client_tls_config_webpki, build_server_tls_config,
     wrap_tls_client, wrap_tls_client_strict, wrap_tls_server,
@@ -35,183 +36,8 @@ use crate::tls::{
 use crate::ws::{ws_client_upgrade, ws_server_upgrade};
 use crate::{BoxStream, TransportError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WireMode {
-    #[default]
-    Raw,
-    Ws,
-    Http,
-    Quic,
-    Grpc,
-}
-
-impl WireMode {
-    pub fn parse(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("ws") || s.eq_ignore_ascii_case("wss") {
-            Self::Ws
-        } else if s.eq_ignore_ascii_case("grpc") || s.eq_ignore_ascii_case("grpcs") {
-            Self::Grpc
-        } else if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") {
-            Self::Http
-        } else if s.eq_ignore_ascii_case("quic") {
-            Self::Quic
-        } else {
-            Self::Raw
-        }
-    }
-
-    /// Returns `true` when the wire mode name explicitly requests TLS (`wss` / `https` / `grpcs`),
-    /// ensuring `--down wss` or `--down grpcs` never silently downgrades to plaintext TCP.
-    pub fn implies_tls(s: &str) -> bool {
-        s.eq_ignore_ascii_case("wss")
-            || s.eq_ignore_ascii_case("https")
-            || s.eq_ignore_ascii_case("grpcs")
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Raw => "raw",
-            Self::Ws => "ws",
-            Self::Http => "http",
-            Self::Quic => "quic",
-            Self::Grpc => "grpc",
-        }
-    }
-
-    pub fn is_quic(self) -> bool {
-        self == Self::Quic
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum UpstreamProxy {
-    #[default]
-    Direct,
-    Socks5 {
-        proxy_addr: String,
-        username: String,
-        password: String,
-    },
-    HttpConnect {
-        proxy_addr: String,
-    },
-}
-
-impl UpstreamProxy {
-    pub fn from_cli_options(socks: &str, user: &str, pass: &str, http: &str) -> Self {
-        if !socks.is_empty() {
-            Self::Socks5 {
-                proxy_addr: socks.to_string(),
-                username: user.to_string(),
-                password: pass.to_string(),
-            }
-        } else if !http.is_empty() {
-            Self::HttpConnect {
-                proxy_addr: http.to_string(),
-            }
-        } else {
-            Self::Direct
-        }
-    }
-}
-
-/// Envelope key strategy for `0x01` bootstrap frames on channels spawned by this endpoint.
-#[derive(Clone, Default)]
-pub enum EndpointEnvelopeMode {
-    #[default]
-    LegacyPsk,
-    Node {
-        keys: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, [u8; 32]>>>,
-    },
-    Controller {
-        lookup: EnvelopeKeyLookup,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HsChoice {
-    Auto,
-    Legacy,
-    Cert,
-}
-
-#[derive(Clone)]
-pub struct EndpointConfig {
-    pub wire_mode: WireMode,
-    pub tls_enable: bool,
-    pub domain: String,
-    pub secret: String,
-    pub proxy: UpstreamProxy,
-    pub ws_path: Option<String>,
-    pub tls_webpki: bool,
-    pub wire_profile: Option<crate::profile::WireProfile>,
-    pub ticket_verifier: Option<crate::ticket::TicketVerifier>,
-    pub tls_cert_path: Option<PathBuf>,
-    pub tls_key_path: Option<PathBuf>,
-    pub tls_pin_sha256: Option<String>,
-    pub handshake_auth: HandshakeAuth,
-    pub e2e_keyring: Option<E2eKeyring>,
-    pub rate_limiter: IpRateLimiter,
-    pub ws_replay_cache: NonceReplayCache,
-    pub frame_observer: Option<FrameObserver>,
-    pub envelope_mode: EndpointEnvelopeMode,
-    /// When >0, active reconnects use jittered exponential backoff capped at this many seconds.
-    pub reconnect_backoff_max_secs: u64,
-    /// Maximum failed reconnect attempts before giving up (0 = unlimited).
-    pub reconnect_max_retries: u64,
-    /// Optional `0600` listener state file path for `restore_listeners` templates.
-    pub state_file: Option<PathBuf>,
-    pub restore_listeners: crate::lifecycle::RestoreMode,
-    /// Optional JSON file containing server-signed `ListenerRestoreGrant` entries.
-    pub restore_grants_file: Option<PathBuf>,
-    /// Optional static failover gateway list for active node connections (round-robin on retry).
-    pub connect_endpoints: Vec<String>,
-}
-
-impl std::fmt::Debug for EndpointConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EndpointConfig")
-            .field("wire_mode", &self.wire_mode)
-            .field("tls_enable", &self.tls_enable)
-            .field("domain", &self.domain)
-            .field("proxy", &self.proxy)
-            .field("ws_path", &self.ws_path)
-            .field("tls_cert_path", &self.tls_cert_path)
-            .field("tls_pin_sha256", &self.tls_pin_sha256)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for EndpointConfig {
-    fn default() -> Self {
-        Self {
-            wire_mode: WireMode::Raw,
-            tls_enable: false,
-            domain: "localhost".into(),
-            secret: String::new(),
-            proxy: UpstreamProxy::Direct,
-            ws_path: None,
-            tls_webpki: false,
-            wire_profile: None,
-            ticket_verifier: None,
-            tls_cert_path: None,
-            tls_key_path: None,
-            tls_pin_sha256: None,
-            handshake_auth: HandshakeAuth::default(),
-            e2e_keyring: None,
-            rate_limiter: IpRateLimiter::default(),
-            ws_replay_cache: NonceReplayCache::new(),
-            frame_observer: None,
-            envelope_mode: EndpointEnvelopeMode::default(),
-            reconnect_backoff_max_secs: 0,
-            reconnect_max_retries: 0,
-            state_file: None,
-            restore_listeners: crate::lifecycle::RestoreMode::default(),
-            restore_grants_file: None,
-            connect_endpoints: Vec::new(),
-        }
-    }
-}
+pub use types::{EndpointConfig, EndpointEnvelopeMode, UpstreamProxy, WireMode};
+use types::HsChoice;
 
 impl EndpointConfig {
     /// Returns `true` when the outer transport already provides TLS 1.3 record confidentiality
@@ -240,6 +66,18 @@ impl EndpointConfig {
             {
                 let _ = (spec, reuse_port);
                 return Err(TransportError::UnsupportedFeature("quic"));
+            }
+        }
+        if self.wire_mode == WireMode::Icmp {
+            #[cfg(feature = "icmp")]
+            {
+                let il = IcmpListener::bind(spec)?;
+                return Ok(TransportListener::Icmp(il));
+            }
+            #[cfg(not(feature = "icmp"))]
+            {
+                let _ = (spec, reuse_port);
+                return Err(TransportError::UnsupportedFeature("icmp"));
             }
         }
         let tl = bind_reuse_tcp_listener(spec, reuse_port).await?;
@@ -340,6 +178,37 @@ impl EndpointConfig {
             {
                 let _ = (target_addr, local_uuid, client_tls);
                 return Err(TransportError::UnsupportedFeature("quic"));
+            }
+        }
+
+        if self.wire_mode == WireMode::Icmp {
+            #[cfg(feature = "icmp")]
+            {
+                let mut stream = icmp_connect(target_addr).await?;
+                let outcome = match hs_choice {
+                    HsChoice::Legacy => {
+                        crate::preauth::active_handshake(
+                            &mut stream,
+                            &self.secret,
+                            &self.handshake_auth,
+                        )
+                        .await?
+                    }
+                    HsChoice::Cert => {
+                        crate::cert_hs::active_cert_handshake(&mut stream, &self.handshake_auth)
+                            .await?
+                    }
+                    HsChoice::Auto => {
+                        active_handshake_auto(&mut stream, &self.secret, &self.handshake_auth)
+                            .await?
+                    }
+                };
+                return Ok(self.spawn_channel_with_outcome(stream, &local_uuid, outcome));
+            }
+            #[cfg(not(feature = "icmp"))]
+            {
+                let _ = (target_addr, local_uuid, client_tls);
+                return Err(TransportError::UnsupportedFeature("icmp"));
             }
         }
 
@@ -675,6 +544,13 @@ impl EndpointConfig {
                     passive_handshake_auto(&mut bi, &self.secret, &self.handshake_auth).await?;
                 Ok(self.spawn_quic_channel_with_outcome(bi, &local_uuid, outcome))
             }
+            #[cfg(feature = "icmp")]
+            AcceptedConn::Icmp(stream, _) => {
+                let mut boxed: BoxStream = Box::new(stream);
+                let outcome =
+                    passive_handshake_auto(&mut boxed, &self.secret, &self.handshake_auth).await?;
+                Ok(self.spawn_channel_with_outcome(boxed, &local_uuid, outcome))
+            }
         }
     }
 
@@ -760,6 +636,26 @@ impl EndpointConfig {
             {
                 let _ = target_addr;
                 return Err(TransportError::UnsupportedFeature("quic"));
+            }
+        }
+
+        if self.wire_mode == WireMode::Icmp {
+            #[cfg(feature = "icmp")]
+            {
+                let mut stream = icmp_connect(target_addr).await?;
+                return active_enroll(
+                    &mut stream,
+                    identity,
+                    &token.to_bytes(),
+                    &trust_roots,
+                    self.handshake_auth.expected_peer_pubkey.as_ref(),
+                )
+                .await;
+            }
+            #[cfg(not(feature = "icmp"))]
+            {
+                let _ = target_addr;
+                return Err(TransportError::UnsupportedFeature("icmp"));
             }
         }
 

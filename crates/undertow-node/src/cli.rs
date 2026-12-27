@@ -52,11 +52,11 @@ pub struct NodeArgs {
     #[arg(long = "profile")]
     pub profile: Option<String>,
 
-    /// Upstream transport mode: raw, ws, wss, grpc, grpcs, quic or http
+    /// Upstream transport mode: raw, ws, wss, grpc, grpcs, quic, icmp or http
     #[arg(long = "up", default_value = "raw")]
     pub up: String,
 
-    /// Downstream transport mode: raw, ws, wss, grpc, grpcs, quic or http
+    /// Downstream transport mode: raw, ws, wss, grpc, grpcs, quic, icmp or http
     #[arg(long = "down", default_value = "raw")]
     pub down: String,
 

@@ -1086,6 +1086,7 @@
                 <option value="grpc" ${m.scene === 'grpc' ? 'selected' : ''}>grpc（HTTP/2 gRPC · h2c）</option>
                 <option value="grpcs" ${m.scene === 'grpcs' ? 'selected' : ''}>grpcs（gRPC + TLS 1.3 · ALPN h2）</option>
                 <option value="quic" ${m.scene === 'quic' ? 'selected' : ''}>quic（弱网 / 跨公网低延迟）</option>
+                <option value="icmp" ${m.scene === 'icmp' ? 'selected' : ''}>icmp（ICMP Ping 隧道 · 仅通 Ping 隔离内网）</option>
               </select>
             </div>` : ''}
             <div class="field"><label for="ob-addr">节点连接地址 (公网或内网 host:port)</label><input id="ob-addr" class="input mono" value="${esc(defaultAddr)}" placeholder="例如 1.2.3.4:9000"></div>
@@ -1129,11 +1130,11 @@
       const covertOn = showWs && !!m.covert;
       const cAuth = m.covertAuth || 'cookie';
       const cDecoy = m.covertDecoy || 'static';
-      const defPort = proto === 'raw' ? '9000' : proto === 'quic' ? '8443' : proto === 'grpc' ? '50051' : '9443';
-      const defBind = m.bindDraft !== undefined ? m.bindDraft : ('127.0.0.1:' + defPort);
+      const defPort = proto === 'raw' ? '9000' : proto === 'quic' ? '8443' : proto === 'grpc' ? '50051' : proto === 'icmp' ? '0' : '9443';
+      const defBind = m.bindDraft !== undefined ? m.bindDraft : ((proto === 'icmp' ? '0.0.0.0:' : '127.0.0.1:') + defPort);
       const scope = /^0\.0\.0\.0:/.test(defBind.trim()) ? 'all' : /^127\.0\.0\.1:/.test(defBind.trim()) ? 'loop' : 'custom';
       title = '新增控制端监听端口';
-      body = `<div class="notice">免重启立即生效，自动沿用当前 V3 证书安全策略。默认仅监听本机回环；需要外部节点连入时请显式切到「所有网卡」或填指定网卡 IP。</div>
+      body = `<div class="notice">${proto === 'icmp' ? 'ICMP Echo 隧道无端口号（填 0.0.0.0:0 即可），专用于禁 TCP/UDP 仅通 Ping 的隔离内网；服务端需 root / CAP_NET_RAW 权限，不影响正常 ping。' : '免重启立即生效，自动沿用当前 V3 证书安全策略。默认仅监听本机回环；需要外部节点连入时请显式切到「所有网卡」或填指定网卡 IP。'}</div>
         <div class="field"><label for="ls-proto">传输协议</label>
           <select id="ls-proto" class="select">
             <option value="raw" ${proto === 'raw' ? 'selected' : ''}>raw — 纯 TCP（V3 证书 + AEAD 加密，速度最快）</option>
@@ -1143,6 +1144,7 @@
             <option value="grpc" ${proto === 'grpc' ? 'selected' : ''}>grpc — HTTP/2 gRPC (h2c · Nginx / Caddy 反代后端)</option>
             <option value="grpcs" ${proto === 'grpcs' ? 'selected' : ''}>grpcs — gRPC + TLS 1.3 (ALPN h2 · 适合 Cloudflare / CDN)</option>
             <option value="quic" ${proto === 'quic' ? 'selected' : ''}>quic — UDP + TLS 1.3（抗弱网低延迟）</option>
+            <option value="icmp" ${proto === 'icmp' ? 'selected' : ''}>icmp — ICMP Echo 隧道（穿透禁 TCP/UDP 仅通 Ping 内网 · 需 root）</option>
           </select>
         </div>
         <div class="field">
@@ -1199,6 +1201,7 @@
             <option value="grpc" ${proto === 'grpc' ? 'selected' : ''}>grpc (HTTP/2 h2c)</option>
             <option value="grpcs" ${proto === 'grpcs' ? 'selected' : ''}>grpcs (H2 + TLS)</option>
             <option value="quic" ${proto === 'quic' ? 'selected' : ''}>quic (UDP)</option>
+            <option value="icmp" ${proto === 'icmp' ? 'selected' : ''}>icmp (Ping 隧道)</option>
           </select>
         </div>
         <label class="row"><input id="dl-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动重连</span></label>`;
@@ -2514,8 +2517,8 @@
       if ($('#ls-domain')) st.modal.domainDraft = $('#ls-domain').value;
       if ($('#ls-auto')) st.modal.auto = $('#ls-auto').checked;
       if (!st.modal.bindUserEdited) {
-        const defPort = el.value === 'raw' ? '9000' : el.value === 'quic' ? '8443' : el.value === 'grpc' ? '50051' : '9443';
-        st.modal.bindDraft = '127.0.0.1:' + defPort;
+        const defPort = el.value === 'raw' ? '9000' : el.value === 'quic' ? '8443' : el.value === 'grpc' ? '50051' : el.value === 'icmp' ? '0' : '9443';
+        st.modal.bindDraft = (el.value === 'icmp' ? '0.0.0.0:' : '127.0.0.1:') + defPort;
       } else if ($('#ls-bind')) {
         st.modal.bindDraft = $('#ls-bind').value;
       }

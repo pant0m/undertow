@@ -771,6 +771,36 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     .await;
     assert_eq!(st_del_cas, 200);
 
+    // 4f) ICMP Ping-tunnel onboarding config generation (`up = "icmp"`, zero TLS)
+    let (st_icmp_tok, _, icmp_tok_body) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/enroll-token",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"ttl_secs":300,"scene":"icmp","connect_addr":"120.26.130.166:0"}"#,
+    )
+    .await;
+    assert_eq!(st_icmp_tok, 201, "icmp enroll-token failed: {icmp_tok_body}");
+    let icmp_tok: Value = serde_json::from_str(&icmp_tok_body).unwrap();
+    let icmp_cfg_dlv = icmp_tok["config_delivery_id"].as_str().unwrap();
+    let (st_icmp_cfg, _, icmp_cfg_txt) = http_req(
+        port,
+        "GET",
+        &format!("/api/v1/deliveries/{icmp_cfg_dlv}"),
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_icmp_cfg, 200);
+    assert!(icmp_cfg_txt.contains("up = \"icmp\""), "{icmp_cfg_txt}");
+    assert!(!icmp_cfg_txt.contains("tls_enable = true"), "{icmp_cfg_txt}");
+    let parsed_icmp: undertow_node::config_file::NodeFileConfig =
+        toml::from_str(&icmp_cfg_txt).expect("generated icmp node.toml must parse cleanly");
+    assert_eq!(
+        parsed_icmp.network.as_ref().and_then(|n| n.up.as_deref()),
+        Some("icmp")
+    );
+
     // 5) Role-scoped audit visibility: viewer summary_only, operator self, admin global.
     let (st, _, av) = http_req(port, "GET", "/api/v1/audit", &[("Cookie", &view_ck)], &[]).await;
     assert_eq!(st, 200);

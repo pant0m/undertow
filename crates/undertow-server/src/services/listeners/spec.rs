@@ -171,11 +171,16 @@ pub(super) fn normalize_protocol(raw: &str, tls_flag: bool) -> Result<(String, W
         "grpc" => ("grpc", WireMode::Grpc, false),
         "grpcs" => ("grpcs", WireMode::Grpc, true),
         "quic" => ("quic", WireMode::Quic, true),
+        "icmp" => ("icmp", WireMode::Icmp, false),
         other => bail!(
-            "unsupported listener protocol {other:?} (use raw, ws, wss, grpc, grpcs, or quic)"
+            "unsupported listener protocol {other:?} (use raw, ws, wss, grpc, grpcs, quic, or icmp)"
         ),
     };
-    let tls = tls_flag || implied_tls;
+    let tls = if wm == WireMode::Icmp {
+        false
+    } else {
+        tls_flag || implied_tls
+    };
     let display = if norm == "ws" && tls {
         "wss".to_string()
     } else if norm == "grpc" && tls {
@@ -194,6 +199,17 @@ pub(super) fn validate_ws_path(ws_path: Option<&str>) -> Result<Option<String>> 
         bail!("invalid ws_path {s:?}: must start with '/' without whitespace");
     }
     Ok(Some(s.to_string()))
+}
+
+pub(super) fn validate_dial_target_for_mode(raw: &str, wire_mode: WireMode) -> Result<String> {
+    if wire_mode == WireMode::Icmp {
+        let s = raw.trim();
+        if s.is_empty() || s.len() > 255 || s.chars().any(char::is_whitespace) {
+            bail!("invalid ICMP target_addr {raw:?}: expected IPv4 or host[:0]");
+        }
+        return Ok(s.to_string());
+    }
+    validate_dial_target(raw)
 }
 
 pub(super) fn validate_dial_target(raw: &str) -> Result<String> {

@@ -8,6 +8,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, timeout_at, Instant};
 
+#[cfg(feature = "icmp")]
+use crate::icmp::{IcmpListener, IcmpStream};
 use crate::preauth::{validate_m1_prefix, HANDSHAKE_M1_LEN};
 #[cfg(feature = "quic")]
 use crate::quic::{QuicBiStream, QuicListener};
@@ -18,18 +20,23 @@ pub const FALLBACK_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Protocol-agnostic passive listener supporting both TCP (`raw`, `ws`, `http`) and UDP (`quic`).
+/// Protocol-agnostic passive listener supporting TCP (`raw`, `ws`, `grpc`, `http`), UDP (`quic`),
+/// and ICMPv4 Echo (`icmp`).
 #[derive(Clone)]
 pub enum TransportListener {
     Tcp(Arc<TcpListener>),
     #[cfg(feature = "quic")]
     Quic(QuicListener),
+    #[cfg(feature = "icmp")]
+    Icmp(IcmpListener),
 }
 
 pub enum AcceptedConn {
     Tcp(TcpStream, SocketAddr),
     #[cfg(feature = "quic")]
     Quic(QuicBiStream, SocketAddr),
+    #[cfg(feature = "icmp")]
+    Icmp(IcmpStream, SocketAddr),
 }
 
 impl AcceptedConn {
@@ -38,6 +45,8 @@ impl AcceptedConn {
             Self::Tcp(_, addr) => *addr,
             #[cfg(feature = "quic")]
             Self::Quic(_, addr) => *addr,
+            #[cfg(feature = "icmp")]
+            Self::Icmp(_, addr) => *addr,
         }
     }
 }
@@ -48,6 +57,8 @@ impl TransportListener {
             Self::Tcp(l) => l.local_addr(),
             #[cfg(feature = "quic")]
             Self::Quic(q) => Ok(q.local_addr()),
+            #[cfg(feature = "icmp")]
+            Self::Icmp(i) => Ok(i.local_addr()),
         }
     }
 
@@ -62,6 +73,11 @@ impl TransportListener {
                 let (bi, addr) = q.accept().await?;
                 Ok(AcceptedConn::Quic(bi, addr))
             }
+            #[cfg(feature = "icmp")]
+            Self::Icmp(i) => {
+                let (s, addr) = i.accept().await?;
+                Ok(AcceptedConn::Icmp(s, addr))
+            }
         }
     }
 
@@ -70,6 +86,8 @@ impl TransportListener {
             Self::Tcp(l) => Some(l),
             #[cfg(feature = "quic")]
             Self::Quic(_) => None,
+            #[cfg(feature = "icmp")]
+            Self::Icmp(_) => None,
         }
     }
 }

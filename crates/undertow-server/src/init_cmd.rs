@@ -97,6 +97,7 @@ fn protocol_summary(down: &str, tls_enable: bool) -> &'static str {
         ("grpc", false) => "gRPC over HTTP/2 h2c (RFC 9113 + V3 证书 + E2E 加密)",
         ("grpc", true) | ("grpcs", _) => "gRPCS (gRPC over HTTP/2 + TLS 1.3 ALPN h2 + V3 证书 + E2E 加密)",
         ("quic", _) => "QUIC over UDP (TLS 1.3 原生多路复用 + V3 证书 + E2E 加密)",
+        ("icmp", _) => "ICMP Echo 隧道 (Selective-Repeat ARQ + V3 证书 + Hop AEAD + E2E，服务端需 root)",
         _ => "custom",
     }
 }
@@ -105,8 +106,8 @@ pub fn run_init(args: &InitCliArgs) -> Result<()> {
     validate_admin_name(&args.admin_name)?;
 
     let down = args.down.trim().to_ascii_lowercase();
-    if !matches!(down.as_str(), "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic") {
-        bail!("unsupported --down {down:?} (choose one of: raw, ws, wss, grpc, grpcs, quic)");
+    if !matches!(down.as_str(), "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic" | "icmp") {
+        bail!("unsupported --down {down:?} (choose one of: raw, ws, wss, grpc, grpcs, quic, icmp)");
     }
     let tls_enable = args.tls_enable || matches!(down.as_str(), "wss" | "grpcs" | "quic");
 
@@ -215,6 +216,7 @@ enroll_enabled = true\n\n\
 #   \"grpc\"  - HTTP/2 gRPC (h2c, ideal behind Nginx grpc_pass / Caddy)\n\
 #   \"grpcs\" - gRPC over HTTP/2 + TLS 1.3 (ALPN h2, ideal behind Cloudflare / CDN)\n\
 #   \"quic\"  - QUIC over UDP (TLS 1.3, low latency & mobile/lossy links)\n\
+#   \"icmp\"  - ICMPv4 Echo SR-ARQ tunnel (for ping-only isolated intranets; requires root)\n\
 listen = {}\n\
 down = {}\n\
 tls_enable = {}\n\
