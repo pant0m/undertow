@@ -192,7 +192,7 @@ pub async fn post_issue_enroll_token(
             "token_format": "signed_hex_not_encrypted",
             "token_delivery_id": token_delivery_id,
             "config_delivery_id": config_delivery_id,
-            "bootstrap_hint": "chmod 600 enroll.token node.toml && undertow-node --config node.toml",
+            "bootstrap_hint": "chmod 600 enroll.token node.toml && undertow-node",
             "security_note": "EnrollTokenV1 为根签名十六进制一次性凭证（非加密），单次交付拉取后立即作废；请落地后确保 0600 权限且勿发群聊。",
         })),
     ))

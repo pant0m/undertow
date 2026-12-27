@@ -30,6 +30,8 @@ pub enum AuditAction {
     FleetTokenIssued,
     FleetIdentityRotated,
     FleetSnapshotExported,
+    SessionOpened,
+    SessionClosed,
     OperatorCommand,
 }
 

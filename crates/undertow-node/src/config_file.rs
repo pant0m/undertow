@@ -112,7 +112,13 @@ pub struct NodeFileConfig {
 pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
     validate_private_file(path)
         .map_err(anyhow::Error::new)
-        .with_context(|| format!("invalid node --config file permissions: {}", path.display()))?;
+        .with_context(|| {
+            format!(
+                "invalid node --config file permissions: {} (fix with: chmod 600 {:?})",
+                path.display(),
+                path.display()
+            )
+        })?;
     let raw = std::fs::read_to_string(path)?;
     let cfg: NodeFileConfig = toml::from_str(&raw)
         .with_context(|| format!("invalid node TOML in --config {}", path.display()))?;

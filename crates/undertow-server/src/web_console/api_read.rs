@@ -36,7 +36,7 @@ pub async fn get_snapshot(
 ) -> Result<Json<SnapshotView>, ApiError> {
     let p = st.authenticate_read(&headers, false)?;
     let topo = st.controller.topology_snapshot();
-    let fleet = st.controller.fleet_summary();
+    let mut fleet = st.controller.fleet_summary();
     let (ops_cfg, _rev, ops_healthy, ops_err) = st.operator_health();
     let socks_count = st.controller.all_socks_services().len();
     let forward_count = st.controller.all_forward_services().len();
@@ -48,9 +48,10 @@ pub async fn get_snapshot(
     let active_dials_count = all_dials.len();
     let listeners_load_error = st.controller.listeners_load_error();
     let mut proxy_acl = st.controller.proxy_acl_view();
-    // P1-05: redact detailed listener targets & custom ACL rule lists for read-only viewer/shared accounts.
+    // P1-05: redact detailed listener targets, fleet.listen_addr & custom ACL rule lists for read-only viewer/shared accounts.
     let is_viewer_only = p.is_shared || p.role == OperatorRole::Viewer;
     let (listeners, active_dials) = if is_viewer_only {
+        fleet.listen_addr = None;
         proxy_acl.allow_rules.clear();
         proxy_acl.deny_rules.clear();
         (Vec::new(), Vec::new())
@@ -304,8 +305,11 @@ pub async fn get_fleet_summary(
     State(st): State<SharedWebState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let _p = st.authenticate_read(&headers, false)?;
-    let summary = st.controller.fleet_summary();
+    let p = st.authenticate_read(&headers, false)?;
+    let mut summary = st.controller.fleet_summary();
+    if p.is_shared || p.role == OperatorRole::Viewer {
+        summary.listen_addr = None;
+    }
     Ok(Json(json!(summary)))
 }
 

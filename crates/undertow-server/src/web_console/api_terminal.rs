@@ -117,11 +117,18 @@ async fn handle_terminal_ws(
             ))
             .await;
         let Some(Ok(WsMessage::Text(first))) =
-            tokio::time::timeout(Duration::from_secs(30), ws_rx.next())
+            tokio::time::timeout(Duration::from_secs(120), ws_rx.next())
                 .await
                 .ok()
                 .flatten()
         else {
+            let _ = ws_tx
+                .send(WsMessage::Text(
+                    json!({"type":"error","message":"SSH 登录等待超时，请重新点击连接。"})
+                        .to_string()
+                        .into(),
+                ))
+                .await;
             return;
         };
         let Ok(ClientTermMsg::SshStart {
@@ -157,7 +164,7 @@ async fn handle_terminal_ws(
     };
 
     st.controller.audit_event(
-        AuditEvent::new(AuditAction::OperatorCommand, AuditOutcome::Success)
+        AuditEvent::new(AuditAction::SessionOpened, AuditOutcome::Success)
             .with_actor(&actor)
             .with_subject(&node_id)
             .with_detail(if kind == "ssh" {
@@ -173,7 +180,7 @@ async fn handle_terminal_ws(
                 "type": "ready",
                 "node_id": node_id,
                 "kind": kind,
-                "note": "目标已锁定；节点侧 ShellResize 暂未实现 PTY 缩放，仅承诺标准行交互。输入输出不记入审计日志。",
+                "note": "终端已就绪（输入命令后按 Enter 发送，方向键 ↑/↓ 可翻历史）",
             })
             .to_string()
             .into(),
@@ -241,7 +248,7 @@ async fn handle_terminal_ws(
 
     session.close().await;
     st.controller.audit_event(
-        AuditEvent::new(AuditAction::OperatorCommand, AuditOutcome::Success)
+        AuditEvent::new(AuditAction::SessionClosed, AuditOutcome::Success)
             .with_actor(&actor)
             .with_subject(&node_id)
             .with_detail("web_terminal_session_closed"),

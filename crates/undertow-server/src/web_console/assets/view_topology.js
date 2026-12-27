@@ -43,7 +43,7 @@ window.UTViews.topology = function (st, h) {
         <thead><tr><th>名称</th><th>监听或目标地址</th><th>传输协议</th><th>重启策略</th>${canListeners ? '<th>操作</th>' : ''}</tr></thead>
         <tbody>
           ${listeners.map((l) => `<tr>
-            <td><b>${esc(l.name)}</b> ${l.is_primary ? '<span class="tag">启动主监听</span>' : '<span class="tag ok">动态监听</span>'}</td>
+            <td><b>${esc(l.name)}</b> ${l.is_primary ? (l.name === '启动主监听' ? '<span class="tag">配置文件</span>' : '<span class="tag">启动主监听</span>') : '<span class="tag ok">动态监听</span>'}</td>
             <td class="mono">${esc(l.local_addr)}</td>
             <td><span class="tag blue">${esc(l.protocol.toUpperCase())}${l.tls_enable && l.protocol !== 'wss' && l.protocol !== 'quic' ? ' + TLS' : ''}</span>${l.ws_path ? ` <span class="xs mono">${esc(l.ws_path)}</span>` : ''}</td>
             <td><span class="tag ${l.auto_restore ? 'ok' : ''}">${l.auto_restore ? '重启自动恢复' : '仅本次会话'}</span></td>
@@ -149,24 +149,27 @@ window.UTViews.topology = function (st, h) {
   </div>`;
 
   let drawer = '';
+  const activeProtoSummary = listeners.length
+    ? [...new Set(listeners.map((l) => l.protocol.toUpperCase()))].join(' / ')
+    : '';
   if (st.drawerOpen) {
     if (!sel || st.selectedId === 'ctrl') {
       drawer = `<aside class="card">
         <div class="drawer-sec">
           <div class="bar"><h2>控制中心</h2><button class="btn ghost sm" data-act="drawer:close">收起</button></div>
           <dl class="kv">
-            <dt>已开监听器</dt><dd>${esc(listenersCount)} 个（raw / ws / wss / quic）</dd>
-            ${dialsCount ? `<dt>主动外连</dt><dd>${esc(dialsCount)} 条</dd>` : ''}
+            <dt>已开监听器</dt><dd>${esc(listenersCount)} 个${activeProtoSummary ? (' · ' + esc(activeProtoSummary)) : (isViewerRedacted ? '（仅汇总）' : '（待命模式）')}</dd>
+            ${dialsCount ? `<dt>主动连入</dt><dd>${esc(dialsCount)} 条</dd>` : ''}
             <dt>认证策略</dt><dd>${fleet.require_cert ? '强制 V3 证书' : '兼容 PSK'}</dd>
             <dt>根指纹</dt><dd class="mono">${esc(h.shortFp(fleet.server_pubkey || ''))} <button class="inline-copy" data-copy="${esc(fleet.server_pubkey || '')}">复制</button></dd>
           </dl>
           ${canListeners ? `<div class="row mt-xs">
-            <button class="btn primary sm flex-1" data-act="open-add-listener">+ 新增监听</button>
-            <button class="btn sm flex-1" data-act="open-add-dial">+ 主动外连</button>
+            <button class="btn primary sm flex-1" data-act="open-add-listener">+ 新增监听端口</button>
+            <button class="btn sm flex-1" data-act="open-add-dial">+ 主动连入节点</button>
           </div>` : ''}
         </div>
         <div class="drawer-sec">
-          <p class="xs">点击左侧任意在线节点，可原地改备注、开 SOCKS5 / HTTP 代理、建端口映射、级联下级或打开终端。</p>
+          <p class="xs">${canManage ? '点击左侧任意在线节点，可原地改备注、开 SOCKS5 / HTTP 代理、建端口映射、级联下级或打开终端。' : '点击左侧任意在线节点可查看链路与身份详情。'}</p>
         </div>
       </aside>`;
     } else {
@@ -215,7 +218,7 @@ window.UTViews.topology = function (st, h) {
 
         <div class="drawer-sec">
           <h3>关联记录</h3>
-          <div class="bar"><span class="sub">代理与映射 <b>${nTunnels.length}</b> 条</span><button class="btn link sm" data-act="jump-maps:${esc(sel.id)}">管理 →</button></div>
+          <div class="bar"><span class="sub">代理与映射 <b>${nTunnels.length}</b> 条</span><button class="btn link sm" data-act="jump-maps:${esc(sel.id)}">${canManage ? '管理 →' : '查看 →'}</button></div>
           <div class="bar"><span class="sub">文件任务 <b>${nJobs.length}</b> 个</span><button class="btn link sm" data-act="jump-files:${esc(sel.id)}">查看 →</button></div>
         </div>
 
@@ -248,7 +251,6 @@ window.UTViews.topology = function (st, h) {
       </div>
     </div>
     <div class="row wrap">
-      ${canListeners ? `<button class="btn" data-act="open-add-listener">+ 新增监听</button>` : ''}
       ${canEnroll ? `<button class="btn primary" data-act="open-onboard">+ 添加节点</button>` : ''}
       <button class="btn" data-act="refresh">刷新</button>
     </div>

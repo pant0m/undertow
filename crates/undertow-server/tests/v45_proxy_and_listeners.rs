@@ -432,6 +432,20 @@ async fn v45_standby_hot_listeners_http_connect_acl_ttl_rtt_and_user_stats() {
     assert!(vacl_v["allow_rules"].as_array().unwrap().is_empty());
     assert!(vacl_v["deny_rules"].as_array().unwrap().is_empty());
 
+    // Viewer snapshot & fleet summary must ALSO redact `fleet.listen_addr` (zero contradiction!).
+    let (vsn_st, _, vsn_b) = http_req(
+        port,
+        "GET",
+        "/api/v1/snapshot",
+        &[("Authorization", &viewer_auth)],
+        &[],
+    )
+    .await;
+    assert_eq!(vsn_st, 200);
+    let vsn_v: Value = serde_json::from_str(&vsn_b).unwrap();
+    assert!(vsn_v["fleet"]["listen_addr"].is_null());
+    assert!(vsn_v["listeners"].as_array().unwrap().is_empty());
+
     // HTTP CONNECT blocked with 403
     {
         let mut s = TcpStream::connect(&proxy_addr).await.unwrap();

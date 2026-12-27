@@ -16,9 +16,6 @@
           <p class="sub">本地安全会话 · 15 分钟无操作自动登出</p>
         </div>
       </div>
-      <div class="notice">
-        粘贴具名管理员或操作员令牌登录（仅默认 <code>undertow-server init</code> 路径为 <code>undertow-data/admin.token</code>，自定义目录或账号请按初始化输出路径查看）。未配置 <code>operators.toml</code> 时，共享 <code>web.token</code> 仅具只读权限。
-      </div>
       <form method="post" action="/login" class="stack">
         <div class="field">
           <label for="token">登录令牌</label>
@@ -26,6 +23,12 @@
         </div>
         <button type="submit" class="btn primary full">登录控制台</button>
       </form>
+      <details class="details-box">
+        <summary>如何获取登录令牌？</summary>
+        <div class="details-body xs">
+          使用 <code>undertow-server init</code> 默认初始化后，在服务端终端查看 <code>undertow-data/admin.token</code>（如自定义了目录或账号，请按初始化输出路径查看）。未配置 <code>operators.toml</code> 时，共享 <code>web.token</code> 仅具只读权限。
+        </div>
+      </details>
       <p class="xs">安全保护：连续输错 5 次将触发临时限流，令牌不经过地址栏传输</p>
     </section>
   </main>

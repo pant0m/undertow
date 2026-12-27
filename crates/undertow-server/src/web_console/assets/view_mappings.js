@@ -98,7 +98,7 @@ window.UTViews.mappings = function (st, h) {
             const ttlBadge = t.expires_at_ms
               ? `<span class="tag warn" data-ttl-exp="${esc(t.expires_at_ms)}" title="到期时间：${esc(h.fmtTime(t.expires_at_ms))}">限时 · 剩 ${esc(fmtTtl(liveRem))}</span>`
               : (t.desired_rule_id && canManage
-                  ? `<button class="tag ${t.auto_restore ? 'ok' : ''}" data-act="toggle-auto:${esc(t.desired_rule_id)}:${t.auto_restore ? '0' : '1'}" title="点击切换服务端重启后是否自动恢复">${t.auto_restore ? '常驻 · 自动恢复' : '仅本次会话'}</button>`
+                  ? `<button class="tag-toggle ${t.auto_restore ? 'ok' : ''}" data-act="toggle-auto:${esc(t.desired_rule_id)}:${t.auto_restore ? '0' : '1'}" title="点击切换服务端重启后是否自动恢复">${t.auto_restore ? '⇄ 常驻 · 自动恢复' : '⇄ 仅本次会话'}</button>`
                   : `<span class="tag ${t.auto_restore ? 'ok' : ''}">${t.auto_restore ? '常驻 · 自动恢复' : '仅本次会话'}</span>`);
             return `<tr>
               <td><b>${esc(nd ? ('#' + nd.numeric_id + ' ' + (nd.hostname || nd.id)) : t.node_id)}</b><div class="xs mono">${esc(t.node_id)}</div></td>

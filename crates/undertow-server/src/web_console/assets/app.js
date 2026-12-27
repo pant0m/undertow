@@ -24,6 +24,7 @@
     fileUploadRemote: '',
     fileUploadAuto: false,
     fileDownloadRemote: '',
+    hiddenDoneJobs: {},
     auditView: 'summary',
     auditPaused: false,
     sseState: 'connecting',
@@ -112,6 +113,13 @@
       return d.toTimeString().slice(0, 8);
     }
   };
+
+  function clearToast() {
+    clearTimeout(toastTimer);
+    st.toast = '';
+    const t = $('#ut-toast');
+    if (t) t.textContent = '';
+  }
 
   function toast(msg) {
     st.toast = msg;
@@ -323,23 +331,29 @@
     es.onerror = () => { st.sseState = 'stale'; renderFooterOnly(); };
   }
 
-  function renderFooterOnly() {
-    const f = $('#ut-foot-status');
-    if (!f) return;
+  function footerState() {
     const rev = (st.snapshot && st.snapshot.revision) || '0';
     const ts = st.lastRefreshOkMs ? (' · 更新于 ' + h.fmtTime(st.lastRefreshOkMs)) : '';
     if (st.refreshFailed) {
-      f.className = 'dot red';
-      f.textContent = '最近刷新失败，状态可能已过期' + ts;
-    } else if (st.sseState === 'live') {
-      f.className = 'dot on';
-      f.textContent = st.pendingRender
-        ? ('已收到新状态 (#' + rev + ') · 完成当前操作后自动更新')
-        : ('实时同步中 · 状态 #' + rev + ts);
-    } else {
-      f.className = 'dot warn';
-      f.textContent = '实时同步重连中…' + ts;
+      return { cls: 'dot red', text: '最近刷新失败，状态可能已过期' + ts };
     }
+    if (st.sseState === 'live') {
+      return {
+        cls: 'dot on',
+        text: st.pendingRender
+          ? ('已收到新状态 (#' + rev + ') · 完成当前操作后自动更新')
+          : ('实时同步中 · 状态 #' + rev + ts)
+      };
+    }
+    return { cls: 'dot warn', text: '正在建立实时同步…' + ts };
+  }
+
+  function renderFooterOnly() {
+    const f = $('#ut-foot-status');
+    if (!f) return;
+    const info = footerState();
+    f.className = info.cls;
+    f.textContent = info.text;
   }
 
   // P1-12: Tick live TTL countdown badges every second in place without re-rendering or interrupting drafts.
@@ -364,28 +378,47 @@
       ['security', '安全与集群']
     ];
     const s = st.session || {};
-    const modeLabel = s.mode === 'manage_exec' ? '管理+终端' : s.mode === 'manage' ? '管理模式' : '只读监控';
+    const isViewer = s.is_shared || s.role === 'viewer' || s.mode === 'monitor';
+    const roleModeLabel = isViewer
+      ? '只读视角'
+      : s.role === 'operator'
+        ? '操作权限'
+        : s.mode === 'manage_exec'
+          ? '管理+终端'
+          : '管理模式';
     return `<header class="head">
       <button class="brand" data-act="tab:topology"><span class="brand-mark">U</span><span>Undertow</span></button>
       <nav class="nav" aria-label="主导航">
         ${tabs.map(([id, label]) => `<button data-act="tab:${id}" ${st.tab === id ? 'aria-current="page"' : ''}>${label}</button>`).join('')}
       </nav>
       <div class="head-right">
-        <span class="tag ${s.is_https ? 'ok' : ''}">${s.is_https ? 'HTTPS · 安全连接' : '本地环回 HTTP'}</span>
-        <span class="tag ${s.mode === 'monitor' ? '' : 'blue'}">${modeLabel}</span>
+        <span class="tag hide-sm ${s.is_https ? 'ok' : ''}">${s.is_https ? 'HTTPS · 安全连接' : '本地环回 HTTP'}</span>
+        <span class="tag hide-sm ${isViewer ? '' : 'blue'}">${roleModeLabel}</span>
         <span class="tag">${esc((s.actor || '—') + ' · ' + (s.role || ''))}</span>
         <button class="btn ghost sm" data-act="logout">退出</button>
       </div>
     </header>`;
   }
 
-  function renderNodePicker(idAttr, selectedNodeId) {
+  function renderNodePicker(idAttr, selectedNodeId, markSocksBusy = false) {
     if (st.nodes.length <= 1) return '';
+    const socksNodes = markSocksBusy
+      ? new Set((st.tunnels || []).filter((t) => t.kind === 'socks').map((t) => t.node_id))
+      : new Set();
     return `<div class="field"><label for="${idAttr}">所属节点</label>
       <select id="${idAttr}" class="select">
-        ${st.nodes.map((n) => `<option value="${esc(n.id)}" ${n.id === selectedNodeId ? 'selected' : ''}>#${esc(n.numeric_id)} ${esc(n.hostname || n.id)}${n.memo ? ' · ' + esc(n.memo) : ''}</option>`).join('')}
+        ${st.nodes.map((n) => {
+          const busy = socksNodes.has(n.id);
+          return `<option value="${esc(n.id)}" ${n.id === selectedNodeId ? 'selected' : ''} ${busy ? 'disabled' : ''}>#${esc(n.numeric_id)} ${esc(n.hostname || n.id)}${n.memo ? ' · ' + esc(n.memo) : ''}${busy ? '（已有代理）' : ''}</option>`;
+        }).join('')}
       </select>
     </div>`;
+  }
+
+  function nodeHumanLabel(nodeId) {
+    const nd = (st.nodes || []).find((n) => n.id === nodeId);
+    if (!nd) return nodeId || '—';
+    return `#${nd.numeric_id} ${nd.hostname || nd.id}${nd.memo ? ' · ' + nd.memo : ''}`;
   }
 
   function renderModal() {
@@ -402,6 +435,8 @@
         const defaultAddr = m.addrDraft !== undefined
           ? m.addrDraft
           : smartConnectAddr((picked && picked.local_addr) || (listeners[0] && listeners[0].local_addr) || '');
+        const isLoopAddr = /^(?:127\.|localhost:|\[::1\]:)/i.test(defaultAddr.trim());
+        const ttlVal = String(m.ttl || '600');
         body = `<div class="notice">系统自动签发一次性接入令牌并生成默认开启断线重连的 <code>node.toml</code>，节点启动后自动上线。</div>
           ${listeners.length ? `<div class="field"><label for="ob-listener">接入端口（自动匹配对应协议）</label>
             <select id="ob-listener" class="select">
@@ -417,16 +452,24 @@
             </select>
           </div>` : ''}
           <div class="field"><label for="ob-addr">节点连接地址 (公网或内网 host:port)</label><input id="ob-addr" class="input mono" value="${esc(defaultAddr)}" placeholder="例如 1.2.3.4:9000"></div>
-          <div class="field"><label for="ob-ttl">令牌有效期（秒）</label><input id="ob-ttl" class="input mono" value="${esc(m.ttl || '600')}"></div>`;
+          ${isLoopAddr ? `<div class="notice warn">当前地址为本机回环（<code>127.0.0.1</code>），仅限本机测试；若节点部署在远程机器，请改为控制端的公网或内网可达 IP。</div>` : ''}
+          <div class="field"><label for="ob-ttl">一次性令牌有效期</label>
+            <select id="ob-ttl" class="select">
+              <option value="600" ${ttlVal === '600' ? 'selected' : ''}>10 分钟（推荐）</option>
+              <option value="3600" ${ttlVal === '3600' ? 'selected' : ''}>1 小时</option>
+              <option value="86400" ${ttlVal === '86400' ? 'selected' : ''}>24 小时</option>
+            </select>
+          </div>`;
         foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="ob-issue">生成配置与令牌</button>`;
       } else {
         const r = m.result;
         body = `<div class="notice warn">${esc(r.security_note)}</div>
           <dl class="kv"><dt>令牌序号</dt><dd class="mono">${esc(r.serial)}</dd><dt>控制端根指纹</dt><dd class="mono">${esc(h.shortFp(r.server_pubkey))}</dd></dl>
+          <p class="xs">将两个文件放进同一目录后执行（<code>undertow-node</code> 会自动读取当前目录 <code>node.toml</code>）：</p>
           <div class="code-wrap"><div class="pre">${esc(r.bootstrap_hint)}</div><button class="copy-btn" data-copy="${esc(r.bootstrap_hint)}">复制</button></div>
           <div class="row wrap">
-            <a class="btn primary" href="/api/v1/deliveries/${esc(r.token_delivery_id)}">下载 enroll.token（仅限一次）</a>
-            <a class="btn" href="/api/v1/deliveries/${esc(r.config_delivery_id)}">下载 node.toml（仅限一次）</a>
+            <a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.token_delivery_id)}">下载 enroll.token（仅限一次）</a>
+            <a class="btn" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.config_delivery_id)}">下载 node.toml（仅限一次）</a>
           </div>`;
         foot = `<button class="btn primary" data-act="close-modal">完成</button>`;
       }
@@ -434,11 +477,11 @@
       const proto = m.proto || 'wss';
       const showWs = proto === 'ws' || proto === 'wss';
       const showDomain = proto === 'raw_tls' || proto === 'wss' || proto === 'quic';
-      // P0-10: Default strictly to loopback (127.0.0.1); switching protocol NEVER widens a user-edited bind address!
       const defPort = proto === 'raw' ? '9000' : proto === 'quic' ? '8443' : '9443';
       const defBind = m.bindDraft !== undefined ? m.bindDraft : ('127.0.0.1:' + defPort);
+      const scope = /^0\.0\.0\.0:/.test(defBind) ? 'all' : /^127\.0\.0\.1:/.test(defBind) ? 'loop' : 'custom';
       title = '新增控制端监听端口';
-      body = `<div class="notice">免重启立即生效，自动沿用当前 V3 证书安全策略。默认仅监听本机回环 <code>127.0.0.1</code>；如需公网接入请显式改为指定网卡或 <code>0.0.0.0:端口</code>。</div>
+      body = `<div class="notice">免重启立即生效，自动沿用当前 V3 证书安全策略。默认仅监听本机回环；需要外部节点连入时请显式切到「所有网卡」或填指定网卡 IP。</div>
         <div class="field"><label for="ls-proto">传输协议</label>
           <select id="ls-proto" class="select">
             <option value="raw" ${proto === 'raw' ? 'selected' : ''}>raw — 纯 TCP（V3 证书 + AEAD 加密，速度最快）</option>
@@ -448,16 +491,29 @@
             <option value="quic" ${proto === 'quic' ? 'selected' : ''}>quic — UDP + TLS 1.3（抗弱网低延迟）</option>
           </select>
         </div>
-        <div class="field"><label for="ls-bind">监听地址 (ip:port)</label><input id="ls-bind" class="input mono" value="${esc(defBind)}" placeholder="127.0.0.1:9443"></div>
-        <div class="field"><label for="ls-name">显示名称（留空自动命名）</label><input id="ls-name" class="input" value="${esc(m.nameDraft || '')}" placeholder="例如 公网 WSS 入口"></div>
-        ${showWs ? `<div class="field"><label for="ls-wspath">WebSocket 路径（可选）</label><input id="ls-wspath" class="input mono" value="${esc(m.wsPathDraft || '')}" placeholder="/ws"></div>` : ''}
-        ${showDomain ? `<div class="field"><label for="ls-domain">TLS SNI 域名（可选）</label><input id="ls-domain" class="input mono" value="${esc(m.domainDraft || '')}" placeholder="edge.example.com"></div>` : ''}
-        <label class="row"><input id="ls-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复此监听</span></label>`;
+        <div class="field">
+          <label for="ls-bind">监听地址 (ip:port)</label>
+          <div class="seg">
+            <button data-act="ls-scope:loop" aria-pressed="${scope === 'loop'}">仅本机 127.0.0.1</button>
+            <button data-act="ls-scope:all" aria-pressed="${scope === 'all'}">所有网卡 0.0.0.0</button>
+          </div>
+          <input id="ls-bind" class="input mono mt-xs" value="${esc(defBind)}" placeholder="127.0.0.1:9443">
+        </div>
+        <label class="row"><input id="ls-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复此监听</span></label>
+        <details class="details-box" ${(m.nameDraft || m.wsPathDraft || m.domainDraft) ? 'open' : ''}>
+          <summary>高级选项（名称 / 路径 / SNI，可选）</summary>
+          <div class="details-body">
+            <div class="field"><label for="ls-name">显示名称（留空自动命名）</label><input id="ls-name" class="input" value="${esc(m.nameDraft || '')}" placeholder="例如 公网 WSS 入口"></div>
+            ${showWs ? `<div class="field"><label for="ls-wspath">WebSocket 路径（可选）</label><input id="ls-wspath" class="input mono" value="${esc(m.wsPathDraft || '')}" placeholder="/ws"></div>` : ''}
+            ${showDomain ? `<div class="field"><label for="ls-domain">TLS SNI 域名（可选）</label><input id="ls-domain" class="input mono" value="${esc(m.domainDraft || '')}" placeholder="edge.example.com"></div>` : ''}
+          </div>
+        </details>`;
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="ls-submit">开启监听</button>`;
     } else if (m.type === 'add_dial') {
       const proto = m.proto || 'raw';
       title = '主动连入被动根节点';
-      body = `<div class="field"><label for="dl-target">被动节点地址 (ip:port)</label><input id="dl-target" class="input mono" value="${esc(m.targetDraft || '')}" placeholder="10.0.0.8:9999"></div>
+      body = `<div class="notice">适用于控制端可主动访问、但节点无法反向回连的场景（如已启动 <code>undertow-node -l</code> 的被动节点）。</div>
+        <div class="field"><label for="dl-target">被动节点地址 (ip:port)</label><input id="dl-target" class="input mono" value="${esc(m.targetDraft || '')}" placeholder="10.0.0.8:9999"></div>
         <div class="field"><label for="dl-proto">传输协议</label>
           <select id="dl-proto" class="select">
             <option value="raw" ${proto === 'raw' ? 'selected' : ''}>raw (TCP)</option>
@@ -471,45 +527,65 @@
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="dl-submit">开始连接</button>`;
     } else if (m.type === 'acl') {
       const a = m.acl || {};
+      const en = m.aclEnabled !== undefined ? m.aclEnabled : !!a.enabled;
       title = '代理目标出口 ACL（SSRF 防护）';
       body = `${a.load_error ? `<div class="notice red">${esc(a.load_error)}。重新保存有效策略后将恢复正常状态。</div>` : ''}
         <div class="notice">作用于所有新建的 SOCKS5 / HTTP 代理连接与正向映射（不中断既有连接）。对 IP 字面量实时生效；域名按名称规则匹配，若需防止 DNS 解析至受限 IP，请同时在出口节点开启 <code>--sandbox</code>。禁止规则优先于允许规则。${a.persistent === false ? ' 当前为仅内存模式（未配置持久化路径），重启后不会保留。' : ''}</div>
-        <label class="row"><input id="acl-en" type="checkbox" ${a.enabled ? 'checked' : ''}><span><b>启用目标出口拦截</b></span></label>
-        <label class="row"><input id="acl-meta" type="checkbox" ${a.block_cloud_metadata ? 'checked' : ''}><span>禁止访问云厂商元数据（169.254.169.254 / 100.100.100.200）</span></label>
-        <label class="row"><input id="acl-loop" type="checkbox" ${a.block_loopback ? 'checked' : ''}><span>禁止访问本机回环地址（127.0.0.0/8 / ::1 / localhost）</span></label>
-        <label class="row"><input id="acl-lan" type="checkbox" ${a.block_private_lan ? 'checked' : ''}><span>禁止访问私网段（10.0.0.0/8 / 172.16.0.0/12 / 192.168.0.0/16）</span></label>
-        <div class="field"><label for="acl-allow">仅允许访问的目标（每行一条 CIDR/IP/域名，留空表示不限）</label><textarea id="acl-allow" class="textarea mono">${esc((a.allow_rules || []).join('\n'))}</textarea></div>
-        <div class="field"><label for="acl-deny">明确禁止的目标（每行一条，优先于允许规则）</label><textarea id="acl-deny" class="textarea mono">${esc((a.deny_rules || []).join('\n'))}</textarea></div>`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="acl-submit">保存并生效</button>`;
+        <label class="row"><input id="acl-en" type="checkbox" ${en ? 'checked' : ''}><span><b>启用目标出口拦截</b></span></label>
+        <div id="acl-sub-rules" class="stack ${en ? '' : 'disabled-group'}">
+          <label class="row"><input id="acl-meta" type="checkbox" ${a.block_cloud_metadata ? 'checked' : ''}><span>禁止访问云厂商元数据（169.254.169.254 / 100.100.100.200）</span></label>
+          <label class="row"><input id="acl-loop" type="checkbox" ${a.block_loopback ? 'checked' : ''}><span>禁止访问本机回环地址（127.0.0.0/8 / ::1 / localhost）</span></label>
+          <label class="row"><input id="acl-lan" type="checkbox" ${a.block_private_lan ? 'checked' : ''}><span>禁止访问私网段（10.0.0.0/8 / 172.16.0.0/12 / 192.168.0.0/16）</span></label>
+          <div class="field"><label for="acl-allow">仅允许访问的目标（每行一条 CIDR/IP/域名，留空表示不限）</label><textarea id="acl-allow" class="textarea mono">${esc((a.allow_rules || []).join('\n'))}</textarea></div>
+          <div class="field"><label for="acl-deny">明确禁止的目标（每行一条，优先于允许规则）</label><textarea id="acl-deny" class="textarea mono">${esc((a.deny_rules || []).join('\n'))}</textarea></div>
+        </div>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="acl-submit">${en ? '保存并启用' : '保存（保持关闭）'}</button>`;
     } else if (m.type === 'issue_cert') {
+      const ttlVal = String(m.ttl || '2592000');
       title = '离线签发节点 V3 证书包';
       body = `<div class="notice">在离线内网节点运行 <code>undertow-node --init-identity node.id</code> 获取 64 位公钥，粘贴到下方即可签发证书包。</div>
-        <div class="field"><label for="ic-pub">节点公钥（64 位十六进制）</label><input id="ic-pub" class="input mono" placeholder="粘贴 64 位 hex 公钥"></div>
-        <div class="field"><label for="ic-ttl">有效期（秒，留空为长期有效）</label><input id="ic-ttl" class="input mono" placeholder="例如 2592000（30 天）"></div>
+        <div class="field"><label for="ic-pub">节点公钥（64 位十六进制）</label><input id="ic-pub" class="input mono" value="${esc(m.pubDraft || '')}" placeholder="粘贴 64 位 hex 公钥"></div>
+        <div class="field"><label for="ic-ttl">证书有效期</label>
+          <select id="ic-ttl" class="select">
+            <option value="2592000" ${ttlVal === '2592000' ? 'selected' : ''}>30 天（推荐）</option>
+            <option value="7776000" ${ttlVal === '7776000' ? 'selected' : ''}>90 天</option>
+            <option value="31536000" ${ttlVal === '31536000' ? 'selected' : ''}>365 天</option>
+            <option value="" ${ttlVal === '' ? 'selected' : ''}>长期有效（不过期）</option>
+          </select>
+        </div>
         ${m.result ? `<div class="notice ok">已签发节点 UUID <code>${esc(m.result.uuid)}</code> · 证书序号 <code>${esc(m.result.serial)}</code></div>
-          <a class="btn primary" href="/api/v1/deliveries/${esc(m.result.bundle_delivery_id)}">下载 node-${esc(m.result.uuid)}.bundle（仅限一次）</a>` : ''}`;
+          <a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(m.result.bundle_delivery_id)}">下载 node-${esc(m.result.uuid)}.bundle（仅限一次）</a>` : ''}`;
       foot = `<button class="btn" data-act="close-modal">关闭</button><button class="btn primary" data-act="ic-submit">签发证书包</button>`;
     } else if (m.type === 'export_snapshot') {
       const r = m.result || {};
       title = '导出机密冷备快照';
       body = `<div class="notice warn">${esc(r.confidential_warning || '')}</div>
         <dl class="kv"><dt>快照修订号</dt><dd class="mono">#${esc(r.revision || '0')}</dd><dt>包含节点证书</dt><dd>${esc(r.node_count || 0)} 台</dd></dl>
-        <a class="btn primary" href="/api/v1/deliveries/${esc(r.snapshot_delivery_id || '')}">下载冷备快照（仅限一次）</a>`;
+        <a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.snapshot_delivery_id || '')}">下载冷备快照（仅限一次）</a>`;
       foot = `<button class="btn" data-act="close-modal">关闭</button>`;
     } else if (m.type === 'map') {
       const ttlVal = Number(m.ttl || 0);
+      const autoPort = m.autoPort !== false;
       title = '新建端口映射';
       body = `${renderNodePicker('mm-node', m.nodeId)}
         <div class="seg">
           <button data-act="mm-kind:forward" aria-pressed="${m.kind === 'forward'}">正向：控制端 → 节点内网</button>
           <button data-act="mm-kind:backward" aria-pressed="${m.kind === 'backward'}">反向：节点侧 → 控制端</button>
         </div>
+        <p class="xs">${m.kind === 'forward' ? '适用场景：从本机/控制端访问目标节点可达的内网服务（如内网 Web、数据库、RDP）。' : '适用场景：让目标节点所在内网的机器通过节点端口回连到控制端这边的服务。'}</p>
         ${m.kind === 'forward' ? `
-          <div class="field"><label for="mm-src">控制端监听地址（:0 自动分配端口）</label><input id="mm-src" class="input mono" value="${esc(m.fwdSrc !== undefined ? m.fwdSrc : '127.0.0.1:0')}" placeholder="127.0.0.1:8080"></div>
-          <div class="field"><label for="mm-dst">节点内网目标地址</label><input id="mm-dst" class="input mono" value="${esc(m.fwdDst || '')}" placeholder="172.16.0.10:80"></div>
+          <div class="field">
+            <label>控制端入口端口</label>
+            <div class="seg">
+              <button data-act="mm-portmode:auto" aria-pressed="${autoPort}">自动分配空闲端口（推荐）</button>
+              <button data-act="mm-portmode:custom" aria-pressed="${!autoPort}">指定监听地址</button>
+            </div>
+            ${!autoPort ? `<input id="mm-src" class="input mono mt-xs" value="${esc(m.fwdSrc || '127.0.0.1:8080')}" placeholder="例如 127.0.0.1:8080">` : ''}
+          </div>
+          <div class="field"><label for="mm-dst">节点内网目标地址</label><input id="mm-dst" class="input mono" value="${esc(m.fwdDst || '')}" placeholder="例如 172.16.0.10:80"></div>
         ` : `
-          <div class="field"><label for="mm-src">节点侧监听端口</label><input id="mm-src" class="input mono" value="${esc(m.bwdSrc || '')}" placeholder="18080"></div>
-          <div class="field"><label for="mm-dst">控制端目标地址</label><input id="mm-dst" class="input mono" value="${esc(m.bwdDst || '')}" placeholder="127.0.0.1:3000"></div>
+          <div class="field"><label for="mm-src">节点侧监听端口</label><input id="mm-src" class="input mono" value="${esc(m.bwdSrc || '')}" placeholder="例如 18080"></div>
+          <div class="field"><label for="mm-dst">控制端目标地址</label><input id="mm-dst" class="input mono" value="${esc(m.bwdDst || '')}" placeholder="例如 127.0.0.1:3000"></div>
         `}
         <div class="field"><label for="mm-ttl">有效期</label>
           <select id="mm-ttl" class="select">
@@ -524,10 +600,18 @@
     } else if (m.type === 'socks') {
       const ttlVal = Number(m.ttl || 0);
       const genPw = m.genPw !== false;
+      const autoPort = m.autoPort !== false;
       title = '新建 SOCKS5 / HTTP 代理';
       body = `<div class="notice">单端口自动兼容 SOCKS5 (TCP/UDP) 与 HTTP CONNECT，客户端无需区分端口。</div>
-        ${renderNodePicker('sk-node', m.nodeId)}
-        <div class="field"><label for="sk-bind">控制端监听地址（:0 自动分配空闲端口）</label><input id="sk-bind" class="input mono" value="${esc(m.bindDraft || '127.0.0.1:0')}"></div>
+        ${renderNodePicker('sk-node', m.nodeId, true)}
+        <div class="field">
+          <label>控制端入口端口</label>
+          <div class="seg">
+            <button data-act="sk-portmode:auto" aria-pressed="${autoPort}">自动分配空闲端口（推荐）</button>
+            <button data-act="sk-portmode:custom" aria-pressed="${!autoPort}">指定监听地址</button>
+          </div>
+          ${!autoPort ? `<input id="sk-bind" class="input mono mt-xs" value="${esc(m.bindDraft || '127.0.0.1:10808')}" placeholder="例如 127.0.0.1:10808">` : ''}
+        </div>
         <div class="field"><label for="sk-user">认证用户名（${genPw ? '留空自动设为 ut' : '留空表示无认证'}）</label><input id="sk-user" class="input" value="${esc(m.userDraft || '')}" placeholder="${genPw ? '留空自动使用 ut' : '留空表示无密码认证'}"></div>
         <label class="row"><input id="sk-gen" type="checkbox" ${genPw ? 'checked' : ''}><span>自动生成高强度随机密码（仅展示一次，加密保存）</span></label>
         ${!genPw ? `<div class="field"><label for="sk-pass">自定义认证密码（留空表示无认证）</label><input id="sk-pass" class="input" type="password" value="${esc(m.passDraft || '')}" placeholder="输入自定义密码或留空"></div>` : ''}
@@ -542,38 +626,59 @@
         ${ttlVal > 0 ? `<p class="xs">临时代理到期后自动停止并清理连接，不会跨重启恢复。</p>` : `<label class="row"><input id="sk-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复</span></label>`}`;
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="sk-submit">开启代理</button>`;
     } else if (m.type === 'cascade') {
-      title = '级联下级节点';
+      const ndLabel = nodeHumanLabel(m.nodeId);
+      const shortNd = (st.nodes || []).find((n) => n.id === m.nodeId);
+      const shortTag = shortNd ? ('#' + shortNd.numeric_id) : m.nodeId;
+      title = '级联下级节点 · ' + ndLabel;
+      const modeHint = m.mode === 'listen'
+        ? '适用场景：内网下级节点能主动连到当前节点 → 在当前节点上开一个端口等待连入。'
+        : m.mode === 'connect'
+          ? '适用场景：当前节点能访问下级被动节点（已运行 -l）→ 让当前节点主动连过去。'
+          : '适用场景：只能通过 SSH 跳板访问目标机器 → 经 SSH 隧道安全拉入下级节点。';
+      const submitVerb = m.mode === 'listen'
+        ? `在 ${shortTag} 上开启监听`
+        : m.mode === 'connect'
+          ? `令 ${shortTag} 主动连接`
+          : '通过 SSH 级联';
       body = `<div class="seg">
-          <button data-act="cas-mode:listen" aria-pressed="${m.mode === 'listen'}">等待下级连入 (listen)</button>
-          <button data-act="cas-mode:connect" aria-pressed="${m.mode === 'connect'}">主动连被动节点 (connect)</button>
+          <button data-act="cas-mode:listen" aria-pressed="${m.mode === 'listen'}">等待下级连入</button>
+          <button data-act="cas-mode:connect" aria-pressed="${m.mode === 'connect'}">主动连被动节点</button>
           <button data-act="cas-mode:sshtunnel" aria-pressed="${m.mode === 'sshtunnel'}">SSH 隧道级联</button>
         </div>
+        <p class="xs">${modeHint}</p>
         ${m.mode === 'sshtunnel' ? `
           <div class="field"><label for="cas-ssh">SSH 跳板地址</label><input id="cas-ssh" class="input mono" value="${esc(m.sshAddr || '')}" placeholder="10.0.0.2:22"></div>
           <div class="field"><label for="cas-port">目标被动节点端口</label><input id="cas-port" class="input mono" value="${esc(m.sshPort || '')}" placeholder="9999"></div>
           <div class="field"><label for="cas-user">SSH 用户名</label><input id="cas-user" class="input" value="${esc(m.sshUser || '')}"></div>
           <div class="field"><label for="cas-pass">SSH 密码（仅本次使用，绝不入日志）</label><input id="cas-pass" class="input" type="password"></div>
         ` : m.mode === 'listen' ? `
-          <div class="field"><label for="cas-method">监听方式</label>
-            <select id="cas-method" class="select">
-              <option value="0" ${(m.listenMethod || 0) === 0 ? 'selected' : ''}>常规监听（独立端口）</option>
-              <option value="1" ${m.listenMethod === 1 ? 'selected' : ''}>端口复用模式（SO_REUSEPORT 复用现有业务端口）</option>
-            </select>
-          </div>
           <div class="field"><label for="cas-addr">监听地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.listenAddr || '')}" placeholder="0.0.0.0:9009"></div>
+          <details class="details-box" ${m.listenMethod === 1 ? 'open' : ''}>
+            <summary>高级选项：端口复用模式</summary>
+            <div class="details-body">
+              <div class="field"><label for="cas-method">监听方式</label>
+                <select id="cas-method" class="select">
+                  <option value="0" ${(m.listenMethod || 0) === 0 ? 'selected' : ''}>常规监听（独立端口，推荐）</option>
+                  <option value="1" ${m.listenMethod === 1 ? 'selected' : ''}>端口复用模式（SO_REUSEPORT 复用现有业务端口）</option>
+                </select>
+              </div>
+            </div>
+          </details>
         ` : `<div class="field"><label for="cas-addr">被动节点地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.connectAddr || '')}" placeholder="10.0.0.9:9009"></div>`}`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="cas-submit">执行</button>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="cas-submit">${esc(submitVerb)}</button>`;
     } else if (m.type === 'revoke') {
+      const ndLabel = nodeHumanLabel(m.nodeId);
       title = m.report ? '节点吊销结果报告' : '危险操作：永久吊销节点身份';
       if (!m.report) {
         const pv = m.preview || {};
         body = `<dl class="kv">
+          <dt>目标节点</dt><dd><b>${esc(ndLabel)}</b></dd>
           <dt>节点 UUID</dt><dd class="mono">${esc(m.nodeId)}</dd>
           <dt>公钥指纹</dt><dd class="mono">${esc(pv.pubkey_fingerprint || '未绑定')}</dd>
           <dt>证书序号</dt><dd class="mono">${esc(pv.cert_serial || '无')}</dd>
           <dt>受影响下级</dt><dd>${esc(pv.affected_descendants || 0)} 台（下级身份保留，仅链路断开）</dd>
         </dl>
-        <label class="check-confirm"><input id="rev-ack" type="checkbox" ${m.acked ? 'checked' : ''}><span>我确认永久吊销该节点证书：将立即断开其连接并拒绝后续重连，此操作不可撤销。</span></label>`;
+        <label class="check-confirm"><input id="rev-ack" type="checkbox" ${m.acked ? 'checked' : ''}><span>我确认永久吊销 <b>${esc(ndLabel)}</b> 的证书：将立即断开其连接并拒绝后续重连，此操作不可撤销。</span></label>`;
         foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn danger" id="rev-confirm-btn" data-act="rev-confirm" ${m.acked ? '' : 'disabled'}>永久吊销身份</button>`;
       } else {
         const r = m.report;
@@ -589,21 +694,30 @@
         foot = `<button class="btn primary" data-act="close-modal">关闭</button>`;
       }
     } else if (m.type === 'shutdown') {
-      title = '优雅下线节点 · ' + esc(m.nodeId);
+      title = '优雅下线节点 · ' + nodeHumanLabel(m.nodeId);
       body = `<div class="notice warn">仅通知目标节点退出进程，不会吊销其证书；后续需要时仍可重新拉起接入。</div>`;
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn danger" data-act="shutdown-confirm">确认发送下线指令</button>`;
     } else if (m.type === 'restore_grant') {
+      const ttlVal = String(m.ttl || '3600');
       title = '签发节点监听恢复授权';
-      body = `<div class="field"><label for="rg-uuid">节点 UUID</label><input id="rg-uuid" class="input mono" value="${esc(st.selectedId !== 'ctrl' ? st.selectedId : '')}"></div>
+      body = `<div class="field"><label for="rg-uuid">节点 UUID</label><input id="rg-uuid" class="input mono" value="${esc(st.selectedId && st.selectedId !== 'ctrl' ? st.selectedId : '')}"></div>
         <div class="field"><label for="rg-listen">授权恢复监听地址</label><input id="rg-listen" class="input mono" placeholder="0.0.0.0:9001"></div>
-        <div class="field"><label for="rg-ttl">有效期（秒）</label><input id="rg-ttl" class="input mono" value="3600"></div>
-        ${m.deliveryId ? `<a class="btn primary" href="/api/v1/deliveries/${esc(m.deliveryId)}">下载 restore-grant.txt（仅限一次）</a>` : ''}`;
+        <div class="field"><label for="rg-ttl">授权有效期</label>
+          <select id="rg-ttl" class="select">
+            <option value="3600" ${ttlVal === '3600' ? 'selected' : ''}>1 小时（推荐）</option>
+            <option value="21600" ${ttlVal === '21600' ? 'selected' : ''}>6 小时</option>
+            <option value="86400" ${ttlVal === '86400' ? 'selected' : ''}>24 小时</option>
+            <option value="604800" ${ttlVal === '604800' ? 'selected' : ''}>7 天</option>
+          </select>
+        </div>
+        ${m.deliveryId ? `<a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(m.deliveryId)}">下载 restore-grant.txt（仅限一次）</a>` : ''}`;
       foot = `<button class="btn" data-act="close-modal">关闭</button><button class="btn primary" data-act="rg-submit">签发授权</button>`;
     } else if (m.type === 'snapshot') {
       const hasConflicts = !!(m.preview && Number(m.preview.binding_conflicts || 0) > 0);
       title = '导入冷备快照';
-      body = `<div class="notice warn">导入前将先使用本机信任根只读验签，预览差异并与当前内容摘要绑定后再正式合并（单次上限 12 MiB）。修改文本会立即失效预览。</div>
-        <div class="field"><label for="sn-hex">粘贴冷备快照十六进制内容</label><textarea id="sn-hex" class="textarea mono">${esc(m.hex || '')}</textarea></div>
+      body = `<div class="notice warn">导入前将先使用本机信任根只读验签，预览差异并与当前内容摘要绑定后再正式合并（单次上限 12 MiB）。</div>
+        <div class="field"><label for="sn-file">方式一：直接选择导出的冷备快照文件（推荐，选完自动验签预览）</label><input id="sn-file" class="input" type="file" accept=".hex,.txt"></div>
+        <div class="field"><label for="sn-hex">方式二：或手动粘贴快照十六进制内容</label><textarea id="sn-hex" class="textarea mono">${esc(m.hex || '')}</textarea></div>
         ${m.preview ? `<dl class="kv">
           <dt>修订号变更</dt><dd class="mono">#${esc(m.preview.local_revision)} → #${esc(m.preview.snapshot_revision)}</dd>
           <dt>快照节点 / 新增 / 冲突</dt><dd>${esc(m.preview.snapshot_nodes)} / +${esc(m.preview.new_nodes)} / 冲突 ${esc(m.preview.binding_conflicts)}</dd>
@@ -651,9 +765,10 @@
   function render() {
     const viewFn = window.UTViews[st.tab] || window.UTViews.topology;
     const app = $('#app');
+    const foot = footerState();
     app.innerHTML = renderHeader()
       + `<main class="main">${viewFn(st, h)}</main>`
-      + `<footer class="foot"><span id="ut-foot-status" class="dot ${st.sseState === 'live' ? 'on' : 'warn'}">${st.sseState === 'live' ? ('实时同步中 · 状态 #' + ((st.snapshot && st.snapshot.revision) || '0')) : '正在建立实时同步…'}</span><span>Undertow 控制台</span></footer>`
+      + `<footer class="foot"><span id="ut-foot-status" class="${foot.cls}">${esc(foot.text)}</span><span>Undertow 控制台</span></footer>`
       + renderModal()
       + window.UTViews.terminal(st, h)
       + `<div id="ut-toast" class="toast" role="status">${esc(st.toast)}</div>`;
@@ -686,6 +801,32 @@
       termIn.addEventListener('keydown', (e) => {
         if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Enter') { e.preventDefault(); sendTerminalInput(); }
+        else if (e.key === 'ArrowUp' && st.terminal && st.terminal.history.length) {
+          e.preventDefault();
+          st.terminal.histIdx = Math.max(0, st.terminal.histIdx - 1);
+          termIn.value = st.terminal.history[st.terminal.histIdx] || '';
+        } else if (e.key === 'ArrowDown' && st.terminal && st.terminal.history.length) {
+          e.preventDefault();
+          st.terminal.histIdx = Math.min(st.terminal.history.length, st.terminal.histIdx + 1);
+          termIn.value = st.terminal.history[st.terminal.histIdx] || '';
+        }
+      });
+    }
+    const dz = $('#ft-dropzone');
+    if (dz) {
+      dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('over'); });
+      dz.addEventListener('dragleave', () => { dz.classList.remove('over'); });
+      dz.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dz.classList.remove('over');
+        const fi = $('#ft-file');
+        if (fi && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          const dt = new DataTransfer();
+          dt.items.add(e.dataTransfer.files[0]);
+          fi.files = dt.files;
+          fi.dispatchEvent(new Event('change', { bubbles: true }));
+          toast('已选定文件：' + e.dataTransfer.files[0].name);
+        }
       });
     }
   }
@@ -707,6 +848,10 @@
     } else if (el.id === 'ls-bind' && st.modal && st.modal.type === 'add_listener') {
       st.modal.bindDraft = el.value;
       st.modal.bindUserEdited = true;
+    } else if (el.id === 'ob-addr' && st.modal && st.modal.type === 'onboard') {
+      st.modal.addrDraft = el.value;
+    } else if (el.id === 'ic-pub' && st.modal && st.modal.type === 'issue_cert') {
+      st.modal.pubDraft = el.value;
     } else if (el.id === 'sn-hex' && st.modal && st.modal.type === 'snapshot') {
       st.modal.hex = el.value;
       if (st.modal.preview) {
@@ -740,6 +885,35 @@
       return;
     }
     if (!st.modal) return;
+    if (el.id === 'acl-en' && st.modal.type === 'acl') {
+      st.modal.aclEnabled = el.checked;
+      const grp = $('#acl-sub-rules');
+      if (grp) grp.classList.toggle('disabled-group', !el.checked);
+      const subBtn = $('[data-act="acl-submit"]');
+      if (subBtn) subBtn.textContent = el.checked ? '保存并启用' : '保存（保持关闭）';
+      return;
+    }
+    if (el.id === 'sn-file' && st.modal.type === 'snapshot' && el.files && el.files[0]) {
+      const f = el.files[0];
+      if (f.size > 12 * 1024 * 1024) {
+        toast('所选快照文件超过 12 MiB 上限，请改用 CLI `fleet-snapshot` 恢复');
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const hex = String(reader.result || '').trim();
+        if (!st.modal || st.modal.type !== 'snapshot') return;
+        st.modal.hex = hex;
+        st.modal.preview = null;
+        st.modal.previewSha256 = '';
+        st.modal.previewLocalRev = '';
+        render();
+        const pvBtn = $('[data-act="sn-preview"]');
+        if (pvBtn) pvBtn.click();
+      };
+      reader.readAsText(f);
+      return;
+    }
     if (el.id === 'ob-listener' && st.modal.type === 'onboard') {
       st.modal.listenerId = el.value;
       const listeners = (st.snapshot && st.snapshot.listeners) || [];
@@ -808,7 +982,11 @@
     if (st.modal) {
       closeModal();
     } else if (st.terminal) {
-      closeTerminal();
+      if (st.terminal.connected) {
+        toast('终端会话活跃中，为防误断请点右上角「关闭并断开」');
+      } else {
+        closeTerminal();
+      }
     } else if (st.armedAct) {
       disarm();
       render();
@@ -843,23 +1021,8 @@
     }
   }
 
-  function openTerminal(nodeId, kind) {
-    const mode = kind === 'ssh' ? 'ssh' : 'shell';
-    const nd = st.nodes.find((n) => n.id === nodeId);
+  function connectTerminalWs(nodeId, mode, sshCreds) {
     if (termWs) { termWs.close(); termWs = null; }
-    st.terminal = {
-      nodeId,
-      kind: mode,
-      awaitingSsh: mode === 'ssh',
-      sshAddr: '',
-      sshUser: '',
-      nodeLabel: nd ? ('#' + nd.numeric_id + ' ' + (nd.hostname || nd.id)) : nodeId,
-      connected: false,
-      error: false,
-      statusMsg: mode === 'ssh' ? '请填写目标 SSH 登录信息' : '正在连接远端 Shell…',
-      output: ''
-    };
-    render();
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${window.location.host}/api/v1/nodes/${encodeURIComponent(nodeId)}/terminal?kind=${mode}`);
     termWs = ws;
@@ -868,14 +1031,17 @@
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'await_ssh_auth') {
-          if (!st.terminal.awaitingSsh) {
+          if (sshCreds) {
+            ws.send(JSON.stringify({ type: 'ssh_start', addr: sshCreds.addr, username: sshCreds.username, password: sshCreds.password }));
+            sshCreds = null;
+          } else if (!st.terminal.awaitingSsh) {
             st.terminal.awaitingSsh = true;
             render();
           }
         } else if (msg.type === 'ready') {
           st.terminal.awaitingSsh = false;
           st.terminal.connected = true;
-          st.terminal.statusMsg = msg.note || '会话已就绪';
+          st.terminal.statusMsg = msg.note || '终端已就绪';
           render();
         } else if (msg.type === 'output') {
           st.terminal.output += msg.data || '';
@@ -904,22 +1070,56 @@
     };
   }
 
+  function openTerminal(nodeId, kind) {
+    const mode = kind === 'ssh' ? 'ssh' : 'shell';
+    const nd = st.nodes.find((n) => n.id === nodeId);
+    if (termWs) { termWs.close(); termWs = null; }
+    st.terminal = {
+      nodeId,
+      kind: mode,
+      awaitingSsh: mode === 'ssh',
+      sshAddr: '',
+      sshUser: '',
+      history: [],
+      histIdx: 0,
+      nodeLabel: nd ? ('#' + nd.numeric_id + ' ' + (nd.hostname || nd.id)) : nodeId,
+      connected: false,
+      error: false,
+      statusMsg: mode === 'ssh' ? '请填写目标 SSH 登录信息' : '正在连接远端 Shell…',
+      output: ''
+    };
+    render();
+    // For SSH, wait until user clicks "连接 SSH" so we NEVER suffer a 30s idle WebSocket timeout!
+    if (mode === 'shell') {
+      connectTerminalWs(nodeId, 'shell', null);
+    }
+  }
+
   function submitSshConnect() {
-    if (!termWs || termWs.readyState !== 1) { toast('终端通道尚未就绪'); return; }
+    if (!st.terminal) return;
     const addr = ($('#ssh-addr') && $('#ssh-addr').value.trim()) || '';
     const username = ($('#ssh-user') && $('#ssh-user').value.trim()) || '';
     const password = ($('#ssh-pass') && $('#ssh-pass').value) || '';
     if (!addr || !username) { toast('请填写目标 SSH 地址和用户名'); return; }
+    st.terminal.sshAddr = addr;
+    st.terminal.sshUser = username;
     st.terminal.awaitingSsh = false;
+    st.terminal.error = false;
     st.terminal.statusMsg = '正在经节点建立 SSH 连接…';
     render();
-    termWs.send(JSON.stringify({ type: 'ssh_start', addr, username, password }));
+    connectTerminalWs(st.terminal.nodeId, 'ssh', { addr, username, password });
   }
 
   function sendTerminalInput() {
     const inp = $('#term-in');
     if (!inp || !termWs || termWs.readyState !== 1) return;
     const val = inp.value;
+    if (st.terminal && val.trim()) {
+      const h = st.terminal.history;
+      if (!h.length || h[h.length - 1] !== val) h.push(val);
+      if (h.length > 50) h.shift();
+      st.terminal.histIdx = h.length;
+    }
     inp.value = '';
     termWs.send(JSON.stringify({ type: 'input', data: val + '\n' }));
   }
@@ -938,6 +1138,17 @@
   }
 
   document.addEventListener('click', async (e) => {
+    const dlEl = e.target.closest('[data-one-time-dl]');
+    if (dlEl) {
+      setTimeout(() => {
+        if (dlEl.isConnected) {
+          dlEl.classList.add('consumed');
+          dlEl.textContent = '已开始下载（本次链接已失效）';
+        }
+      }, 60);
+      return;
+    }
+
     const copyEl = e.target.closest('[data-copy]');
     if (copyEl) {
       await copyText(copyEl.dataset.copy, copyEl);
@@ -958,7 +1169,7 @@
     const k = parts[0], v = parts[1], v2 = parts[2];
 
     try {
-      if (k === 'tab') { disarm(); st.tab = v; st.editingMemo = false; st.memoConflict = null; render(); flushPendingRender(); }
+      if (k === 'tab') { disarm(); clearToast(); st.tab = v; st.editingMemo = false; st.memoConflict = null; render(); flushPendingRender(); }
       else if (k === 'refresh') { await withBusy(el, () => refreshAll(true)); if (!st.refreshFailed) toast('状态已刷新'); }
       else if (k === 'logout') {
         if (st.session && st.session.mode !== 'monitor') {
@@ -989,12 +1200,18 @@
       else if (k === 'quick-socks') {
         const ex = st.tunnels.find((t) => t.node_id === v && t.kind === 'socks');
         if (ex) { st.tab = 'mappings'; st.mapFilterNode = v; st.mapFilterKind = 'socks'; render(); }
-        else { openModal({ type: 'socks', nodeId: v, genPw: true, ttl: 0, auto: true }); }
+        else { openModal({ type: 'socks', nodeId: v, autoPort: true, genPw: true, ttl: 0, auto: true }); }
       }
       else if (k === 'open-socks-modal') {
-        const firstFree = st.nodes.find((n) => !st.tunnels.some((t) => t.node_id === n.id && t.kind === 'socks')) || st.nodes[0];
-        const nid = (st.selectedId && st.nodes.some((n) => n.id === st.selectedId)) ? st.selectedId : (firstFree ? firstFree.id : '');
-        openModal({ type: 'socks', nodeId: nid, genPw: true, ttl: 0, auto: true });
+        const firstFree = st.nodes.find((n) => !st.tunnels.some((t) => t.node_id === n.id && t.kind === 'socks'));
+        if (!firstFree) { toast('所有在线节点均已开启代理，可直接管理现有代理'); return; }
+        const selFree = st.selectedId && st.nodes.some((n) => n.id === st.selectedId) && !st.tunnels.some((t) => t.node_id === st.selectedId && t.kind === 'socks');
+        openModal({ type: 'socks', nodeId: selFree ? st.selectedId : firstFree.id, autoPort: true, genPw: true, ttl: 0, auto: true });
+      }
+      else if (k === 'sk-portmode') {
+        st.modal.autoPort = (v === 'auto');
+        if (!st.modal.autoPort && !st.modal.bindDraft) st.modal.bindDraft = '127.0.0.1:10808';
+        render();
       }
       else if (k === 'sk-submit') {
         await withBusy(el, async () => {
@@ -1002,10 +1219,11 @@
           const nodeId = ($('#sk-node') && $('#sk-node').value) || st.modal.nodeId;
           const ttl = Number(($('#sk-ttl') && $('#sk-ttl').value) || 0);
           const genPw = !!($('#sk-gen') && $('#sk-gen').checked);
+          const bindAddr = st.modal.autoPort !== false ? '127.0.0.1:0' : (($('#sk-bind') && $('#sk-bind').value.trim()) || '127.0.0.1:0');
           const res = await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/socks', {
             method: 'POST',
             json: {
-              bind: ($('#sk-bind') && $('#sk-bind').value) || '127.0.0.1:0',
+              bind: bindAddr,
               username: ($('#sk-user') && $('#sk-user').value) || '',
               password: genPw ? '' : (($('#sk-pass') && $('#sk-pass').value) || ''),
               generate_password: genPw,
@@ -1031,10 +1249,14 @@
           await refreshAll(true);
         });
       }
-      else if (k === 'open-map-modal') { openModal({ type: 'map', nodeId: v, kind: 'forward', fwdSrc: '127.0.0.1:0', fwdDst: '', bwdSrc: '', bwdDst: '', ttl: 0, auto: true }); }
+      else if (k === 'open-map-modal') { openModal({ type: 'map', nodeId: v, kind: 'forward', autoPort: true, fwdSrc: '127.0.0.1:8080', fwdDst: '', bwdSrc: '', bwdDst: '', ttl: 0, auto: true }); }
+      else if (k === 'mm-portmode') {
+        st.modal.autoPort = (v === 'auto');
+        render();
+      }
       else if (k === 'mm-kind') {
         if (st.modal.kind === 'forward') {
-          st.modal.fwdSrc = ($('#mm-src') && $('#mm-src').value) || '';
+          if ($('#mm-src')) st.modal.fwdSrc = $('#mm-src').value;
           st.modal.fwdDst = ($('#mm-dst') && $('#mm-dst').value) || '';
         } else {
           st.modal.bwdSrc = ($('#mm-src') && $('#mm-src').value) || '';
@@ -1047,7 +1269,9 @@
         await withBusy(el, async () => {
           const seq = modalReqSeq;
           const nodeId = ($('#mm-node') && $('#mm-node').value) || st.modal.nodeId;
-          const src = ($('#mm-src') && $('#mm-src').value.trim()) || '';
+          const src = (st.modal.kind === 'forward' && st.modal.autoPort !== false)
+            ? '127.0.0.1:0'
+            : (($('#mm-src') && $('#mm-src').value.trim()) || '');
           const dst = ($('#mm-dst') && $('#mm-dst').value.trim()) || '';
           const ttl = Number(($('#mm-ttl') && $('#mm-ttl').value) || 0);
           const auto = ttl > 0 ? false : !!($('#mm-auto') && $('#mm-auto').checked);
@@ -1143,6 +1367,14 @@
         });
       }
       else if (k === 'open-add-listener') { openModal({ type: 'add_listener', proto: 'wss', bindDraft: '127.0.0.1:9443', bindUserEdited: false, auto: true }); }
+      else if (k === 'ls-scope') {
+        const cur = ($('#ls-bind') && $('#ls-bind').value.trim()) || st.modal.bindDraft || '127.0.0.1:9443';
+        const portMatch = cur.match(/:(\d+)$/);
+        const p = portMatch ? portMatch[1] : (st.modal.proto === 'raw' ? '9000' : st.modal.proto === 'quic' ? '8443' : '9443');
+        st.modal.bindDraft = (v === 'all' ? '0.0.0.0:' : '127.0.0.1:') + p;
+        st.modal.bindUserEdited = true;
+        render();
+      }
       else if (k === 'ls-submit') {
         await withBusy(el, async () => {
           const seq = modalReqSeq;
@@ -1203,7 +1435,9 @@
       }
       else if (k === 'open-acl-modal') {
         const acl = (st.snapshot && st.snapshot.proxy_acl) || {};
-        openModal({ type: 'acl', acl, aclVersion: acl.version || null });
+        // When invoked via "配置并启用" (currently disabled), pre-check master enable switch so
+        // clicking "保存并启用" actually enables the policy instead of silently leaving it off!
+        openModal({ type: 'acl', acl, aclEnabled: true, aclVersion: acl.version || null });
       }
       else if (k === 'acl-submit') {
         await withBusy(el, async () => {
@@ -1304,7 +1538,18 @@
       else if (k === 'term') {
         if (v === 'send') sendTerminalInput();
         else if (v === 'ssh-connect') submitSshConnect();
+        else if (v === 'clear' && st.terminal) { st.terminal.output = ''; const o = $('#term-out'); if (o) o.textContent = ''; }
         else if (v === 'close') closeTerminal();
+      }
+      else if (k === 'clear-done-jobs') {
+        (st.jobs || []).forEach((j) => {
+          const tot = Number(j.total_bytes || 0);
+          const done = Number(j.done_bytes || 0);
+          if ((tot > 0 && done >= tot) || j.ready_for_browser_download || /完成|已取消|失败/.test(String(j.stage || ''))) {
+            st.hiddenDoneJobs[j.id] = true;
+          }
+        });
+        render();
       }
       else if (k === 'jump-maps') { st.tab = 'mappings'; st.mapFilterNode = v; st.mapFilterKind = 'all'; render(); }
       else if (k === 'jump-files') { st.tab = 'files'; st.fileFilterNode = v; render(); }
@@ -1339,6 +1584,7 @@
           if (!nid) { toast('请先选择在线目标节点'); return; }
           if (!remote) { toast('请填写节点上的文件完整路径'); return; }
           await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/files/download', { method: 'POST', json: { remote_path: remote } });
+          st.fileDownloadRemote = '';
           toast('开始从节点拉取文件');
           await refreshAll(true);
         });

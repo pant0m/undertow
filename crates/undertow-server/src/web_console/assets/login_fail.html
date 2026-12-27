@@ -9,9 +9,24 @@
 <body class="login-page">
   <main class="login-shell">
     <section class="login-card">
-      <h1>令牌无效或已过期</h1>
-      <p class="sub">请确认复制完整且未带多余空格，也不要把代理敲门 Key 当作登录令牌使用。</p>
-      <a class="btn primary full" href="/login">重新输入令牌</a>
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true">U</div>
+        <div>
+          <h1>登录 Undertow 控制台</h1>
+          <p class="sub">请检查令牌后重新登录</p>
+        </div>
+      </div>
+      <div class="notice red" role="alert">
+        <b>令牌无效或已过期</b>：请确认复制完整且无多余空格，注意不要把代理敲门 API Key 当作控制台登录令牌。
+      </div>
+      <form method="post" action="/login" class="stack">
+        <div class="field">
+          <label for="token">重新输入登录令牌</label>
+          <input id="token" class="input mono" type="password" name="token" placeholder="粘贴有效令牌后按回车登录" autocomplete="off" required autofocus>
+        </div>
+        <button type="submit" class="btn primary full">重新登录</button>
+      </form>
+      <p class="xs">安全保护：连续输错 5 次将触发 60 秒临时限流</p>
     </section>
   </main>
 </body>

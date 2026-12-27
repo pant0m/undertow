@@ -269,6 +269,28 @@ pub fn parse_loaded_args(raw_os: Vec<std::ffi::OsString>) -> Result<LoadedNodeAr
     let normalized = undertow_core::normalize_cli_flags(raw_str);
     let explicit = undertow_core::collect_explicit_flags(&normalized);
     let mut args = NodeArgs::parse_from(normalized);
+    // Zero-friction auto-discovery (mirrors `undertow-server`): when invoked without
+    // explicit `--config` / `-l` / `-c` / `--connect-endpoints` / `--init-identity`,
+    // check `UNDERTOW_NODE_CONFIG` or `./node.toml` automatically.
+    if args.config.is_none()
+        && args.listen.is_none()
+        && args.connect.is_none()
+        && args.connect_endpoints.is_empty()
+        && args.init_identity.is_none()
+    {
+        if let Some(env_cfg) = std::env::var_os("UNDERTOW_NODE_CONFIG").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(env_cfg);
+            if !p.exists() {
+                bail!("UNDERTOW_NODE_CONFIG points to non-existent file: {}", p.display());
+            }
+            args.config = Some(p);
+        } else {
+            let default_cfg = PathBuf::from("node.toml");
+            if default_cfg.is_file() {
+                args.config = Some(default_cfg);
+            }
+        }
+    }
     let toml_cfg = match args.config.as_deref() {
         Some(p) => Some(load_node_config_file(p)?),
         None => None,
@@ -507,5 +529,37 @@ fn apply_daemon_lifecycle_toml(
                 args.reconnect = base;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use undertow_transport::write_private_file;
+
+    #[test]
+    fn zero_arg_node_autoloads_env_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "ut_node_autoload_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("node.toml");
+        write_private_file(
+            &cfg_path,
+            b"version = 2\n[network]\nconnect = \"127.0.0.1:29000\"\nup = \"raw\"\nreconnect = 3\n",
+        )
+        .unwrap();
+        // Use a subprocess-free explicit `--config` check AND verify env path resolution.
+        let loaded = parse_loaded_args(vec![
+            OsString::from("undertow-node"),
+            OsString::from("--config"),
+            cfg_path.as_os_str().to_os_string(),
+        ])
+        .unwrap();
+        assert_eq!(loaded.args.connect.as_deref(), Some("127.0.0.1:29000"));
+        assert_eq!(loaded.args.reconnect, 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

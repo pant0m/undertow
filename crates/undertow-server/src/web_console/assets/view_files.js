@@ -7,23 +7,38 @@ window.UTViews.files = function (st, h) {
   const meta = st.jobsMeta || { total_count: 0, staging_used_bytes: '0', staging_max_bytes: '1' };
   const canTransfer = h.hasCap('files_transfer');
   const nodes = st.nodes || [];
-  const filtered = jobs.filter((j) => st.fileFilterNode === 'all' || j.node_id === st.fileFilterNode);
+  const hidden = st.hiddenDoneJobs || {};
+  const visibleJobs = jobs.filter((j) => (st.fileFilterNode === 'all' || j.node_id === st.fileFilterNode) && !hidden[j.id]);
+  const doneCount = visibleJobs.filter((j) => {
+    const tot = Number(j.total_bytes || 0);
+    const done = Number(j.done_bytes || 0);
+    return (tot > 0 && done >= tot) || j.ready_for_browser_download || /完成|已取消|失败/.test(String(j.stage || ''));
+  }).length;
   const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
+  const isUp = st.fileTab === 'upload';
 
   return `<div class="bar">
     <div>
       <h1>文件传输</h1>
-      <p class="sub mt-xs">经控制端私有暂存区安全中转收发文件；选择本地文件时自动填充远端文件名，拉取完成后一键保存到本机。</p>
+      <p class="sub mt-xs">经控制端私有暂存区安全中转收发文件；支持拖拽选文件自动填路径，拉取完成后一键保存到本机。</p>
     </div>
     <span class="tag">暂存空间 ${esc(h.fmtBytes(meta.staging_used_bytes))} / ${esc(h.fmtBytes(meta.staging_max_bytes))}</span>
   </div>
 
   <div class="pipe">
-    <div class="pipe-box"><div class="xs">第 1 步</div><b>本机浏览器</b><div class="xs">挑选本地文件或保存附件</div></div>
-    <span>→</span>
-    <div class="pipe-box"><div class="xs">第 2 步</div><b>控制端安全暂存</b><div class="xs">0600 隔离 · 定期自动回收</div></div>
-    <span>→</span>
-    <div class="pipe-box"><div class="xs">第 3 步</div><b>目标节点</b><div class="xs">填写完整路径（暂不支持浏览远端目录）</div></div>
+    ${isUp ? `
+      <div class="pipe-box"><div class="xs">第 1 步</div><b>本机浏览器</b><div class="xs">拖拽或挑选本地文件</div></div>
+      <span>→</span>
+      <div class="pipe-box"><div class="xs">第 2 步</div><b>控制端安全暂存</b><div class="xs">0600 隔离 · 定期自动回收</div></div>
+      <span>→</span>
+      <div class="pipe-box"><div class="xs">第 3 步</div><b>目标节点</b><div class="xs">写入指定的完整路径</div></div>
+    ` : `
+      <div class="pipe-box"><div class="xs">第 1 步</div><b>目标节点</b><div class="xs">读取指定路径的远端文件</div></div>
+      <span>→</span>
+      <div class="pipe-box"><div class="xs">第 2 步</div><b>控制端安全暂存</b><div class="xs">0600 隔离 · 定期自动回收</div></div>
+      <span>→</span>
+      <div class="pipe-box"><div class="xs">第 3 步</div><b>本机浏览器</b><div class="xs">就绪后在右侧点击「保存到本机」</div></div>
+    `}
   </div>
 
   ${!canTransfer ? `<section class="card">
@@ -34,8 +49,8 @@ window.UTViews.files = function (st, h) {
       <div class="card-head">
         <h2>发起传输</h2>
         <div class="seg">
-          <button data-act="file-tab:upload" aria-pressed="${st.fileTab === 'upload'}">上传到节点</button>
-          <button data-act="file-tab:download" aria-pressed="${st.fileTab === 'download'}">从节点下载</button>
+          <button data-act="file-tab:upload" aria-pressed="${isUp}">上传到节点</button>
+          <button data-act="file-tab:download" aria-pressed="${!isUp}">从节点下载</button>
         </div>
       </div>
       <div class="card-body stack">
@@ -47,8 +62,14 @@ window.UTViews.files = function (st, h) {
               ${nodes.map((n) => `<option value="${esc(n.id)}" ${n.id === (st.fileTargetNode || st.selectedId || nodes[0].id) ? 'selected' : ''}>#${esc(n.numeric_id)} ${esc(n.hostname || n.id)}</option>`).join('')}
             </select>
           </div>
-          ${st.fileTab === 'upload' ? `
-            <div class="field"><label for="ft-file">选择本机文件</label><input id="ft-file" class="input" type="file"></div>
+          ${isUp ? `
+            <div class="field">
+              <label for="ft-file">选择或拖拽本机文件</label>
+              <div id="ft-dropzone" class="dropzone">
+                <input id="ft-file" class="input" type="file">
+                <span class="xs">可直接把文件拖到此处，选中后自动填充远端文件名</span>
+              </div>
+            </div>
             <div class="field"><label for="ft-remote">节点保存路径（首次选文件自动填充，手工修改后不再覆盖）</label><input id="ft-remote" class="input mono" value="${esc(st.fileUploadRemote || '')}" placeholder="例如 /tmp/package.tar.gz"></div>
             <button class="btn primary" data-act="do-upload">上传并发送到节点</button>
           ` : `
@@ -63,12 +84,13 @@ window.UTViews.files = function (st, h) {
     <section class="card">
       <div class="card-head">
         <div class="row wrap">
-          <h2>传输队列 <span class="xs">${filtered.length} 项</span></h2>
+          <h2>传输队列 <span class="xs">${visibleJobs.length} 项</span></h2>
           ${st.fileFilterNode !== 'all' ? `<span class="tag blue">节点：${esc(byId[st.fileFilterNode] ? ('#' + byId[st.fileFilterNode].numeric_id + ' ' + byId[st.fileFilterNode].hostname) : st.fileFilterNode)} <button class="btn link sm" data-act="file-node:all">清除</button></span>` : ''}
         </div>
+        ${doneCount ? `<button class="btn ghost sm" data-act="clear-done-jobs">清理已完成 (${doneCount})</button>` : ''}
       </div>
       <div>
-        ${filtered.length ? filtered.map((j) => {
+        ${visibleJobs.length ? visibleJobs.map((j) => {
           const nd = byId[j.node_id];
           const tot = Number(j.total_bytes || 0);
           const done = Number(j.done_bytes || 0);
