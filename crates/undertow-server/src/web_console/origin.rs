@@ -205,9 +205,12 @@ pub fn apply_security_headers(resp: &mut Response, is_https_transport: bool) {
         HeaderValue::from_static("nosniff"),
     );
     hdrs.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // Use `same-origin` rather than `no-referrer`: cross-origin destinations still receive no
+    // Referer, while Chromium preserves the real `Origin` header (instead of `Origin: null`) on
+    // same-origin `<form method="post">` submissions such as `/login`.
     hdrs.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if is_https_transport {

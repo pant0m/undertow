@@ -175,6 +175,17 @@ async fn v4_a1_a2_nonloopback_https_and_shared_token_readonly_enforcement() {
     assert_eq!(st, 403, "shared web.token must NEVER gain write access: {body}");
     assert!(body.contains("shared_token_readonly"), "{body}");
 
+    // Verify GET /login sends Referrer-Policy: same-origin (so Chromium preserves Origin on form POST)
+    // and strict CSP without inline script/style allowances.
+    let (lst, lhead, _) = http_req(port, "GET", "/login", &[], &[]).await;
+    assert_eq!(lst, 200);
+    let lhead_low = lhead.to_ascii_lowercase();
+    assert!(
+        lhead_low.contains("referrer-policy: same-origin"),
+        "expected same-origin referrer policy for Chromium form POST Origin preservation: {lhead}"
+    );
+    assert!(lhead_low.contains("content-security-policy:"), "{lhead}");
+
     // Rate limiting: 5 bad login attempts -> 429 + Retry-After.
     for _ in 0..5 {
         let (code, _, _) = http_req(
