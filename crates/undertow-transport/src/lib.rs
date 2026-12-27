@@ -4,6 +4,8 @@ pub mod channel;
 pub mod cover;
 pub mod endpoint;
 pub mod envelope;
+#[cfg(feature = "grpc")]
+pub mod grpc;
 pub mod http;
 pub mod lifecycle;
 pub mod listener;
@@ -65,6 +67,8 @@ pub enum TransportError {
     Proxy(String),
     #[error("WebSocket upgrade negotiation failed: {0}")]
     WebSocketUpgrade(String),
+    #[error("gRPC transport error: {0}")]
+    Grpc(String),
     #[error("HTTP framing error: {0}")]
     HttpFraming(String),
     #[error("transport feature `{0}` is disabled in this build")]

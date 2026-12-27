@@ -12,6 +12,8 @@ use crate::channel::{
     spawn_frame_channel_with_security, ChannelSecurity, FrameObserver, FrameReader, FrameSender,
 };
 use crate::envelope::{EnvelopeKeyLookup, EnvelopeKeyResolver};
+#[cfg(feature = "grpc")]
+use crate::grpc::{grpc_client_upgrade, grpc_server_upgrade};
 use crate::listener::{
     bind_reuse_tcp_listener, configure_tcp_stream, AcceptedConn, TransportListener,
 };
@@ -40,12 +42,15 @@ pub enum WireMode {
     Ws,
     Http,
     Quic,
+    Grpc,
 }
 
 impl WireMode {
     pub fn parse(s: &str) -> Self {
         if s.eq_ignore_ascii_case("ws") || s.eq_ignore_ascii_case("wss") {
             Self::Ws
+        } else if s.eq_ignore_ascii_case("grpc") || s.eq_ignore_ascii_case("grpcs") {
+            Self::Grpc
         } else if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") {
             Self::Http
         } else if s.eq_ignore_ascii_case("quic") {
@@ -55,10 +60,12 @@ impl WireMode {
         }
     }
 
-    /// Returns `true` when the wire mode name explicitly requests TLS (`wss` / `https`), ensuring
-    /// `--down wss` or `-up wss -down raw` never silently downgrades to plaintext TCP.
+    /// Returns `true` when the wire mode name explicitly requests TLS (`wss` / `https` / `grpcs`),
+    /// ensuring `--down wss` or `--down grpcs` never silently downgrades to plaintext TCP.
     pub fn implies_tls(s: &str) -> bool {
-        s.eq_ignore_ascii_case("wss") || s.eq_ignore_ascii_case("https")
+        s.eq_ignore_ascii_case("wss")
+            || s.eq_ignore_ascii_case("https")
+            || s.eq_ignore_ascii_case("grpcs")
     }
 
     pub fn as_str(self) -> &'static str {
@@ -67,6 +74,7 @@ impl WireMode {
             Self::Ws => "ws",
             Self::Http => "http",
             Self::Quic => "quic",
+            Self::Grpc => "grpc",
         }
     }
 
@@ -389,11 +397,16 @@ impl EndpointConfig {
             }
             _ => self.domain.as_str(),
         };
+        let alpn: &[&[u8]] = if self.wire_mode == WireMode::Grpc {
+            &[b"h2"]
+        } else {
+            &[b"http/1.1"]
+        };
         let stream: BoxStream = if self.tls_enable {
             let cfg = match client_tls {
                 Some(c) => c,
-                None if use_webpki => build_client_tls_config_webpki(&[b"http/1.1"])?,
-                None => build_client_tls_config(self.tls_pin_sha256.as_deref(), &[b"http/1.1"])?,
+                None if use_webpki => build_client_tls_config_webpki(alpn)?,
+                None => build_client_tls_config(self.tls_pin_sha256.as_deref(), alpn)?,
             };
             if use_webpki {
                 wrap_tls_client_strict(tcp, cfg, tls_target_domain).await?
@@ -449,6 +462,24 @@ impl EndpointConfig {
                 return Err(TransportError::UnsupportedFeature("ws"));
             }
         }
+        if self.wire_mode == WireMode::Grpc {
+            #[cfg(feature = "grpc")]
+            {
+                return grpc_client_upgrade(
+                    stream,
+                    tls_target_domain,
+                    self.ws_path.as_deref(),
+                    &self.secret,
+                    self.tls_enable,
+                )
+                .await;
+            }
+            #[cfg(not(feature = "grpc"))]
+            {
+                let _ = stream;
+                return Err(TransportError::UnsupportedFeature("grpc"));
+            }
+        }
         Ok(stream)
     }
 
@@ -458,6 +489,11 @@ impl EndpointConfig {
         server_tls: Option<Arc<ServerConfig>>,
     ) -> Result<BoxStream, TransportError> {
         configure_tcp_stream(&tcp);
+        let alpn: &[&[u8]] = if self.wire_mode == WireMode::Grpc {
+            &[b"h2"]
+        } else {
+            &[b"http/1.1"]
+        };
         let stream: BoxStream = if self.tls_enable {
             let cfg = match server_tls {
                 Some(c) => c,
@@ -465,7 +501,7 @@ impl EndpointConfig {
                     &self.domain,
                     self.tls_cert_path.as_deref(),
                     self.tls_key_path.as_deref(),
-                    &[b"http/1.1"],
+                    alpn,
                 )?,
             };
             wrap_tls_server(tcp, cfg).await?
@@ -511,6 +547,23 @@ impl EndpointConfig {
             {
                 let _ = stream;
                 return Err(TransportError::UnsupportedFeature("ws"));
+            }
+        }
+        if self.wire_mode == WireMode::Grpc {
+            #[cfg(feature = "grpc")]
+            {
+                return grpc_server_upgrade(
+                    stream,
+                    self.ws_path.as_deref(),
+                    &self.secret,
+                    &self.ws_replay_cache,
+                )
+                .await;
+            }
+            #[cfg(not(feature = "grpc"))]
+            {
+                let _ = stream;
+                return Err(TransportError::UnsupportedFeature("grpc"));
             }
         }
         Ok(stream)

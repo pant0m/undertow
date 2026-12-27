@@ -40,7 +40,7 @@ pub struct CliArgs {
     #[arg(long = "http-proxy", default_value = "")]
     pub http_proxy: String,
 
-    /// Downstream wire mode: raw, ws, quic, or http (legacy)
+    /// Downstream wire mode: raw, ws, wss, grpc, grpcs, quic, or http (legacy)
     #[arg(long = "down", default_value = "raw")]
     pub down: String,
 
@@ -72,7 +72,7 @@ pub struct CliArgs {
     #[arg(long = "tls-pin-sha256")]
     pub tls_pin_sha256: Option<String>,
 
-    /// Custom WebSocket upgrade path (standard RFC 6455)
+    /// Custom WebSocket upgrade path or gRPC service path (e.g. /undertow.v1.Tunnel/Stream)
     #[arg(long = "ws-path")]
     pub ws_path: Option<String>,
 

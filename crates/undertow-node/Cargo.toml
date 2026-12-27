@@ -9,9 +9,10 @@ rust-version.workspace = true
 workspace = true
 
 [features]
-default = ["ws", "quic", "ssh", "file", "shell"]
+default = ["ws", "quic", "grpc", "ssh", "file", "shell"]
 ws = ["undertow-transport/ws"]
 quic = ["undertow-transport/quic"]
+grpc = ["undertow-transport/grpc"]
 ssh = ["dep:russh"]
 file = []
 shell = []

@@ -9,15 +9,18 @@ rust-version.workspace = true
 workspace = true
 
 [features]
-default = ["ws", "quic"]
+default = ["ws", "quic", "grpc"]
 ws = ["dep:tokio-tungstenite", "dep:futures-util"]
 quic = ["dep:quinn"]
+grpc = ["dep:h2", "dep:http"]
 
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
 futures-util = { workspace = true, optional = true }
+h2 = { workspace = true, optional = true }
 hex.workspace = true
+http = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true }
 rcgen.workspace = true
 ring.workspace = true

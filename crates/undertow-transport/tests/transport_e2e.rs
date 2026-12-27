@@ -87,6 +87,8 @@ async fn endpoint_matrix_raw_ws_tls_and_wrong_secret_rejection() {
         (WireMode::Ws, false),
         (WireMode::Raw, true),
         (WireMode::Ws, true),
+        (WireMode::Grpc, false),
+        (WireMode::Grpc, true),
         (WireMode::Http, false),
         (WireMode::Http, true),
     ] {
@@ -674,4 +676,198 @@ async fn asymmetric_tls_cdn_proxy_ws_and_wss_interoperate() {
     }
     origin2_task.await.unwrap();
     proxy2_task.abort();
+}
+
+#[tokio::test]
+async fn grpc_h2_grpcs_asymmetric_proxy_probe_rejection_and_flow_control() {
+    use undertow_transport::tls::{build_client_tls_config, build_server_tls_config};
+
+    // 1) Asymmetric TLS: client grpcs (TLS 1.3 ALPN h2) -> TLS-terminating proxy -> plain grpc (h2c) origin
+    //    AND 3 MiB streaming roundtrip proving HTTP/2 stream & connection flow-control window release never stalls!
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap().to_string();
+
+    let origin_cfg = EndpointConfig {
+        wire_mode: WireMode::Grpc,
+        tls_enable: false,
+        domain: "grpc-edge.example.com".into(),
+        ws_path: Some("/corp.v1.Edge/Channel".into()),
+        secret: "grpc-proxy-secret".into(),
+        ..Default::default()
+    };
+    let origin_task = tokio::spawn(async move {
+        let (tcp, _) = origin_listener.accept().await.unwrap();
+        let (mut r, tx, _w) = origin_cfg
+            .accept(tcp, CONTROLLER_UUID, None)
+            .await
+            .unwrap();
+        let mut total_bytes = 0usize;
+        for seq in 0..96u64 {
+            match r.read_frame().await.unwrap() {
+                InboundFrame::Local {
+                    message: Message::ForwardData { seq: got, data },
+                    ..
+                } => {
+                    assert_eq!(got, seq);
+                    assert_eq!(data.len(), 32 * 1024);
+                    total_bytes += data.len();
+                }
+                other => panic!("unexpected frame at seq {seq}: {other:?}"),
+            }
+        }
+        assert_eq!(total_bytes, 3 * 1024 * 1024);
+        tx.send_message(
+            Header::new(CONTROLLER_UUID, "7788990011", msg_type::HEARTBEAT_ACK, "").unwrap(),
+            &Message::HeartbeatAck { pong: 31415 },
+        )
+        .await
+        .unwrap();
+    });
+
+    let proxy_task = tokio::spawn(async move {
+        let (client_tcp, _) = proxy_listener.accept().await.unwrap();
+        let srv_tls =
+            build_server_tls_config("grpc-edge.example.com", None, None, &[b"h2"]).unwrap();
+        let mut client_tls = wrap_tls_server(client_tcp, srv_tls).await.unwrap();
+        let mut upstream_plain = TcpStream::connect(origin_addr).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client_tls, &mut upstream_plain).await;
+    });
+
+    let cli_grpcs = EndpointConfig {
+        wire_mode: WireMode::Grpc,
+        tls_enable: true,
+        domain: "grpc-edge.example.com".into(),
+        ws_path: Some("/corp.v1.Edge/Channel".into()),
+        secret: "grpc-proxy-secret".into(),
+        ..Default::default()
+    };
+    let (mut cr, ctx, _cw) = cli_grpcs
+        .connect(&proxy_addr, "7788990011", None)
+        .await
+        .unwrap();
+    let payload_32k = bytes::Bytes::from(vec![0x5Au8; 32 * 1024]);
+    for seq in 0..96u64 {
+        ctx.send_message(
+            Header::new("7788990011", CONTROLLER_UUID, msg_type::FORWARD_DATA, "").unwrap(),
+            &Message::ForwardData {
+                seq,
+                data: payload_32k.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    match cr.read_frame().await.unwrap() {
+        InboundFrame::Local { message, .. } => {
+            assert_eq!(message, Message::HeartbeatAck { pong: 31415 });
+        }
+        _ => panic!("expected heartbeat ack after 3MiB gRPC stream"),
+    }
+    origin_task.await.unwrap();
+    proxy_task.abort();
+
+    // 2) Reverse asymmetric direction: plain grpc (h2c) client -> TLS ALPN h2 proxy -> grpcs origin
+    let origin2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin2_addr = origin2_listener.local_addr().unwrap();
+    let proxy2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy2_addr = proxy2_listener.local_addr().unwrap().to_string();
+
+    let origin2_cfg = EndpointConfig {
+        wire_mode: WireMode::Grpc,
+        tls_enable: true,
+        domain: "grpc-edge.example.com".into(),
+        secret: "grpc-reencrypt-secret".into(),
+        ..Default::default()
+    };
+    let origin2_task = tokio::spawn(async move {
+        let (tcp, _) = origin2_listener.accept().await.unwrap();
+        let (mut r, tx, _w) = origin2_cfg
+            .accept(tcp, CONTROLLER_UUID, None)
+            .await
+            .unwrap();
+        match r.read_frame().await.unwrap() {
+            InboundFrame::Local { message, .. } => {
+                assert_eq!(message, Message::Heartbeat { ping: 2026 });
+            }
+            _ => panic!("expected heartbeat over grpc->grpcs proxy"),
+        }
+        tx.send_message(
+            Header::new(CONTROLLER_UUID, "2233445566", msg_type::HEARTBEAT_ACK, "").unwrap(),
+            &Message::HeartbeatAck { pong: 2026 },
+        )
+        .await
+        .unwrap();
+    });
+
+    let proxy2_task = tokio::spawn(async move {
+        let (mut client_plain, _) = proxy2_listener.accept().await.unwrap();
+        let upstream_tcp = TcpStream::connect(origin2_addr).await.unwrap();
+        let cli_tls = build_client_tls_config(None, &[b"h2"]).unwrap();
+        let mut upstream_tls =
+            wrap_tls_client(upstream_tcp, cli_tls, "grpc-edge.example.com")
+                .await
+                .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client_plain, &mut upstream_tls).await;
+    });
+
+    let cli_h2c = EndpointConfig {
+        wire_mode: WireMode::Grpc,
+        tls_enable: false,
+        domain: "grpc-edge.example.com".into(),
+        secret: "grpc-reencrypt-secret".into(),
+        ..Default::default()
+    };
+    let (mut cr2, ctx2, _cw2) = cli_h2c
+        .connect(&proxy2_addr, "2233445566", None)
+        .await
+        .unwrap();
+    ctx2.send_message(
+        Header::new("2233445566", CONTROLLER_UUID, msg_type::HEARTBEAT, "").unwrap(),
+        &Message::Heartbeat { ping: 2026 },
+    )
+    .await
+    .unwrap();
+    match cr2.read_frame().await.unwrap() {
+        InboundFrame::Local { message, .. } => {
+            assert_eq!(message, Message::HeartbeatAck { pong: 2026 });
+        }
+        _ => panic!("expected heartbeat ack over grpc->grpcs proxy"),
+    }
+    origin2_task.await.unwrap();
+    proxy2_task.abort();
+
+    // 3) Unauthorized probe against gRPC listener must receive standard gRPC `grpc-status: 12` (UNIMPLEMENTED)
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe_addr = probe_listener.local_addr().unwrap();
+    let probe_cfg = EndpointConfig {
+        wire_mode: WireMode::Grpc,
+        tls_enable: false,
+        domain: "localhost".into(),
+        secret: "strict-grpc-secret".into(),
+        ..Default::default()
+    };
+    let probe_srv = tokio::spawn(async move {
+        let (tcp, _) = probe_listener.accept().await.unwrap();
+        assert!(probe_cfg.accept(tcp, CONTROLLER_UUID, None).await.is_err());
+    });
+
+    let bad_cli = EndpointConfig {
+        wire_mode: WireMode::Grpc,
+        tls_enable: false,
+        domain: "localhost".into(),
+        secret: "wrong-grpc-secret".into(),
+        ..Default::default()
+    };
+    let err = bad_cli
+        .connect(&probe_addr.to_string(), "9988776655", None)
+        .await
+        .err()
+        .expect("unauthorized gRPC probe must be rejected");
+    assert!(
+        err.to_string().contains("grpc-status=12"),
+        "expected standard gRPC UNIMPLEMENTED status 12, got: {err}"
+    );
+    probe_srv.await.unwrap();
 }

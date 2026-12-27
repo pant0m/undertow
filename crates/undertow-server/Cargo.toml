@@ -30,7 +30,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 undertow-core.workspace = true
 undertow-protocol.workspace = true
-undertow-transport = { workspace = true, features = ["ws", "quic"] }
+undertow-transport = { workspace = true, features = ["ws", "quic", "grpc"] }
 
 [dev-dependencies]
 hex.workspace = true

@@ -975,12 +975,18 @@
         const isCdn = m.mode === 'cdn';
         const ttlVal = String(m.ttl !== undefined ? m.ttl : '600');
         if (isCdn) {
-          const cdnProto = m.cdnProto === 'wss' ? 'wss' : 'ws';
+          const validCdnProtos = ['ws', 'wss', 'grpc', 'grpcs'];
           const wsListeners = listeners.filter((l) => l.protocol === 'ws' || l.protocol === 'wss');
+          const grpcListeners = listeners.filter((l) => l.protocol === 'grpc' || l.protocol === 'grpcs');
+          const defaultCdnProto = (!wsListeners.length && grpcListeners.length) ? 'grpcs' : 'ws';
+          const cdnProto = validCdnProtos.includes(m.cdnProto) ? m.cdnProto : defaultCdnProto;
+          const isGrpcCdn = cdnProto === 'grpc' || cdnProto === 'grpcs';
+          const isTlsCdn = cdnProto === 'wss' || cdnProto === 'grpcs';
+          const matchingListeners = isGrpcCdn ? grpcListeners : wsListeners;
           const covertListeners = wsListeners.filter((l) => !!l.wire_profile);
-          const defWs = covertListeners[0] || wsListeners[0] || null;
-          const defProf = defWs && defWs.wire_profile ? defWs.wire_profile : null;
-          const useCovert = m.useCovert !== undefined ? !!m.useCovert : !!defProf;
+          const defMatch = isGrpcCdn ? (grpcListeners[0] || null) : (covertListeners[0] || wsListeners[0] || null);
+          const defProf = !isGrpcCdn && defMatch && defMatch.wire_profile ? defMatch.wire_profile : null;
+          const useCovert = !isGrpcCdn && (m.useCovert !== undefined ? !!m.useCovert : !!defProf);
           const covertAuth = m.covertAuth || (defProf && defProf.auth_kind) || 'cookie';
           const covertAuthName = m.covertAuthName !== undefined
             ? m.covertAuthName
@@ -991,29 +997,41 @@
             ? !!m.covertPad
             : !!(defProf && defProf.padding && ((defProf.padding.buckets && defProf.padding.buckets.length) || defProf.padding.max_pad > 0));
           const cdnAddr = m.cdnAddrDraft !== undefined ? m.cdnAddrDraft : '';
-          const cdnDomain = m.domainDraft !== undefined ? m.domainDraft : ((defProf && defProf.host) || (defWs && defWs.domain) || '');
+          const cdnDomain = m.domainDraft !== undefined ? m.domainDraft : ((defProf && defProf.host) || (defMatch && defMatch.domain) || '');
+          const defaultPathForMode = isGrpcCdn
+            ? '/undertow.v1.Tunnel/Stream'
+            : (useCovert ? '/api/v2/events' : '/api/v1/stream');
           const cdnWsPath = m.wsPathDraft !== undefined
             ? m.wsPathDraft
-            : ((defProf && defProf.path) || (defWs && defWs.ws_path) || (useCovert ? '/api/v2/events' : '/api/v1/stream'));
-          const addrPh = cdnProto === 'wss'
+            : ((defProf && defProf.path) || (defMatch && defMatch.ws_path) || defaultPathForMode);
+          const addrPh = isTlsCdn
             ? '例如 122.228.223.14:443 或 edge.example.com:443'
             : '例如 122.228.223.14:80 或 xxx.w.kunlunpi.com:80';
+          const protoDesc = cdnProto === 'ws'
+            ? '内层自带 V3 证书 + Hop AEAD + E2E 全程加密，无需 CDN 证书，源站可保持 443 HTTPS 回源。'
+            : cdnProto === 'wss'
+              ? '外层叠加标准 TLS 1.3，连首个握手请求头一并隐藏，需在 CDN 侧配置该域名 HTTPS 证书。'
+              : cdnProto === 'grpc'
+                ? '标准 HTTP/2 h2c 双向流（application/grpc），适配 Nginx grpc_pass / Caddy / 内网 HTTP/2 反代。'
+                : '标准 HTTP/2 + TLS 1.3 (ALPN h2) gRPC 双向流，适配 Cloudflare gRPC / Envoy / ALB 等企业 CDN。';
           body = `<div class="seg" data-seg="ob-mode">
               <button data-act="ob-mode:direct" aria-pressed="false">直连控制端</button>
               <button data-act="ob-mode:cdn" aria-pressed="true">经 CDN / 反代接入</button>
             </div>
-            ${!wsListeners.length ? `<div class="notice warn">控制端当前尚未开启 <code>ws</code> / <code>wss</code> 监听，建议先在「网络拓扑 → + 新增监听端口」开启源站 WebSocket 入口。</div>` : ''}
+            ${!matchingListeners.length ? `<div class="notice warn">控制端当前尚未开启 ${isGrpcCdn ? '<code>grpc</code> / <code>grpcs</code>' : '<code>ws</code> / <code>wss</code>'} 监听，建议先在「网络拓扑 → + 新增监听端口」开启对应源站入口。</div>` : ''}
             <div class="field">
               <label>CDN 入口协议</label>
               <div class="seg" data-seg="ob-cdn-proto">
-                <button data-act="ob-cdn-proto:ws" aria-pressed="${cdnProto === 'ws'}">WS · 80 端口（无需 CDN 证书）</button>
-                <button data-act="ob-cdn-proto:wss" aria-pressed="${cdnProto === 'wss'}">WSS · 443 端口（需 CDN 证书）</button>
+                <button data-act="ob-cdn-proto:ws" aria-pressed="${cdnProto === 'ws'}">WS · 80</button>
+                <button data-act="ob-cdn-proto:wss" aria-pressed="${cdnProto === 'wss'}">WSS · 443</button>
+                <button data-act="ob-cdn-proto:grpc" aria-pressed="${cdnProto === 'grpc'}">gRPC · 80</button>
+                <button data-act="ob-cdn-proto:grpcs" aria-pressed="${cdnProto === 'grpcs'}">gRPCS · 443</button>
               </div>
-              <p class="xs">${cdnProto === 'ws' ? '内层自带 V3 证书 + Hop AEAD + E2E 全程加密，源站可保持 443 HTTPS 回源。' : '外层叠加标准 TLS 1.3，连首个握手请求头一并隐藏，需在 CDN 侧配置该域名 HTTPS 证书。'}</p>
+              <p class="xs">${protoDesc}</p>
             </div>
             <div class="field"><label for="ob-addr">CDN 边缘节点地址 (边缘 IP:端口 或 CNAME:端口)</label><input id="ob-addr" class="input mono" value="${esc(cdnAddr)}" placeholder="${addrPh}"></div>
-            <div class="field"><label for="ob-domain">CDN 绑定域名 (Host / SNI)</label><input id="ob-domain" class="input mono" value="${esc(cdnDomain)}" placeholder="例如 edge.example.com"><span class="xs">节点直接连向上方边缘 IP，握手时自动携带此域名作为 Host 头（及 SNI），无需改动公网 DNS。</span></div>
-            <label class="row"><input id="ob-covert" type="checkbox" ${useCovert ? 'checked' : ''}><span>启用隐蔽伪装（Covert WireProfile：伪装站回退 + 标准门票头 + Padding）</span></label>
+            <div class="field"><label for="ob-domain">CDN 绑定域名 (Host / SNI)</label><input id="ob-domain" class="input mono" value="${esc(cdnDomain)}" placeholder="例如 edge.example.com"><span class="xs">节点直接连向上方边缘 IP，握手时自动携带此域名作为 ${isGrpcCdn ? ':authority（及 TLS SNI）' : 'Host 头（及 SNI）'}，无需改动公网 DNS。</span></div>
+            ${!isGrpcCdn ? `<label class="row"><input id="ob-covert" type="checkbox" ${useCovert ? 'checked' : ''}><span>启用隐蔽伪装（Covert WireProfile：伪装站回退 + 标准门票头 + Padding）</span></label>` : ''}
             ${useCovert ? `
               <div class="notice">隐蔽伪装监听仅放行已登记节点证书（防主动探测）。新节点请先运行 <code>undertow-node --init-identity node.id</code> 并把 64 位公钥贴在下方，一次生成证书包 + 内嵌隐蔽配置的 <code>node.toml</code>；已登记节点可留空公钥。</div>
               <div class="field"><label for="ob-pubkey">节点公钥（64 位十六进制，首次接入隐蔽监听填写）</label><input id="ob-pubkey" class="input mono" value="${esc(m.pubkeyDraft || '')}" placeholder="留空则仅签发在线令牌与 node.toml"></div>
@@ -1035,10 +1053,10 @@
                 ${useCovert ? `<option value="2592000" ${ttlVal === '2592000' ? 'selected' : ''}>30 天（离线证书推荐）</option>` : ''}
               </select>
             </div>
-            <details class="details-box" ${m.wsPathDraft && m.wsPathDraft !== '/api/v1/stream' ? 'open' : ''}>
-              <summary>高级选项（WebSocket 路径，默认自动匹配 ${esc(cdnWsPath)}）</summary>
+            <details class="details-box" ${m.wsPathDraft && m.wsPathDraft !== defaultPathForMode ? 'open' : ''}>
+              <summary>高级选项（${isGrpcCdn ? 'gRPC 服务路径' : 'WebSocket 路径'}，默认自动匹配 ${esc(cdnWsPath)}）</summary>
               <div class="details-body">
-                <div class="field"><label for="ob-wspath">WebSocket 路径</label><input id="ob-wspath" class="input mono" value="${esc(cdnWsPath)}" placeholder="${useCovert ? '/api/v2/events' : '/api/v1/stream'}"></div>
+                <div class="field"><label for="ob-wspath">${isGrpcCdn ? 'gRPC 服务路径' : 'WebSocket 路径'}</label><input id="ob-wspath" class="input mono" value="${esc(cdnWsPath)}" placeholder="${defaultPathForMode}"></div>
               </div>
             </details>`;
         } else {
@@ -1064,6 +1082,8 @@
                 <option value="raw" ${m.scene === 'raw' ? 'selected' : ''}>raw（内网高速直连）</option>
                 <option value="ws" ${m.scene === 'ws' ? 'selected' : ''}>ws（WebSocket · 80 / 反代内网）</option>
                 <option value="wss" ${m.scene === 'wss' ? 'selected' : ''}>wss（WebSocket + TLS 1.3）</option>
+                <option value="grpc" ${m.scene === 'grpc' ? 'selected' : ''}>grpc（HTTP/2 gRPC · h2c）</option>
+                <option value="grpcs" ${m.scene === 'grpcs' ? 'selected' : ''}>grpcs（gRPC + TLS 1.3 · ALPN h2）</option>
                 <option value="quic" ${m.scene === 'quic' ? 'selected' : ''}>quic（弱网 / 跨公网低延迟）</option>
               </select>
             </div>` : ''}
@@ -1096,11 +1116,13 @@
     } else if (m.type === 'add_listener') {
       const proto = m.proto || 'wss';
       const showWs = proto === 'ws' || proto === 'wss';
-      const showDomain = proto === 'raw_tls' || proto === 'ws' || proto === 'wss' || proto === 'quic';
+      const isGrpc = proto === 'grpc' || proto === 'grpcs';
+      const showPath = showWs || isGrpc;
+      const showDomain = proto === 'raw_tls' || showPath || proto === 'quic';
       const covertOn = showWs && !!m.covert;
       const cAuth = m.covertAuth || 'cookie';
       const cDecoy = m.covertDecoy || 'static';
-      const defPort = proto === 'raw' ? '9000' : proto === 'quic' ? '8443' : '9443';
+      const defPort = proto === 'raw' ? '9000' : proto === 'quic' ? '8443' : proto === 'grpc' ? '50051' : '9443';
       const defBind = m.bindDraft !== undefined ? m.bindDraft : ('127.0.0.1:' + defPort);
       const scope = /^0\.0\.0\.0:/.test(defBind.trim()) ? 'all' : /^127\.0\.0\.1:/.test(defBind.trim()) ? 'loop' : 'custom';
       title = '新增控制端监听端口';
@@ -1111,6 +1133,8 @@
             <option value="raw_tls" ${proto === 'raw_tls' ? 'selected' : ''}>raw + TLS 1.3 — 外层标准 TLS</option>
             <option value="ws" ${proto === 'ws' ? 'selected' : ''}>ws — WebSocket (RFC 6455)</option>
             <option value="wss" ${proto === 'wss' ? 'selected' : ''}>wss — WebSocket + TLS 1.3（适合反代 / CDN）</option>
+            <option value="grpc" ${proto === 'grpc' ? 'selected' : ''}>grpc — HTTP/2 gRPC (h2c · Nginx / Caddy 反代后端)</option>
+            <option value="grpcs" ${proto === 'grpcs' ? 'selected' : ''}>grpcs — gRPC + TLS 1.3 (ALPN h2 · 适合 Cloudflare / CDN)</option>
             <option value="quic" ${proto === 'quic' ? 'selected' : ''}>quic — UDP + TLS 1.3（抗弱网低延迟）</option>
           </select>
         </div>
@@ -1148,7 +1172,7 @@
             <summary>高级选项（名称 / 路径 / SNI，可选）</summary>
             <div class="details-body">
               <div class="field"><label for="ls-name">显示名称（留空自动命名）</label><input id="ls-name" class="input" value="${esc(m.nameDraft || '')}" placeholder="例如 公网 WSS 入口"></div>
-              ${showWs ? `<div class="field"><label for="ls-wspath">WebSocket 路径（可选）</label><input id="ls-wspath" class="input mono" value="${esc(m.wsPathDraft || '')}" placeholder="/api/v1/stream"></div>` : ''}
+              ${showPath ? `<div class="field"><label for="ls-wspath">${isGrpc ? 'gRPC 服务路径（可选）' : 'WebSocket 路径（可选）'}</label><input id="ls-wspath" class="input mono" value="${esc(m.wsPathDraft || '')}" placeholder="${isGrpc ? '/undertow.v1.Tunnel/Stream' : '/api/v1/stream'}"></div>` : ''}
               ${showDomain ? `<div class="field"><label for="ls-domain">TLS SNI / Host 域名（可选）</label><input id="ls-domain" class="input mono" value="${esc(m.domainDraft || '')}" placeholder="edge.example.com"></div>` : ''}
             </div>
           </details>
@@ -1165,6 +1189,8 @@
             <option value="raw_tls" ${proto === 'raw_tls' ? 'selected' : ''}>raw + TLS</option>
             <option value="ws" ${proto === 'ws' ? 'selected' : ''}>ws</option>
             <option value="wss" ${proto === 'wss' ? 'selected' : ''}>wss (TLS)</option>
+            <option value="grpc" ${proto === 'grpc' ? 'selected' : ''}>grpc (HTTP/2 h2c)</option>
+            <option value="grpcs" ${proto === 'grpcs' ? 'selected' : ''}>grpcs (H2 + TLS)</option>
             <option value="quic" ${proto === 'quic' ? 'selected' : ''}>quic (UDP)</option>
           </select>
         </div>
@@ -2467,7 +2493,7 @@
       if ($('#ls-domain')) st.modal.domainDraft = $('#ls-domain').value;
       if ($('#ls-auto')) st.modal.auto = $('#ls-auto').checked;
       if (!st.modal.bindUserEdited) {
-        const defPort = el.value === 'raw' ? '9000' : el.value === 'quic' ? '8443' : '9443';
+        const defPort = el.value === 'raw' ? '9000' : el.value === 'quic' ? '8443' : el.value === 'grpc' ? '50051' : '9443';
         st.modal.bindDraft = '127.0.0.1:' + defPort;
       } else if ($('#ls-bind')) {
         st.modal.bindDraft = $('#ls-bind').value;
@@ -3153,7 +3179,7 @@
         if (!bindVal) { shakeEl(bindEl); toast('请填写监听地址 (ip:port)'); return; }
         const rawP = ($('#ls-proto') && $('#ls-proto').value) || 'raw';
         const protocol = rawP === 'raw_tls' ? 'raw' : rawP;
-        const tls_enable = rawP === 'raw_tls' || rawP === 'wss' || rawP === 'quic';
+        const tls_enable = rawP === 'raw_tls' || rawP === 'wss' || rawP === 'grpcs' || rawP === 'quic';
         const covertOn = (protocol === 'ws' || protocol === 'wss') && !!($('#ls-covert') && $('#ls-covert').checked);
         let wire_profile = null;
         if (covertOn) {
@@ -3230,7 +3256,7 @@
           const seq = modalReqSeq;
           const rawP = ($('#dl-proto') && $('#dl-proto').value) || 'raw';
           const protocol = rawP === 'raw_tls' ? 'raw' : rawP;
-          const tls_enable = rawP === 'raw_tls' || rawP === 'wss' || rawP === 'quic';
+          const tls_enable = rawP === 'raw_tls' || rawP === 'wss' || rawP === 'grpcs' || rawP === 'quic';
           await apiFetch('/api/v1/dials', {
             method: 'POST',
             json: {
@@ -3316,7 +3342,9 @@
       }
       else if (k === 'open-onboard') {
         const listeners = (st.snapshot && st.snapshot.listeners) || [];
-        openModal({ type: 'onboard', mode: 'direct', cdnProto: 'ws', result: null, listenerId: listeners[0] ? listeners[0].id : '__manual__', scene: 'raw', ttl: '600' });
+        const hasWs = listeners.some((l) => l.protocol === 'ws' || l.protocol === 'wss');
+        const hasGrpc = listeners.some((l) => l.protocol === 'grpc' || l.protocol === 'grpcs');
+        openModal({ type: 'onboard', mode: 'direct', cdnProto: (!hasWs && hasGrpc) ? 'grpcs' : 'ws', result: null, listenerId: listeners[0] ? listeners[0].id : '__manual__', scene: 'raw', ttl: '600' });
       }
       else if (k === 'ob-mode') {
         if (st.modal.mode === v) return;
@@ -3333,16 +3361,24 @@
         renderModalLayer({ animateBody: true, segKey: 'ob-mode', focusSel: '[data-act="ob-mode:' + st.modal.mode + '"]' });
       }
       else if (k === 'ob-cdn-proto') {
-        const nextProto = v === 'wss' ? 'wss' : 'ws';
+        const nextProto = ['ws', 'wss', 'grpc', 'grpcs'].includes(v) ? v : 'ws';
         if (st.modal.cdnProto === nextProto) return;
         captureSegRect('ob-cdn-proto');
         if ($('#ob-ttl')) st.modal.ttl = $('#ob-ttl').value;
         if ($('#ob-domain')) st.modal.domainDraft = $('#ob-domain').value;
-        if ($('#ob-wspath')) st.modal.wsPathDraft = $('#ob-wspath').value;
+        const prevPath = $('#ob-wspath') ? $('#ob-wspath').value.trim() : (st.modal.wsPathDraft || '');
+        const wasGrpc = st.modal.cdnProto === 'grpc' || st.modal.cdnProto === 'grpcs';
+        const willGrpc = nextProto === 'grpc' || nextProto === 'grpcs';
+        if (wasGrpc !== willGrpc && (!prevPath || prevPath === '/api/v1/stream' || prevPath === '/api/v2/events' || prevPath === '/undertow.v1.Tunnel/Stream')) {
+          st.modal.wsPathDraft = undefined;
+        } else if ($('#ob-wspath')) {
+          st.modal.wsPathDraft = $('#ob-wspath').value;
+        }
         if ($('#ob-addr')) {
           const cur = $('#ob-addr').value.trim();
-          if (nextProto === 'wss' && cur.endsWith(':80')) st.modal.cdnAddrDraft = cur.slice(0, -3) + ':443';
-          else if (nextProto === 'ws' && cur.endsWith(':443')) st.modal.cdnAddrDraft = cur.slice(0, -4) + ':80';
+          const wantTls = nextProto === 'wss' || nextProto === 'grpcs';
+          if (wantTls && cur.endsWith(':80')) st.modal.cdnAddrDraft = cur.slice(0, -3) + ':443';
+          else if (!wantTls && cur.endsWith(':443')) st.modal.cdnAddrDraft = cur.slice(0, -4) + ':80';
           else st.modal.cdnAddrDraft = cur;
         }
         st.modal.cdnProto = nextProto;
@@ -3399,6 +3435,8 @@
         mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
+          const cdnProtoVal = ['ws', 'wss', 'grpc', 'grpcs'].includes(mRef.cdnProto) ? mRef.cdnProto : 'ws';
+          const cdnTls = cdnProtoVal === 'wss' || cdnProtoVal === 'grpcs';
           let res;
           if (isCdn && wireProfile && pubkeyVal) {
             res = await apiFetch('/api/v1/fleet/issue-cert', {
@@ -3408,8 +3446,8 @@
                 ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 2592000),
                 scopes: ['relay'],
                 connect_addr: addrVal,
-                scene: mRef.cdnProto === 'wss' ? 'wss' : 'ws',
-                tls_enable: mRef.cdnProto === 'wss',
+                scene: cdnProtoVal,
+                tls_enable: cdnTls,
                 domain: domainVal,
                 ws_path: wsPathVal,
                 wire_profile: wireProfile
@@ -3419,8 +3457,8 @@
             const payload = isCdn
               ? {
                   listener_id: null,
-                  scene: mRef.cdnProto === 'wss' ? 'wss' : 'ws',
-                  tls_enable: mRef.cdnProto === 'wss',
+                  scene: cdnProtoVal,
+                  tls_enable: cdnTls,
                   connect_addr: addrVal,
                   domain: domainVal,
                   ws_path: wsPathVal,

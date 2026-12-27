@@ -645,6 +645,62 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     .await;
     assert_eq!(st_del_cov, 200);
 
+    // 4d) Dynamic gRPCS (HTTP/2 + TLS 1.3 ALPN h2) listener + CDN gRPC enroll-token node.toml
+    let (st_grpc_ls, _, grpc_ls_body) = http_req(
+        port,
+        "POST",
+        "/api/v1/listeners",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"name":"grpc-edge","bind_addr":"127.0.0.1:0","protocol":"grpcs","tls_enable":true,"domain":"grpc.example.com","ws_path":"/corp.v1.Sync/Stream","auto_restore":false}"#,
+    )
+    .await;
+    assert_eq!(st_grpc_ls, 201, "dynamic grpcs listener failed: {grpc_ls_body}");
+    let grpc_ls: Value = serde_json::from_str(&grpc_ls_body).unwrap();
+    let grpc_ls_id = grpc_ls["id"].as_str().unwrap();
+    assert_eq!(grpc_ls["protocol"].as_str(), Some("grpcs"));
+    assert_eq!(grpc_ls["tls_enable"].as_bool(), Some(true));
+
+    let (st_grpc_tok, _, grpc_tok_body) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/enroll-token",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"ttl_secs":300,"scene":"grpcs","tls_enable":true,"connect_addr":"122.228.223.14:443","domain":"grpc.example.com","ws_path":"/corp.v1.Sync/Stream"}"#,
+    )
+    .await;
+    assert_eq!(st_grpc_tok, 201, "grpcs enroll-token failed: {grpc_tok_body}");
+    let grpc_tok: Value = serde_json::from_str(&grpc_tok_body).unwrap();
+    let grpc_cfg_dlv = grpc_tok["config_delivery_id"].as_str().unwrap();
+    let (st_grpc_cfg, _, grpc_cfg_txt) = http_req(
+        port,
+        "GET",
+        &format!("/api/v1/deliveries/{grpc_cfg_dlv}"),
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_grpc_cfg, 200);
+    assert!(grpc_cfg_txt.contains("up = \"grpc\""), "{grpc_cfg_txt}");
+    assert!(grpc_cfg_txt.contains("tls_enable = true"), "{grpc_cfg_txt}");
+    assert!(grpc_cfg_txt.contains("ws_path = \"/corp.v1.Sync/Stream\""), "{grpc_cfg_txt}");
+    assert!(grpc_cfg_txt.contains("domain = \"grpc.example.com\""), "{grpc_cfg_txt}");
+    let parsed_grpc_cfg: undertow_node::config_file::NodeFileConfig =
+        toml::from_str(&grpc_cfg_txt).expect("generated grpcs node.toml must parse cleanly");
+    assert_eq!(
+        parsed_grpc_cfg.network.as_ref().and_then(|n| n.up.as_deref()),
+        Some("grpc")
+    );
+
+    let (st_del_grpc, _, _) = http_req(
+        port,
+        "DELETE",
+        &format!("/api/v1/listeners/{grpc_ls_id}"),
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_del_grpc, 200);
+
     // 5) Role-scoped audit visibility: viewer summary_only, operator self, admin global.
     let (st, _, av) = http_req(port, "GET", "/api/v1/audit", &[("Cookie", &view_ck)], &[]).await;
     assert_eq!(st, 200);

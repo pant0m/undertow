@@ -111,7 +111,7 @@ fn validate_optional_ws_path(raw: Option<&str>) -> Result<Option<String>, ApiErr
             .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'"' | b'\''))
     {
         return Err(ApiError::bad_request(
-            "WebSocket 路径必须以 / 开头且不能包含空格或控制字符（如 /api/v1/stream）。",
+            "服务路径（WS / gRPC Path）必须以 / 开头且不能包含空格或控制字符（如 /api/v1/stream 或 /undertow.v1.Tunnel/Stream）。",
         ));
     }
     Ok(Some(s.to_string()))
@@ -209,12 +209,13 @@ pub async fn post_issue_enroll_token(
             let up = match l.protocol.as_str() {
                 "quic" => "quic",
                 "ws" | "wss" => "ws",
+                "grpc" | "grpcs" => "grpc",
                 "http" | "https" => "http",
                 _ => "raw",
             };
             (
                 up,
-                l.tls_enable || l.protocol == "wss" || l.protocol == "quic",
+                l.tls_enable || l.protocol == "wss" || l.protocol == "grpcs" || l.protocol == "quic",
                 l.ws_path,
                 if l.domain.is_empty() { None } else { Some(l.domain) },
                 l.wire_profile,
@@ -225,12 +226,13 @@ pub async fn post_issue_enroll_token(
             let up = match scene_norm.as_str() {
                 "quic" => "quic",
                 "wss" | "ws" => "ws",
+                "grpcs" | "grpc" => "grpc",
                 "http" | "https" => "http",
                 _ => "raw",
             };
             let tls = match scene_norm.as_str() {
-                "wss" | "quic" | "https" | "raw_tls" => true,
-                "ws" | "raw" | "http" => false,
+                "wss" | "grpcs" | "quic" | "https" | "raw_tls" => true,
+                "ws" | "grpc" | "raw" | "http" => false,
                 _ => summary.tls_enable,
             };
             (up, tls, None, None, None, summary.listen_addr.clone())
@@ -264,9 +266,11 @@ pub async fn post_issue_enroll_token(
     };
     if up_wire == "ws" && ws_path_opt.is_none() {
         ws_path_opt = Some("/api/v1/stream".to_string());
+    } else if up_wire == "grpc" && ws_path_opt.is_none() {
+        ws_path_opt = Some("/undertow.v1.Tunnel/Stream".to_string());
     }
     let mut net_extra = String::new();
-    if up_wire == "ws" {
+    if up_wire == "ws" || up_wire == "grpc" {
         net_extra.push_str(&format!("tls_enable = {}\n", tls_enable));
     } else if tls_enable {
         net_extra.push_str("tls_enable = true\n");
@@ -375,6 +379,7 @@ pub async fn post_issue_cert(
         let mut up_wire = match selected_listener.as_ref().map(|l| l.protocol.as_str()).unwrap_or(scene_norm.as_str()) {
             "quic" => "quic",
             "ws" | "wss" => "ws",
+            "grpc" | "grpcs" => "grpc",
             "http" | "https" => "http",
             _ => "raw",
         };
@@ -382,8 +387,8 @@ pub async fn post_issue_cert(
             Some(v) => if up_wire == "quic" { true } else { v },
             None => selected_listener
                 .as_ref()
-                .map(|l| l.tls_enable || l.protocol == "wss" || l.protocol == "quic")
-                .unwrap_or_else(|| matches!(scene_norm.as_str(), "wss" | "quic" | "https" | "raw_tls")),
+                .map(|l| l.tls_enable || l.protocol == "wss" || l.protocol == "grpcs" || l.protocol == "quic")
+                .unwrap_or_else(|| matches!(scene_norm.as_str(), "wss" | "grpcs" | "quic" | "https" | "raw_tls")),
         };
         let mut domain_opt = req_domain.or_else(|| {
             selected_listener
@@ -412,9 +417,11 @@ pub async fn post_issue_cert(
         };
         if up_wire == "ws" && ws_path_opt.is_none() {
             ws_path_opt = Some("/api/v1/stream".to_string());
+        } else if up_wire == "grpc" && ws_path_opt.is_none() {
+            ws_path_opt = Some("/undertow.v1.Tunnel/Stream".to_string());
         }
         let mut net_extra = String::new();
-        if up_wire == "ws" {
+        if up_wire == "ws" || up_wire == "grpc" {
             net_extra.push_str(&format!("tls_enable = {}\n", tls_enable));
         } else if tls_enable {
             net_extra.push_str("tls_enable = true\n");

@@ -52,15 +52,15 @@ pub struct NodeArgs {
     #[arg(long = "profile")]
     pub profile: Option<String>,
 
-    /// Upstream transport mode: raw, ws, quic or http
+    /// Upstream transport mode: raw, ws, wss, grpc, grpcs, quic or http
     #[arg(long = "up", default_value = "raw")]
     pub up: String,
 
-    /// Downstream transport mode: raw, ws, quic or http
+    /// Downstream transport mode: raw, ws, wss, grpc, grpcs, quic or http
     #[arg(long = "down", default_value = "raw")]
     pub down: String,
 
-    /// WebSocket upgrade URI path when using `ws`
+    /// WebSocket upgrade path or gRPC service path when using `ws`/`wss`/`grpc`/`grpcs`
     #[arg(long = "ws-path")]
     pub ws_path: Option<String>,
 

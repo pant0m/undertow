@@ -530,6 +530,12 @@ async fn online_enrollment_over_wss_works_and_burns_token() {
 }
 
 #[tokio::test]
+async fn online_enrollment_over_grpc_and_grpcs_works_and_burns_token() {
+    run_enroll_case(WireMode::Grpc, false, "grpc").await;
+    run_enroll_case(WireMode::Grpc, true, "grpcs").await;
+}
+
+#[tokio::test]
 async fn webpki_live_public_ca_verification_positive_and_hostname_negative() {
     // 1) Positive: connect to real example.com:443, verify chain against OS WebPKI roots + hostname.
     let tcp = timeout(Duration::from_secs(8), TcpStream::connect("example.com:443"))

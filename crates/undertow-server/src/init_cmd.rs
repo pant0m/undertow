@@ -94,6 +94,8 @@ fn protocol_summary(down: &str, tls_enable: bool) -> &'static str {
         ("raw", true) => "raw + TLS 1.3 (TCP 外层 TLS + V3 证书 + E2E 加密)",
         ("ws", false) => "WebSocket over TCP (RFC 6455 + V3 证书 + E2E 加密)",
         ("ws", true) | ("wss", _) => "WSS (WebSocket over TLS 1.3 + V3 证书 + E2E 加密)",
+        ("grpc", false) => "gRPC over HTTP/2 h2c (RFC 9113 + V3 证书 + E2E 加密)",
+        ("grpc", true) | ("grpcs", _) => "gRPCS (gRPC over HTTP/2 + TLS 1.3 ALPN h2 + V3 证书 + E2E 加密)",
         ("quic", _) => "QUIC over UDP (TLS 1.3 原生多路复用 + V3 证书 + E2E 加密)",
         _ => "custom",
     }
@@ -103,10 +105,10 @@ pub fn run_init(args: &InitCliArgs) -> Result<()> {
     validate_admin_name(&args.admin_name)?;
 
     let down = args.down.trim().to_ascii_lowercase();
-    if !matches!(down.as_str(), "raw" | "ws" | "wss" | "quic") {
-        bail!("unsupported --down {down:?} (choose one of: raw, ws, wss, quic)");
+    if !matches!(down.as_str(), "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic") {
+        bail!("unsupported --down {down:?} (choose one of: raw, ws, wss, grpc, grpcs, quic)");
     }
-    let tls_enable = args.tls_enable || matches!(down.as_str(), "wss" | "quic");
+    let tls_enable = args.tls_enable || matches!(down.as_str(), "wss" | "grpcs" | "quic");
 
     let web_bind: SocketAddr = args
         .web_bind
@@ -208,9 +210,11 @@ enroll_enabled = true\n\n\
 [network]\n\
 # Node data-plane listener. Supported `down` protocols:\n\
 #   \"raw\"  - TCP binary frames (V3 cert + ChaCha20-Poly1305 AEAD + E2E; fastest default)\n\
-#   \"ws\"   - WebSocket over TCP (RFC 6455)\n\
-#   \"wss\"  - WebSocket over TLS 1.3 (ideal behind reverse proxy / CDN / firewall)\n\
-#   \"quic\" - QUIC over UDP (TLS 1.3, low latency & mobile/lossy links)\n\
+#   \"ws\"    - WebSocket over TCP (RFC 6455)\n\
+#   \"wss\"   - WebSocket over TLS 1.3 (ideal behind reverse proxy / CDN / firewall)\n\
+#   \"grpc\"  - HTTP/2 gRPC (h2c, ideal behind Nginx grpc_pass / Caddy)\n\
+#   \"grpcs\" - gRPC over HTTP/2 + TLS 1.3 (ALPN h2, ideal behind Cloudflare / CDN)\n\
+#   \"quic\"  - QUIC over UDP (TLS 1.3, low latency & mobile/lossy links)\n\
 listen = {}\n\
 down = {}\n\
 tls_enable = {}\n\

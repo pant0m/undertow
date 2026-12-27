@@ -161,7 +161,7 @@ async fn run_live_suite(wire: WireMode, tls: bool, tap: bool) -> BTreeSet<u16> {
     ssh_h.close().await;
 
     // 5. SSHTUNNELREQ/RES (18,19) on raw and http non-TLS TCP links.
-    if !tls && wire != WireMode::Ws && wire != WireMode::Quic {
+    if !tls && wire != WireMode::Ws && wire != WireMode::Grpc && wire != WireMode::Quic {
         let target_n = spawn_node(make_node_config(
             NodeMode::Passive {
                 listen_addr: "127.0.0.1:0".to_string(),
@@ -548,4 +548,14 @@ async fn http_tls_all_features_live_server_and_client() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn quic_all_features_live_server_and_client() {
     run_live_suite(WireMode::Quic, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn grpc_plain_all_features_live_server_and_client() {
+    run_live_suite(WireMode::Grpc, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn grpcs_tls_all_features_live_server_and_client() {
+    run_live_suite(WireMode::Grpc, true, false).await;
 }
