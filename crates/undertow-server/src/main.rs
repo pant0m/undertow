@@ -87,6 +87,18 @@ async fn main() -> Result<()> {
     let mut args = CliArgs::parse_from(raw_argv.clone());
     let file_cfg: Option<ServerFileConfig> = match args.config.as_deref() {
         Some(p) => Some(load_server_config_file(p)?),
+        None if args.command.is_none()
+            && !explicit_flags.contains("listen")
+            && !explicit_flags.contains("connect") =>
+        {
+            match undertow_server::init_cmd::discover_default_config()? {
+                Some(p) => {
+                    println!("[*] auto-loaded config: {}", p.display());
+                    Some(load_server_config_file(&p)?)
+                }
+                None => None,
+            }
+        }
         None => None,
     };
     if let Some(fc) = &file_cfg {
@@ -153,7 +165,7 @@ async fn main() -> Result<()> {
             connects: many.to_vec(),
         },
         _ => anyhow::bail!(
-            "specify either -l/--listen <port|ip:port> (without proxy) or one or more -c/--connect <ip:port>"
+            "specify either -l/--listen <port|ip:port> (without proxy), -c/--connect <ip:port>, --config <server.toml>, or run `undertow-server init` first"
         ),
     };
 

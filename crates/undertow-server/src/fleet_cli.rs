@@ -75,6 +75,7 @@ fn open_security_and_fleet(
 
 pub async fn run_offline(sub: &ServerSubcommand, args: &CliArgs) -> Result<()> {
     match sub {
+        ServerSubcommand::Init(a) => crate::init_cmd::run_init(a),
         ServerSubcommand::EnrollToken(a) => {
             let (root, _, _) = resolve_root_and_files(a.id_file.as_deref(), None, args)?;
             let serial = random_token_serial()?;

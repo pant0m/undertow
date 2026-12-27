@@ -20,6 +20,7 @@ pub struct SecuritySection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlSection {
+    pub daemon: Option<bool>,
     pub socket: Option<PathBuf>,
     pub addr: Option<String>,
     pub admin_token_file: Option<PathBuf>,
@@ -102,7 +103,7 @@ pub fn load_server_config_file(path: &Path) -> anyhow::Result<ServerFileConfig> 
         .map_err(anyhow::Error::new)
         .with_context(|| format!("invalid --config file permissions: {}", path.display()))?;
     let raw = std::fs::read_to_string(path)?;
-    let cfg: ServerFileConfig = toml::from_str(&raw)
+    let mut cfg: ServerFileConfig = toml::from_str(&raw)
         .with_context(|| format!("invalid TOML in --config {}", path.display()))?;
     if let Some(tr) = &cfg.transfer {
         if let Some(ss) = &tr.staging_suffix {
@@ -134,10 +135,57 @@ pub fn load_server_config_file(path: &Path) -> anyhow::Result<ServerFileConfig> 
             bail!("network.tls_cert and network.tls_key must be provided together in --config");
         }
     }
+    if let Some(base_dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        cfg.resolve_relative_paths(base_dir);
+    }
     Ok(cfg)
 }
 
+fn resolve_rel(base: &Path, slot: &mut Option<PathBuf>) {
+    if let Some(p) = slot.as_mut() {
+        if p.is_relative() {
+            *p = base.join(&*p);
+        }
+    }
+}
+
 impl ServerFileConfig {
+    fn resolve_relative_paths(&mut self, base: &Path) {
+        if let Some(sec) = self.security.as_mut() {
+            resolve_rel(base, &mut sec.identity_file);
+            resolve_rel(base, &mut sec.secret_file);
+            resolve_rel(base, &mut sec.revocation_file);
+        }
+        if let Some(ctl) = self.control.as_mut() {
+            resolve_rel(base, &mut ctl.socket);
+            resolve_rel(base, &mut ctl.admin_token_file);
+            resolve_rel(base, &mut ctl.operators_file);
+            resolve_rel(base, &mut ctl.web_token_file);
+            resolve_rel(base, &mut ctl.web_tls_cert);
+            resolve_rel(base, &mut ctl.web_tls_key);
+            resolve_rel(base, &mut ctl.web_file_root);
+            resolve_rel(base, &mut ctl.tunnels_state_file);
+        }
+        if let Some(net) = self.network.as_mut() {
+            resolve_rel(base, &mut net.tls_cert);
+            resolve_rel(base, &mut net.tls_key);
+        }
+        if let Some(audit) = self.audit.as_mut() {
+            resolve_rel(base, &mut audit.path);
+        }
+        if let Some(fl) = self.fleet.as_mut() {
+            resolve_rel(base, &mut fl.state_file);
+            resolve_rel(base, &mut fl.snapshot_file);
+            if let Some(list) = fl.rotation_files.as_mut() {
+                for p in list.iter_mut() {
+                    if p.is_relative() {
+                        *p = base.join(&*p);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn toml_secret_file(&self) -> Option<&Path> {
         self.security.as_ref()?.secret_file.as_deref()
     }
@@ -166,6 +214,11 @@ impl ServerFileConfig {
         }
 
         if let Some(ctl) = &self.control {
+            if let Some(v) = ctl.daemon {
+                if !has("daemon") && args.exec.is_empty() {
+                    args.daemon = v;
+                }
+            }
             if let Some(p) = &ctl.socket {
                 if !has("control-socket") {
                     args.control_socket = Some(p.clone());

@@ -254,6 +254,9 @@ pub struct CliArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ServerSubcommand {
+    /// One-command setup: create 0700 data dir, server.id, admin token, operators.toml, and server.toml
+    Init(InitCliArgs),
+
     /// Attach an interactive or batch console to a running resident undertow-server daemon
     Attach(AttachCliArgs),
 
@@ -274,6 +277,46 @@ pub enum ServerSubcommand {
 
     /// Import a root-signed fleet state snapshot into local registry
     FleetImport(FleetImportCliArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InitCliArgs {
+    /// Directory to store generated 0600 keys, operators.toml, and server.toml
+    #[arg(long = "dir", default_value = "undertow-data")]
+    pub dir: PathBuf,
+    /// Node data-plane listen address (port or ip:port)
+    #[arg(short = 'l', long = "listen", default_value = "0.0.0.0:9000")]
+    pub listen: String,
+    /// Node data-plane wire protocol: raw (TCP), ws, wss, or quic (UDP)
+    #[arg(long = "down", default_value = "raw")]
+    pub down: String,
+    /// Enable outer TLS transport (auto-enabled for wss and quic)
+    #[arg(long = "tls-enable", default_value_t = false)]
+    pub tls_enable: bool,
+    /// Web console bind address
+    #[arg(long = "web-bind", default_value = "127.0.0.1:7070")]
+    pub web_bind: String,
+    /// Enable admin-only WebSocket interactive terminal in generated server.toml
+    #[arg(long = "web-exec", default_value_t = false)]
+    pub web_exec: bool,
+    /// Native HTTPS cert chain for web console (pair with --web-tls-key)
+    #[arg(long = "web-tls-cert")]
+    pub web_tls_cert: Option<PathBuf>,
+    /// Native HTTPS private key for web console (pair with --web-tls-cert)
+    #[arg(long = "web-tls-key")]
+    pub web_tls_key: Option<PathBuf>,
+    /// Public HTTPS origin when behind a local reverse proxy (auto-enables web_trusted_proxy)
+    #[arg(long = "web-public-origin")]
+    pub web_public_origin: Option<String>,
+    /// Enable opt-in per-user API-Key dynamic IP allowlist for SOCKS5/Forward entry
+    #[arg(long = "allowlist", default_value_t = false)]
+    pub allowlist: bool,
+    /// Name of the initial admin operator in operators.toml
+    #[arg(long = "admin-name", default_value = "admin")]
+    pub admin_name: String,
+    /// Overwrite existing server.toml / operators.toml (preserves existing server.id)
+    #[arg(long = "force", default_value_t = false)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]

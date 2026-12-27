@@ -8,6 +8,7 @@ pub(crate) mod dispatcher;
 pub mod fleet;
 pub mod fleet_cli;
 pub(crate) mod heartbeat;
+pub mod init_cmd;
 pub(crate) mod link;
 pub mod operators;
 pub mod repl;
