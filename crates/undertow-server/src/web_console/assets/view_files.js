@@ -70,11 +70,11 @@ window.UTViews.files = function (st, h) {
               </div>
             </div>
             <div class="field"><label for="ft-remote">节点保存路径（首次选文件自动填充，手工修改后不再覆盖）</label><input id="ft-remote" class="input mono" value="${esc(st.fileUploadRemote || '')}" placeholder="例如 /tmp/package.tar.gz"></div>
-            <button class="btn primary" data-act="do-upload" ${targetOnline ? '' : 'disabled'}>上传并发送到节点</button>
+            <button class="btn primary${st.fileUploadBusy ? ' is-busy' : ''}" data-act="do-upload" ${(targetOnline && !st.fileUploadBusy) ? '' : 'disabled'}>上传并发送到节点</button>
           ` : `
             <div class="field"><label for="ft-dl-remote">节点文件完整路径</label><input id="ft-dl-remote" class="input mono" value="${esc(st.fileDownloadRemote || '')}" placeholder="例如 /var/log/app.log"></div>
             <p class="xs">文件会先拉取到控制端暂存区，就绪后在右侧点击「保存到本机」。</p>
-            <button class="btn primary" data-act="do-download" ${targetOnline ? '' : 'disabled'}>开始拉取</button>
+            <button class="btn primary${st.fileDownloadBusy ? ' is-busy' : ''}" data-act="do-download" ${(targetOnline && !st.fileDownloadBusy) ? '' : 'disabled'}>开始拉取</button>
           `}
         `}
       </div>

@@ -28,6 +28,7 @@ pub use config::{
 };
 pub use security::StoreDurability;
 pub use services::allowlist::{AllowlistEntryView, AllowlistUserStatsView};
+pub use services::desired_cascades::{CascadeRestoreStatus, DesiredCascadeKind, DesiredCascadeView};
 pub use services::desired_tunnels::{DesiredTunnelKind, DesiredTunnelView, TunnelRestoreStatus};
 pub use services::listeners::{ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView};
 pub use services::proxy_acl::{ProxyAclPolicy, ProxyAclView};

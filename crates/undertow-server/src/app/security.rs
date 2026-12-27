@@ -115,6 +115,7 @@ impl Controller {
             .security
             .revoke_node_detailed(node_uuid, fleet_serial, fleet_pk);
         self.inner.desired_tunnels.purge_node(node_uuid);
+        self.inner.desired_cascades.purge_node(node_uuid);
 
         let (fleet_durability, fleet_err) = match &self.inner.config.fleet_registry {
             Some(f) => match f.record_revocation_detailed(node_uuid, fleet_serial, fleet_pk) {

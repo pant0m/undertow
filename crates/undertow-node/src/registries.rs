@@ -3,7 +3,7 @@
     allow(dead_code)
 )]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -27,6 +27,7 @@ pub(crate) struct PeerRegistry {
     children: RwLock<HashMap<String, ChildPeer>>,
     pending_child_uuids: Mutex<VecDeque<oneshot::Sender<String>>>,
     downstream_listeners: Mutex<Vec<AbortHandle>>,
+    active_listen_addrs: Mutex<HashSet<String>>,
     ssh_tunnel_keepalives: Mutex<HashMap<String, Arc<dyn Send + Sync>>>,
     conn_seq: AtomicU64,
 }
@@ -37,6 +38,7 @@ impl Default for PeerRegistry {
             children: RwLock::new(HashMap::new()),
             pending_child_uuids: Mutex::new(VecDeque::new()),
             downstream_listeners: Mutex::new(Vec::new()),
+            active_listen_addrs: Mutex::new(HashSet::new()),
             ssh_tunnel_keepalives: Mutex::new(HashMap::new()),
             conn_seq: AtomicU64::new(1),
         }
@@ -99,6 +101,22 @@ impl PeerRegistry {
 
     pub fn snapshot(&self) -> Vec<ChildPeer> {
         self.children.read().unwrap().values().cloned().collect()
+    }
+
+    pub fn has_child_addr(&self, peer_addr: &str) -> bool {
+        self.children
+            .read()
+            .unwrap()
+            .values()
+            .any(|p| p.peer_addr == peer_addr)
+    }
+
+    pub fn has_listen_addr(&self, bind_addr: &str) -> bool {
+        self.active_listen_addrs.lock().unwrap().contains(bind_addr)
+    }
+
+    pub fn register_listen_addr(&self, bind_addr: String) {
+        self.active_listen_addrs.lock().unwrap().insert(bind_addr);
     }
 
     pub fn disconnect_child(&self, uuid: &str) -> bool {

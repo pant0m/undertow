@@ -1053,10 +1053,11 @@
                 ${useCovert ? `<option value="2592000" ${ttlVal === '2592000' ? 'selected' : ''}>30 天（离线证书推荐）</option>` : ''}
               </select>
             </div>
-            <details class="details-box" ${m.wsPathDraft && m.wsPathDraft !== defaultPathForMode ? 'open' : ''}>
-              <summary>高级选项（${isGrpcCdn ? 'gRPC 服务路径' : 'WebSocket 路径'}，默认自动匹配 ${esc(cdnWsPath)}）</summary>
+            <details class="details-box" ${(m.wsPathDraft && m.wsPathDraft !== defaultPathForMode) || (m.backupsDraft && m.backupsDraft.trim()) ? 'open' : ''}>
+              <summary>高可用与路径选项（${isGrpcCdn ? 'gRPC 服务路径' : 'WebSocket 路径'} · 备用上级故障转移）</summary>
               <div class="details-body">
                 <div class="field"><label for="ob-wspath">${isGrpcCdn ? 'gRPC 服务路径' : 'WebSocket 路径'}</label><input id="ob-wspath" class="input mono" value="${esc(cdnWsPath)}" placeholder="${defaultPathForMode}"></div>
+                <div class="field"><label for="ob-backups">备用上级地址（选填，主入口失联后自动轮询切换）</label><textarea id="ob-backups" class="textarea mono" rows="2" placeholder="每行或逗号分隔，如 backup1.example.com:443, 1.2.3.4:443">${esc(m.backupsDraft || '')}</textarea><span class="xs">主入口或中间节点离线时，节点自动切向备用入口，身后子网保持连接并原地复活。</span></div>
               </div>
             </details>`;
         } else {
@@ -1095,7 +1096,13 @@
                 <option value="3600" ${ttlVal === '3600' ? 'selected' : ''}>1 小时</option>
                 <option value="86400" ${ttlVal === '86400' ? 'selected' : ''}>24 小时</option>
               </select>
-            </div>`;
+            </div>
+            <details class="details-box" ${m.backupsDraft && m.backupsDraft.trim() ? 'open' : ''}>
+              <summary>高可用选项（备用上级地址，断链自动故障转移）</summary>
+              <div class="details-body">
+                <div class="field"><label for="ob-backups">备用上级地址（选填，逗号或换行分隔）</label><textarea id="ob-backups" class="textarea mono" rows="2" placeholder="例如 backup-relay-a:9000, backup-relay-b:9000">${esc(m.backupsDraft || '')}</textarea><span class="xs">适合多级链路中继/出口节点：主上级失联时自动切换备用中继，身后子网无需人工干预自动复活。</span></div>
+              </div>
+            </details>`;
         }
         foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="ob-issue" ${busyAttr}>生成配置与令牌</button>`;
       } else {
@@ -1329,6 +1336,7 @@
           <div class="field"><label for="cas-pass">SSH 密码（仅本次使用，绝不入日志）</label><input id="cas-pass" class="input" type="password"></div>
         ` : m.mode === 'listen' ? `
           <div class="field"><label for="cas-addr">监听地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.listenAddr || '')}" placeholder="0.0.0.0:9009"></div>
+          ${(m.listenMethod || 0) === 0 ? `<label class="row"><input id="cas-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>节点重启回连后自动恢复此监听（多级自愈）</span></label>` : ''}
           <details class="details-box" ${m.listenMethod === 1 ? 'open' : ''}>
             <summary>高级选项：端口复用模式</summary>
             <div class="details-body">
@@ -1340,7 +1348,8 @@
               </div>
             </div>
           </details>
-        ` : `<div class="field"><label for="cas-addr">被动节点地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.connectAddr || '')}" placeholder="10.0.0.9:9009"></div>`}`;
+        ` : `<div class="field"><label for="cas-addr">被动节点地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.connectAddr || '')}" placeholder="10.0.0.9:9009"></div>
+          <label class="row"><input id="cas-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>节点重启回连后自动重连此下级（多级自愈）</span></label>`}`;
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="cas-submit" ${(!targetOk || m.busy) ? 'disabled' : ''}>${esc(submitVerb)}</button>`;
     } else if (m.type === 'revoke') {
       const ndLabel = nodeHumanLabel(m.nodeId);
@@ -1978,8 +1987,14 @@
     }
     const upBtn = $('[data-act="do-upload"]');
     const dlBtn = $('[data-act="do-download"]');
-    if (upBtn) upBtn.disabled = !targetOnline;
-    if (dlBtn) dlBtn.disabled = !targetOnline;
+    if (upBtn) {
+      upBtn.disabled = !targetOnline || !!st.fileUploadBusy;
+      upBtn.classList.toggle('is-busy', !!st.fileUploadBusy);
+    }
+    if (dlBtn) {
+      dlBtn.disabled = !targetOnline || !!st.fileDownloadBusy;
+      dlBtn.classList.toggle('is-busy', !!st.fileDownloadBusy);
+    }
   }
 
   // Idempotent splitter drag release (#08): safe across main rebuild, blur, narrow resize, pointercancel.
@@ -2333,8 +2348,8 @@
       const ok = isNodeOnline(el.value);
       const upBtn = $('[data-act="do-upload"]');
       const dlBtn = $('[data-act="do-download"]');
-      if (upBtn) upBtn.disabled = !ok;
-      if (dlBtn) dlBtn.disabled = !ok;
+      if (upBtn) upBtn.disabled = !ok || !!st.fileUploadBusy;
+      if (dlBtn) dlBtn.disabled = !ok || !!st.fileDownloadBusy;
       const warnBox = $('#ft-target-warn');
       if (warnBox) warnBox.classList.toggle('is-hidden', ok);
       return;
@@ -2409,6 +2424,12 @@
     }
     if (el.id === 'cas-method' && st.modal.type === 'cascade') {
       st.modal.listenMethod = Number(el.value || 0);
+      if ($('#cas-addr')) st.modal.listenAddr = $('#cas-addr').value;
+      renderModalLayer({ animateBody: false, focusSel: '#cas-method' });
+      return;
+    }
+    if (el.id === 'cas-auto' && st.modal.type === 'cascade') {
+      st.modal.auto = el.checked;
       return;
     }
     if (el.id === 'ob-ttl' && st.modal.type === 'onboard') {
@@ -3109,10 +3130,11 @@
             : ('# 直接访问入口地址：\n' + cleanAddr)
         });
       }
-      else if (k === 'open-cascade') { openModal({ type: 'cascade', nodeId: v, mode: 'listen', listenMethod: 0, listenAddr: '', connectAddr: '', sshAddr: '', sshPort: '', sshUser: '' }); }
+      else if (k === 'open-cascade') { openModal({ type: 'cascade', nodeId: v, mode: 'listen', listenMethod: 0, listenAddr: '', connectAddr: '', sshAddr: '', sshPort: '', sshUser: '', auto: true }); }
       else if (k === 'cas-mode') {
         if (st.modal.mode === v) return;
         captureSegRect('cas-mode');
+        if ($('#cas-auto')) st.modal.auto = $('#cas-auto').checked;
         if (st.modal.mode === 'listen') {
           if ($('#cas-method')) st.modal.listenMethod = Number($('#cas-method').value || 0);
           if ($('#cas-addr')) st.modal.listenAddr = $('#cas-addr').value;
@@ -3146,11 +3168,12 @@
         await withBusy(el, async () => {
           const seq = modalReqSeq;
           const nid = encodeURIComponent(mRef.nodeId);
+          const autoRestore = $('#cas-auto') ? !!$('#cas-auto').checked : (mRef.auto !== false);
           if (mRef.mode === 'listen') {
             const method = Number(($('#cas-method') && $('#cas-method').value) || 0);
-            await apiFetch('/api/v1/nodes/' + nid + '/listen', { method: 'POST', json: { method, addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '' } });
+            await apiFetch('/api/v1/nodes/' + nid + '/listen', { method: 'POST', json: { method, addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '', auto_restore: method === 0 && autoRestore } });
           } else if (mRef.mode === 'connect') {
-            await apiFetch('/api/v1/nodes/' + nid + '/connect', { method: 'POST', json: { addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '' } });
+            await apiFetch('/api/v1/nodes/' + nid + '/connect', { method: 'POST', json: { addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '', auto_restore: autoRestore } });
           } else {
             await apiFetch('/api/v1/nodes/' + nid + '/sshtunnel', { method: 'POST', json: { ssh_addr: $('#cas-ssh').value.trim(), agent_port: $('#cas-port').value.trim(), username: $('#cas-user').value.trim(), password: $('#cas-pass').value } });
           }
@@ -3158,6 +3181,14 @@
           toast('级联指令已执行');
           await refreshAll(seq === modalReqSeq);
         }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
+      }
+      else if (k === 'del-cascade') {
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/desired-cascades/' + encodeURIComponent(v), { method: 'DELETE' });
+          toast('已移除常驻级联规则');
+          await refreshAll(false);
+        });
       }
       else if (k === 'open-add-listener') { openModal({ type: 'add_listener', proto: 'wss', bindDraft: '127.0.0.1:9443', bindUserEdited: false, auto: true }); }
       else if (k === 'ls-scope') {
@@ -3350,6 +3381,7 @@
         if (st.modal.mode === v) return;
         captureSegRect('ob-mode');
         if ($('#ob-ttl')) st.modal.ttl = $('#ob-ttl').value;
+        if ($('#ob-backups')) st.modal.backupsDraft = $('#ob-backups').value;
         if (st.modal.mode === 'cdn') {
           if ($('#ob-addr')) st.modal.cdnAddrDraft = $('#ob-addr').value;
           if ($('#ob-domain')) st.modal.domainDraft = $('#ob-domain').value;
@@ -3437,6 +3469,8 @@
           const seq = modalReqSeq;
           const cdnProtoVal = ['ws', 'wss', 'grpc', 'grpcs'].includes(mRef.cdnProto) ? mRef.cdnProto : 'ws';
           const cdnTls = cdnProtoVal === 'wss' || cdnProtoVal === 'grpcs';
+          const backupsRaw = ($('#ob-backups') && $('#ob-backups').value) || mRef.backupsDraft || '';
+          const backupEndpoints = backupsRaw.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
           let res;
           if (isCdn && wireProfile && pubkeyVal) {
             res = await apiFetch('/api/v1/fleet/issue-cert', {
@@ -3446,6 +3480,7 @@
                 ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 2592000),
                 scopes: ['relay'],
                 connect_addr: addrVal,
+                connect_endpoints: backupEndpoints,
                 scene: cdnProtoVal,
                 tls_enable: cdnTls,
                 domain: domainVal,
@@ -3460,6 +3495,7 @@
                   scene: cdnProtoVal,
                   tls_enable: cdnTls,
                   connect_addr: addrVal,
+                  connect_endpoints: backupEndpoints,
                   domain: domainVal,
                   ws_path: wsPathVal,
                   wire_profile: wireProfile,
@@ -3472,6 +3508,7 @@
                   })(),
                   scene: ($('#ob-scene') && $('#ob-scene').value) || 'raw',
                   connect_addr: addrVal,
+                  connect_endpoints: backupEndpoints,
                   ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
                 };
             res = await apiFetch('/api/v1/fleet/enroll-token', {
@@ -3590,6 +3627,7 @@
       }
       else if (k === 'file-node') { st.fileFilterNode = v; renderFileQueueOnly(); }
       else if (k === 'do-upload') {
+        if (st.fileUploadBusy) return;
         const nid = ($('#ft-node') && $('#ft-node').value) || '';
         const fileIn = $('#ft-file');
         const remEl = $('#ft-remote');
@@ -3604,25 +3642,33 @@
         if (!remote) { shakeEl(remEl); toast('请填写节点保存路径'); return; }
         const chosen = fileIn.files[0];
         const startVer = fileUploadFormVer;
-        await withBusy(el, async () => {
-          const fd = new FormData();
-          fd.append('remote_path', remote);
-          fd.append('file', chosen);
-          await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/files/upload', { method: 'POST', body: fd });
-          // #06: Only clear file input & remote path if form version hasn't changed while uploading!
-          if (fileUploadFormVer === startVer) {
-            const curIn = $('#ft-file');
-            if (curIn) curIn.value = '';
-            st.fileUploadRemote = '';
-            st.fileUploadAuto = false;
-            const curRem = $('#ft-remote');
-            if (curRem) curRem.value = '';
-          }
-          toast('已加入上传队列');
-          await refreshAll(false);
-        });
+        st.fileUploadBusy = true;
+        syncFileTargetSelectInPlace();
+        try {
+          await withBusy(el, async () => {
+            const fd = new FormData();
+            fd.append('remote_path', remote);
+            fd.append('file', chosen);
+            await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/files/upload', { method: 'POST', body: fd });
+            // #06: Only clear file input & remote path if form version hasn't changed while uploading!
+            if (fileUploadFormVer === startVer) {
+              const curIn = $('#ft-file');
+              if (curIn) curIn.value = '';
+              st.fileUploadRemote = '';
+              st.fileUploadAuto = false;
+              const curRem = $('#ft-remote');
+              if (curRem) curRem.value = '';
+            }
+            toast('已加入上传队列');
+            await refreshAll(false);
+          });
+        } finally {
+          st.fileUploadBusy = false;
+          syncFileTargetSelectInPlace();
+        }
       }
       else if (k === 'do-download') {
+        if (st.fileDownloadBusy) return;
         const nid = ($('#ft-node') && $('#ft-node').value) || '';
         const remEl = $('#ft-dl-remote');
         const remote = remEl.value.trim();
@@ -3634,16 +3680,23 @@
         }
         if (!remote) { shakeEl(remEl); toast('请填写节点上的文件完整路径'); return; }
         const startVer = fileDownloadFormVer;
-        await withBusy(el, async () => {
-          await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/files/download', { method: 'POST', json: { remote_path: remote } });
-          if (fileDownloadFormVer === startVer) {
-            st.fileDownloadRemote = '';
-            const curRem = $('#ft-dl-remote');
-            if (curRem) curRem.value = '';
-          }
-          toast('开始从节点拉取文件');
-          await refreshAll(false);
-        });
+        st.fileDownloadBusy = true;
+        syncFileTargetSelectInPlace();
+        try {
+          await withBusy(el, async () => {
+            await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/files/download', { method: 'POST', json: { remote_path: remote } });
+            if (fileDownloadFormVer === startVer) {
+              st.fileDownloadRemote = '';
+              const curRem = $('#ft-dl-remote');
+              if (curRem) curRem.value = '';
+            }
+            toast('开始从节点拉取文件');
+            await refreshAll(false);
+          });
+        } finally {
+          st.fileDownloadBusy = false;
+          syncFileTargetSelectInPlace();
+        }
       }
       else if (k === 'cancel-job') {
         await withBusy(el, async () => {

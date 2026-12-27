@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::app::fleet_api::FleetSummary;
 use crate::audit::AuditHealth;
 use crate::operators::OperatorRole;
+use crate::services::desired_cascades::DesiredCascadeView;
 use crate::services::desired_tunnels::DesiredTunnelView;
 use crate::services::listeners::{ActiveDialView, ServerListenerView};
 use crate::services::proxy_acl::ProxyAclView;
@@ -150,6 +151,9 @@ pub struct SnapshotView {
     pub forward_count: usize,
     pub backward_count: usize,
     pub desired_tunnels: Vec<DesiredTunnelView>,
+    pub desired_cascades: Vec<DesiredCascadeView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cascades_load_error: Option<String>,
     pub listeners_count: usize,
     pub active_dials_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]

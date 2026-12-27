@@ -27,10 +27,17 @@ pub async fn spawn_passive_listener(ctx: &Arc<NodeContext>, addr: &str, record: 
         Ok((normal, _)) => normal,
         Err(_) => return false,
     };
+    if ctx.peers.has_listen_addr(&bind_addr) {
+        if record {
+            crate::lifecycle_state::record_listener_opened(ctx, &bind_addr);
+        }
+        return true;
+    }
     let listener = match ctx.config.downstream.bind_listener(&bind_addr, false).await {
         Ok(l) => l,
         Err(_) => return false,
     };
+    ctx.peers.register_listen_addr(bind_addr.clone());
     if record {
         crate::lifecycle_state::record_listener_opened(ctx, &bind_addr);
     }
@@ -198,6 +205,12 @@ fn spawn_child_accept_loop(
 
 pub fn handle_connect_start(ctx: Arc<NodeContext>, addr: String) {
     tokio::spawn(async move {
+        if ctx.peers.has_child_addr(&addr) {
+            let _ = ctx
+                .send_to_controller(&Message::ConnectDone { ok: 1 })
+                .await;
+            return;
+        }
         let dial_cfg = ctx.config.downstream.clone();
         let result = tokio::time::timeout(Duration::from_secs(25), async {
             let (reader, tx, wt) = dial_cfg.connect(&addr, CHILDFAKE_UUID, None).await?;

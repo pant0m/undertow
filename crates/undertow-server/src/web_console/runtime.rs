@@ -94,6 +94,10 @@ pub fn build_router(state: SharedWebState) -> Router {
             "/api/v1/nodes/{id}/sshtunnel",
             post(api_cascade::post_sshtunnel),
         )
+        .route(
+            "/api/v1/desired-cascades/{rule_id}",
+            delete(api_cascade::delete_desired_cascade),
+        )
         // V4 Fleet Onboarding, Certs, Restore Grants, Snapshots & One-Time Delivery
         .route(
             "/api/v1/fleet/enroll-token",

@@ -271,6 +271,16 @@ window.UTViews.topologyDrawer = function (st, h) {
   const nTunnels = (st.tunnels || []).filter((t) => t.node_id === sel.id);
   const exSocks = nTunnels.find((t) => t.kind === 'socks');
   const nJobs = (st.jobs || []).filter((j) => j.node_id === sel.id);
+  const nCascades = ((snap && snap.desired_cascades) || []).filter((c) => c.node_uuid === sel.id);
+  const cascadeStatusLabel = (rs) => {
+    const s = (rs && rs.state) || 'active';
+    if (s === 'restored') return ['已自动恢复', 'ok'];
+    if (s === 'restoring') return ['恢复中', 'blue'];
+    if (s === 'waiting_node') return ['待回连', 'warn'];
+    if (s === 'superseded') return ['已由他路接管', ''];
+    if (s === 'failed') return ['恢复失败', 'red'];
+    return ['常驻自愈', 'ok'];
+  };
   return `<aside class="card">
     <div class="drawer-sec">
       <div class="bar">
@@ -316,6 +326,24 @@ window.UTViews.topologyDrawer = function (st, h) {
       <div class="bar"><span class="sub">代理与映射 <b>${nTunnels.length}</b> 条</span><button class="btn link sm" data-act="jump-maps:${esc(sel.id)}">${canManage ? '管理 →' : '查看 →'}</button></div>
       <div class="bar"><span class="sub">文件任务 <b>${nJobs.length}</b> 个</span><button class="btn link sm" data-act="jump-files:${esc(sel.id)}">查看 →</button></div>
     </div>
+
+    ${nCascades.length ? `<div class="drawer-sec">
+      <h3>常驻级联自愈（重启自动重放）</h3>
+      <div class="stack">
+        ${nCascades.map((c) => {
+          const [stLabel, stCls] = cascadeStatusLabel(c.restore_status);
+          const armKey = 'del-cascade:' + c.id;
+          return `<div class="bar">
+            <div>
+              <span class="tag blue">${c.kind === 'listen' ? '监听下级' : '主动连入'}</span>
+              <span class="mono xs">${esc(c.addr)}</span>
+              <span class="tag ${stCls}">${esc(stLabel)}</span>
+            </div>
+            ${canManage ? `<button class="btn danger-outline sm ${st.armedAct === armKey ? 'armed' : ''}" data-act="${esc(armKey)}" data-label="移除" data-armed-label="确认移除">${st.armedAct === armKey ? '确认移除' : '移除'}</button>` : ''}
+          </div>`;
+        }).join('')}
+      </div>
+    </div>` : ''}
 
     <div class="drawer-sec">
       <h3>设备身份与链路</h3>

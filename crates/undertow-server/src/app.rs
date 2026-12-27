@@ -17,6 +17,7 @@ use crate::security::NodeSecurityRegistry;
 use crate::services::allowlist::ProxyAllowlistRegistry;
 use crate::services::backward::BackwardRegistry;
 use crate::services::common::{AckKind, AckRegistry, FinTracker};
+use crate::services::desired_cascades::DesiredCascadeRegistry;
 use crate::services::desired_tunnels::DesiredTunnelRegistry;
 use crate::services::file::{self, ServerFileRegistry};
 use crate::services::forward::ForwardRegistry;
@@ -56,6 +57,7 @@ pub(crate) struct ControllerInner {
     pub(crate) forwards: ForwardRegistry,
     pub(crate) backwards: BackwardRegistry,
     pub(crate) desired_tunnels: DesiredTunnelRegistry,
+    pub(crate) desired_cascades: DesiredCascadeRegistry,
     pub(crate) allowlist: Arc<ProxyAllowlistRegistry>,
     pub(crate) proxy_acl: ProxyAclRegistry,
     pub(crate) listeners: ServerListenerRegistry,
@@ -426,11 +428,14 @@ impl Controller {
             .or_else(|| sibling_state("tunnels_state.json"));
         let acl_state_path = sibling_state("proxy_acl.json");
         let listeners_state_path = sibling_state("listeners_state.json");
+        let cascades_state_path = sibling_state("cascades_state.json");
         let desired_tunnels = DesiredTunnelRegistry::open(
             security.server_identity(),
             tunnels_state_path,
             config.auto_restore_tunnels,
         )?;
+        let desired_cascades =
+            DesiredCascadeRegistry::open(cascades_state_path, config.auto_restore_tunnels);
         let allowlist = Arc::new(ProxyAllowlistRegistry::new(config.proxy_require_allowlist));
         let proxy_acl = ProxyAclRegistry::open(acl_state_path);
         let listeners = ServerListenerRegistry::open(listeners_state_path);
@@ -469,6 +474,7 @@ impl Controller {
             forwards: ForwardRegistry::default(),
             backwards: BackwardRegistry::default(),
             desired_tunnels,
+            desired_cascades,
             allowlist,
             proxy_acl,
             listeners,
@@ -571,73 +577,6 @@ impl Controller {
                 .map_err(|_| anyhow::anyhow!("timed out waiting for topology condition"))?
                 .map_err(|_| anyhow::anyhow!("controller stopped while waiting for topology"))?;
         }
-    }
-
-    pub async fn listen(&self, node_uuid: &str, method: u16, addr: &str) -> anyhow::Result<()> {
-        let final_addr = if method == 0 {
-            parse_listen_addr(addr)
-                .map_err(|_| anyhow::anyhow!("invalid listen address {addr}"))?
-                .0
-        } else {
-            String::new()
-        };
-        let ticket = self.inner.acks.register(AckKind::Listen, node_uuid);
-        if let Err(e) = self
-            .inner
-            .send_to_node(
-                node_uuid,
-                &Message::ListenReq {
-                    method,
-                    addr: final_addr,
-                },
-            )
-            .await
-        {
-            self.inner
-                .acks
-                .cancel_ticket(AckKind::Listen, node_uuid, ticket);
-            return Err(e);
-        }
-        let ok = self
-            .inner
-            .acks
-            .await_ack(AckKind::Listen, node_uuid, ticket, Duration::from_secs(15))
-            .await;
-        if !ok {
-            if method == 0 {
-                anyhow::bail!("Node cannot listen on {addr}");
-            } else {
-                anyhow::bail!(
-                    "Node cannot reusing port; node was not started with matching --rehost/--report"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn connect_node(&self, node_uuid: &str, addr: &str) -> anyhow::Result<()> {
-        let (normal, _) = parse_listen_addr(addr)
-            .map_err(|_| anyhow::anyhow!("invalid target node address {addr}"))?;
-        let ticket = self.inner.acks.register(AckKind::Connect, node_uuid);
-        if let Err(e) = self
-            .inner
-            .send_to_node(node_uuid, &Message::ConnectStart { addr: normal })
-            .await
-        {
-            self.inner
-                .acks
-                .cancel_ticket(AckKind::Connect, node_uuid, ticket);
-            return Err(e);
-        }
-        let ok = self
-            .inner
-            .acks
-            .await_ack(AckKind::Connect, node_uuid, ticket, Duration::from_secs(35))
-            .await;
-        if !ok {
-            anyhow::bail!("Cannot connect to node {addr}");
-        }
-        Ok(())
     }
 
     pub async fn upload(

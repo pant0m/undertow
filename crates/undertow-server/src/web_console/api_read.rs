@@ -42,6 +42,8 @@ pub async fn get_snapshot(
     let forward_count = st.controller.all_forward_services().len();
     let backward_count = st.controller.all_backward_services().len();
     let desired_tunnels = st.controller.desired_tunnels();
+    let all_desired_cascades = st.controller.desired_cascades();
+    let cascades_load_error = st.controller.cascades_load_error();
     let all_listeners = st.controller.list_listeners();
     let all_dials = st.controller.list_active_dials();
     let listeners_count = all_listeners.len();
@@ -50,13 +52,13 @@ pub async fn get_snapshot(
     let mut proxy_acl = st.controller.proxy_acl_view();
     // P1-05: redact detailed listener targets, fleet.listen_addr & custom ACL rule lists for read-only viewer/shared accounts.
     let is_viewer_only = p.is_shared || p.role == OperatorRole::Viewer;
-    let (listeners, active_dials) = if is_viewer_only {
+    let (listeners, active_dials, desired_cascades) = if is_viewer_only {
         fleet.listen_addr = None;
         proxy_acl.allow_rules.clear();
         proxy_acl.deny_rules.clear();
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     } else {
-        (all_listeners, all_dials)
+        (all_listeners, all_dials, all_desired_cascades)
     };
     let audit_health = st.controller.audit_health();
 
@@ -71,6 +73,8 @@ pub async fn get_snapshot(
         forward_count,
         backward_count,
         desired_tunnels,
+        desired_cascades,
+        cascades_load_error,
         listeners_count,
         active_dials_count,
         listeners_load_error,

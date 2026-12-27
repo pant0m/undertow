@@ -2,6 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::config::{BackwardServiceInfo, ForwardServiceInfo, NodeStatusReport, SocksServiceInfo};
 use crate::services::allowlist::{AllowlistEntryView, AllowlistUserStatsView};
+use crate::services::desired_cascades::{self, DesiredCascadeKind, DesiredCascadeView};
 use crate::services::desired_tunnels::DesiredTunnelView;
 use crate::services::listeners::{ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView};
 use crate::services::proxy_acl::{ProxyAclPolicy, ProxyAclView};
@@ -386,6 +387,93 @@ impl Controller {
 
     pub fn listeners_load_error(&self) -> Option<String> {
         self.inner.listeners.load_error()
+    }
+
+    pub async fn listen(&self, node_uuid: &str, method: u16, addr: &str) -> anyhow::Result<()> {
+        self.listen_with_auto(node_uuid, method, addr, false)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn listen_with_auto(
+        &self,
+        node_uuid: &str,
+        method: u16,
+        addr: &str,
+        auto_restore: bool,
+    ) -> anyhow::Result<Option<String>> {
+        let final_addr =
+            desired_cascades::send_listen_to_node(&self.inner, node_uuid, method, addr).await?;
+        let rule_id = if auto_restore && method == 0 && !final_addr.is_empty() {
+            let id = self.inner.desired_cascades.record_rule(
+                node_uuid,
+                DesiredCascadeKind::Listen,
+                &final_addr,
+                true,
+                None,
+            )?;
+            self.inner.bump_epoch();
+            Some(id)
+        } else {
+            None
+        };
+        Ok(rule_id)
+    }
+
+    pub async fn connect_node(&self, node_uuid: &str, addr: &str) -> anyhow::Result<()> {
+        self.connect_node_with_auto(node_uuid, addr, false)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn connect_node_with_auto(
+        &self,
+        node_uuid: &str,
+        addr: &str,
+        auto_restore: bool,
+    ) -> anyhow::Result<Option<String>> {
+        let normal = desired_cascades::send_connect_to_node(&self.inner, node_uuid, addr).await?;
+        let matched_child = self
+            .inner
+            .topology_snapshot()
+            .iter_nodes()
+            .find(|n| n.parent_uuid == node_uuid && n.current_ip == normal)
+            .map(|n| n.uuid.clone());
+        if let Some(ref cu) = matched_child {
+            self.inner
+                .desired_cascades
+                .note_child_attached(node_uuid, cu, &normal);
+        }
+        let rule_id = if auto_restore {
+            let id = self.inner.desired_cascades.record_rule(
+                node_uuid,
+                DesiredCascadeKind::Connect,
+                &normal,
+                true,
+                matched_child,
+            )?;
+            self.inner.bump_epoch();
+            Some(id)
+        } else {
+            None
+        };
+        Ok(rule_id)
+    }
+
+    pub fn desired_cascades(&self) -> Vec<DesiredCascadeView> {
+        self.inner.desired_cascades.list_views()
+    }
+
+    pub fn remove_desired_cascade(&self, rule_id: &str) -> anyhow::Result<bool> {
+        let removed = self.inner.desired_cascades.remove_rule(rule_id)?;
+        if removed {
+            self.inner.bump_epoch();
+        }
+        Ok(removed)
+    }
+
+    pub fn cascades_load_error(&self) -> Option<String> {
+        self.inner.desired_cascades.load_error()
     }
 
     pub fn subscribe_epoch(&self) -> tokio::sync::watch::Receiver<u64> {

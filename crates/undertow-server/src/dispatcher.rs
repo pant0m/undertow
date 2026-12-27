@@ -105,7 +105,8 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
                     uuid: sender.clone(),
                 });
             }
-            crate::services::desired_tunnels::maybe_restore_for_node(inner.clone(), sender);
+            crate::services::desired_tunnels::maybe_restore_for_node(inner.clone(), sender.clone());
+            crate::services::desired_cascades::maybe_restore_for_node(inner.clone(), sender);
         }
         Message::ChildUuidReq { parent_uuid, ip } => {
             if inner.config.require_cert || !inner.config.allow_legacy_psk {
@@ -296,6 +297,9 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
             }
             let is_root = parent_uuid == CONTROLLER_UUID;
             let id_opt = inner.reonline_node(&uuid, &ip, &parent_uuid, is_root);
+            inner
+                .desired_cascades
+                .note_child_attached(&parent_uuid, &uuid, &ip);
             inner.rtt.record_reconnect(&uuid);
             inner.bump_epoch();
             if let Some(id_num) = id_opt {

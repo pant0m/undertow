@@ -47,6 +47,8 @@ pub struct EnrollTokenReq {
     #[serde(default)]
     pub connect_addr: String,
     #[serde(default)]
+    pub connect_endpoints: Vec<String>,
+    #[serde(default)]
     pub listener_id: Option<String>,
     #[serde(default)]
     pub tls_enable: Option<bool>,
@@ -117,6 +119,36 @@ fn validate_optional_ws_path(raw: Option<&str>) -> Result<Option<String>, ApiErr
     Ok(Some(s.to_string()))
 }
 
+fn validate_connect_endpoints(
+    raw_list: &[String],
+    primary: &str,
+) -> Result<Vec<String>, ApiError> {
+    let mut out = Vec::new();
+    for item in raw_list {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if s.len() > 255
+            || !s.contains(':')
+            || s.bytes()
+                .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'"' | b'\''))
+            || undertow_core::parse_listen_addr(s).is_err()
+        {
+            return Err(ApiError::bad_request(format!(
+                "备用上级地址格式无效（{s}），请填写 host:port，每行或逗号分隔。"
+            )));
+        }
+        if s != primary && !out.iter().any(|x| x == s) {
+            if out.len() >= 8 {
+                return Err(ApiError::bad_request("备用上级地址最多配置 8 个。"));
+            }
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct IssueCertReq {
     pub node_pubkey: String,
@@ -125,6 +157,8 @@ pub struct IssueCertReq {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub connect_addr: Option<String>,
+    #[serde(default)]
+    pub connect_endpoints: Vec<String>,
     #[serde(default)]
     pub scene: Option<String>,
     #[serde(default)]
@@ -286,6 +320,11 @@ pub async fn post_issue_enroll_token(
     } else {
         default_addr.unwrap_or_else(|| "<SERVER_HOST:PORT>".to_string())
     };
+    let backup_endpoints = validate_connect_endpoints(&req.connect_endpoints, &connect_target)?;
+    if !backup_endpoints.is_empty() {
+        let quoted: Vec<String> = backup_endpoints.iter().map(|e| format!("{e:?}")).collect();
+        net_extra.push_str(&format!("connect_endpoints = [{}]\n", quoted.join(", ")));
+    }
     // P0-13: `enroll_token_file` belongs under `[fleet]` (strict `NodeFileConfig` schema).
     // Locked A4: generated node.toml defaults to automatic reconnect (3s base, 30s backoff max).
     let node_toml = format!(
@@ -431,6 +470,11 @@ pub async fn post_issue_cert(
         }
         if let Some(d) = domain_opt {
             net_extra.push_str(&format!("domain = {:?}\n", d));
+        }
+        let backup_endpoints = validate_connect_endpoints(&req.connect_endpoints, raw_conn)?;
+        if !backup_endpoints.is_empty() {
+            let quoted: Vec<String> = backup_endpoints.iter().map(|e| format!("{e:?}")).collect();
+            net_extra.push_str(&format!("connect_endpoints = [{}]\n", quoted.join(", ")));
         }
         cfg_toml_opt = Some((raw_conn.to_string(), format!("{up_wire}\n{net_extra}|{profile_toml_block}")));
     }

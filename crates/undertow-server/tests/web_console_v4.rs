@@ -701,6 +701,76 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     .await;
     assert_eq!(st_del_grpc, 200);
 
+    // 4e) Multi-upstream failover `connect_endpoints` + server-managed `desired_cascades` API
+    let (st_bak, _, bak_body) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/enroll-token",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"ttl_secs":300,"scene":"raw","connect_addr":"10.0.0.1:9000","connect_endpoints":["10.0.0.2:9000","backup.example.com:9000"]}"#,
+    )
+    .await;
+    assert_eq!(st_bak, 201, "connect_endpoints enroll-token failed: {bak_body}");
+    let bak_v: Value = serde_json::from_str(&bak_body).unwrap();
+    let bak_cfg_dlv = bak_v["config_delivery_id"].as_str().unwrap();
+    let (st_bak_cfg, _, bak_cfg_txt) = http_req(
+        port,
+        "GET",
+        &format!("/api/v1/deliveries/{bak_cfg_dlv}"),
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_bak_cfg, 200);
+    assert!(bak_cfg_txt.contains("connect_endpoints = [\"10.0.0.2:9000\", \"backup.example.com:9000\"]"), "{bak_cfg_txt}");
+    let parsed_bak: undertow_node::config_file::NodeFileConfig =
+        toml::from_str(&bak_cfg_txt).expect("generated connect_endpoints node.toml must parse");
+    assert_eq!(
+        parsed_bak.network.as_ref().and_then(|n| n.connect_endpoints.as_ref()).map(|v| v.len()),
+        Some(2)
+    );
+
+    let (st_bad_bak, _, _) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/enroll-token",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"ttl_secs":300,"scene":"raw","connect_addr":"10.0.0.1:9000","connect_endpoints":["443"]}"#,
+    )
+    .await;
+    assert_eq!(st_bad_bak, 400, "bare port without host must be rejected with 400");
+
+    let cas_port = free_port();
+    let (st_cas_l, _, cas_l_body) = http_req(
+        port,
+        "POST",
+        &format!("/api/v1/nodes/{node_uuid}/listen"),
+        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        format!(r#"{{"method":0,"addr":"127.0.0.1:{cas_port}","auto_restore":true}}"#).as_bytes(),
+    )
+    .await;
+    assert_eq!(st_cas_l, 200, "cascade listen with auto_restore failed: {cas_l_body}");
+    let cas_v: Value = serde_json::from_str(&cas_l_body).unwrap();
+    let cas_rule_id = cas_v["rule_id"].as_str().expect("rule_id returned");
+
+    // Viewer snapshot must redact desired_cascades; operator/admin sees it.
+    let (_, _, vsnap_cas) = http_req(port, "GET", "/api/v1/snapshot", &[("Cookie", &view_ck)], &[]).await;
+    let vsnap_v: Value = serde_json::from_str(&vsnap_cas).unwrap();
+    assert_eq!(vsnap_v["desired_cascades"].as_array().unwrap().len(), 0);
+    let (_, _, asnap_cas) = http_req(port, "GET", "/api/v1/snapshot", &[("Cookie", &admin_ck)], &[]).await;
+    let asnap_v: Value = serde_json::from_str(&asnap_cas).unwrap();
+    assert!(asnap_v["desired_cascades"].as_array().unwrap().iter().any(|c| c["id"].as_str() == Some(cas_rule_id)));
+
+    let (st_del_cas, _, _) = http_req(
+        port,
+        "DELETE",
+        &format!("/api/v1/desired-cascades/{cas_rule_id}"),
+        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_del_cas, 200);
+
     // 5) Role-scoped audit visibility: viewer summary_only, operator self, admin global.
     let (st, _, av) = http_req(port, "GET", "/api/v1/audit", &[("Cookie", &view_ck)], &[]).await;
     assert_eq!(st, 200);
