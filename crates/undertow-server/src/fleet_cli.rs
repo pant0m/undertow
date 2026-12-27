@@ -153,6 +153,10 @@ pub async fn run_offline(sub: &ServerSubcommand, args: &CliArgs) -> Result<()> {
             );
             Ok(())
         }
+        ServerSubcommand::OperatorToken(a) => {
+            crate::operators::generate_operator_token_cli(&a.name, &a.role, &a.out)?;
+            Ok(())
+        }
         ServerSubcommand::Attach(_) => bail!("internal: attach routed to offline handler"),
     }
 }

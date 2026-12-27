@@ -43,6 +43,11 @@ impl std::fmt::Debug for ControlEndpointConfig {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct ControlServerOptions {
+    pub operators: Option<crate::operators::OperatorRegistry>,
+}
+
 pub struct ControlServer {
     unix_socket: Option<PathBuf>,
     tcp_local_addr: Option<SocketAddr>,
@@ -52,6 +57,14 @@ pub struct ControlServer {
 
 impl ControlServer {
     pub async fn start(controller: Controller, cfg: ControlEndpointConfig) -> Result<Self> {
+        Self::start_with_options(controller, cfg, ControlServerOptions::default()).await
+    }
+
+    pub async fn start_with_options(
+        controller: Controller,
+        cfg: ControlEndpointConfig,
+        options: ControlServerOptions,
+    ) -> Result<Self> {
         #[cfg(not(unix))]
         if cfg.unix_socket.is_some() {
             bail!("Unix domain control sockets are only supported on Unix platforms; use --control-addr <ip:port>");
@@ -71,6 +84,7 @@ impl ControlServer {
             bound_unix = Some(sock_path.clone());
             let ctrl_c = controller.clone();
             let mut rx_stop = stop_rx.clone();
+            let ops_uds = options.operators.clone();
             tasks.push(tokio::spawn(async move {
                 loop {
                     let accepted = tokio::select! {
@@ -82,8 +96,9 @@ impl ControlServer {
                         Ok((stream, _)) => {
                             let c = ctrl_c.clone();
                             let s_rx = rx_stop.clone();
+                            let o_uds = ops_uds.clone();
                             tokio::spawn(async move {
-                                serve_control_stream(c, Box::new(stream), s_rx).await;
+                                serve_control_stream(c, Box::new(stream), s_rx, o_uds, false).await;
                             });
                         }
                         Err(e) => {
@@ -118,6 +133,7 @@ impl ControlServer {
             let ctrl_c = controller.clone();
             let conn_sem = Arc::new(Semaphore::new(64));
             let mut rx_stop = stop_rx.clone();
+            let ops_tcp = options.operators.clone();
             tasks.push(tokio::spawn(async move {
                 loop {
                     let accepted = tokio::select! {
@@ -134,6 +150,7 @@ impl ControlServer {
                             let c = ctrl_c.clone();
                             let token = admin_token.clone();
                             let s_rx = rx_stop.clone();
+                            let o_tcp = ops_tcp.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 match passive_preauth(&mut tcp, &token).await {
@@ -150,7 +167,8 @@ impl ControlServer {
                                             outcome.sealer,
                                             outcome.opener,
                                         );
-                                        serve_control_stream(c, Box::new(stream), s_rx).await;
+                                        let req_login = o_tcp.is_some();
+                                        serve_control_stream(c, Box::new(stream), s_rx, o_tcp, req_login).await;
                                     }
                                     Err(e) => {
                                         c.audit_event(
@@ -296,6 +314,8 @@ async fn serve_control_stream(
     controller: Controller,
     stream: BoxStream,
     mut server_stop_rx: watch::Receiver<bool>,
+    operators: Option<crate::operators::OperatorRegistry>,
+    require_login: bool,
 ) {
     let (mut rd, wr) = tokio::io::split(stream);
     let wr = Arc::new(AsyncMutex::new(wr));
@@ -308,6 +328,14 @@ async fn serve_control_stream(
     let (prompt_tx, mut prompt_rx) = mpsc::channel::<PromptRequest>(16);
     let mut session = ReplSession::new(controller.clone());
     session.set_attached_mode(true);
+    session.set_operator_registry(operators);
+    session.set_require_operator_login(require_login);
+    if !require_login {
+        session.set_operator(crate::operators::OperatorIdentity {
+            name: "uds-owner".to_string(),
+            role: crate::operators::OperatorRole::Admin,
+        });
+    }
     session.set_color(color);
     session.set_prompt_channel(prompt_tx);
 

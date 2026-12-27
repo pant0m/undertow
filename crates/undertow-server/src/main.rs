@@ -106,17 +106,23 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .and_then(ServerFileConfig::toml_admin_token_file),
         )?;
+        let raw_exec = if sub.exec.is_empty() {
+            args.exec
+        } else {
+            sub.exec
+        };
+        let final_exec = undertow_server::operators::attach_exec_with_login(
+            raw_exec,
+            sub.operator_token_file.as_deref(),
+            sub.json,
+        )?;
         let opts = AttachClientOptions {
             unix_socket: sub.control_socket.or(args.control_socket),
             tcp_addr: sub.control_addr.or(args.control_addr),
             secret: sub.secret.unwrap_or(args.secret),
             admin_token,
             json: sub.json,
-            exec: if sub.exec.is_empty() {
-                args.exec
-            } else {
-                sub.exec
-            },
+            exec: final_exec,
             continue_on_error: sub.continue_on_error || args.continue_on_error,
             strict: sub.strict || args.strict,
         };
@@ -217,6 +223,28 @@ async fn main() -> Result<()> {
         let _ = std::io::stdout().flush();
     }
 
+    let operator_registry = match args.operators_file.as_deref() {
+        Some(p) => Some(
+            undertow_server::operators::OperatorRegistry::from_file(p)
+                .map_err(|e| anyhow::anyhow!("invalid --operators-file: {e:#}"))?,
+        ),
+        None => None,
+    };
+
+    let web_token_file = undertow_server::web_console::default_web_token_file(
+        args.web_token_file.as_deref(),
+        args.id_file.as_deref(),
+        args.control_socket.as_deref(),
+    );
+    let _web_console_handle = undertow_server::web_console::spawn_web_console_from_options(
+        controller.clone(),
+        args.web_console || explicit_flags.contains("web-bind"),
+        &args.web_bind,
+        web_token_file,
+        args.web_allow_nonloopback,
+    )
+    .await?;
+
     let control_server =
         if args.daemon || args.control_socket.is_some() || args.control_addr.is_some() {
             let mut ctrl_cfg = ControlEndpointConfig {
@@ -237,7 +265,15 @@ async fn main() -> Result<()> {
                         Some(undertow_server::control::DEFAULT_TCP_CONTROL_ADDR.to_string());
                 }
             }
-            let srv = match ControlServer::start(controller.clone(), ctrl_cfg).await {
+            let srv = match ControlServer::start_with_options(
+                controller.clone(),
+                ctrl_cfg,
+                undertow_server::control::ControlServerOptions {
+                    operators: operator_registry.clone(),
+                },
+            )
+            .await
+            {
                 Ok(s) => s,
                 Err(e) => {
                     controller.shutdown();

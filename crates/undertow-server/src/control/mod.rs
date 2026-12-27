@@ -7,7 +7,7 @@ pub mod server;
 use std::path::PathBuf;
 
 pub use client::{run_attach_client, AttachClientOptions};
-pub use server::{ControlEndpointConfig, ControlServer};
+pub use server::{ControlEndpointConfig, ControlServer, ControlServerOptions};
 
 /// Resolves the default user-scoped Unix domain socket path for `--daemon` / `attach`.
 ///

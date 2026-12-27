@@ -27,6 +27,7 @@ pub enum AuditAction {
     FleetTokenIssued,
     FleetIdentityRotated,
     FleetSnapshotExported,
+    OperatorCommand,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

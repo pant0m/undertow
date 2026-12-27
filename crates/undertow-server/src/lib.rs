@@ -9,6 +9,7 @@ pub mod fleet;
 pub mod fleet_cli;
 pub(crate) mod heartbeat;
 pub(crate) mod link;
+pub mod operators;
 pub mod repl;
 mod revocation;
 pub(crate) mod roots;
@@ -24,3 +25,5 @@ pub use config::{
 pub use services::session::{InteractiveSessionHandle, SessionEvent, SessionKind};
 
 pub use undertow_core::{FileProgress, ProgressCallback};
+
+pub mod web_console;

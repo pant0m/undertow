@@ -2,6 +2,7 @@ mod commands;
 mod completer;
 mod fleet_security;
 mod format;
+mod rbac;
 mod security;
 mod tokenizer;
 
@@ -121,6 +122,9 @@ pub struct ReplSession {
     prompt_tx: Option<mpsc::Sender<PromptRequest>>,
     pending_lines: Vec<String>,
     active_session: Option<ActiveReplSession>,
+    pub(super) operators: Option<crate::operators::OperatorRegistry>,
+    pub(super) operator: Option<crate::operators::OperatorIdentity>,
+    pub(super) require_operator_login: bool,
 }
 
 impl ReplSession {
@@ -134,6 +138,9 @@ impl ReplSession {
             prompt_tx: None,
             pending_lines: Vec::new(),
             active_session: None,
+            operators: None,
+            operator: None,
+            require_operator_login: false,
         }
     }
 
@@ -345,11 +352,7 @@ impl ReplSession {
 
     pub async fn execute(&mut self, line: &str) -> ReplResult {
         let was_session = self.active_session.is_some();
-        let mut res = if was_session {
-            self.execute_in_session(line).await
-        } else {
-            self.execute_inner(line).await
-        };
+        let mut res = rbac::run_guarded(self, line, was_session).await;
         let extra = std::mem::take(&mut self.pending_lines);
         if !extra.is_empty() {
             let mut all = extra;

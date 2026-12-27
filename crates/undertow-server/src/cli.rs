@@ -96,6 +96,26 @@ pub struct CliArgs {
     #[arg(long = "audit-log")]
     pub audit_log: Option<PathBuf>,
 
+    /// Operators TOML file (`version = 1`, 0600, hashed token_sha256 entries for RBAC)
+    #[arg(long = "operators-file")]
+    pub operators_file: Option<PathBuf>,
+
+    /// Enable local read-only HTTP monitoring console (loopback by default)
+    #[arg(long = "web-console", default_value_t = false)]
+    pub web_console: bool,
+
+    /// Bind address for read-only web console (enables it when explicitly passed)
+    #[arg(long = "web-bind", default_value = "127.0.0.1:7070")]
+    pub web_bind: String,
+
+    /// `0600` file for web console session token (auto-generated if missing)
+    #[arg(long = "web-token-file")]
+    pub web_token_file: Option<PathBuf>,
+
+    /// Allow non-loopback --web-bind (dangerous unless on trusted isolated management network)
+    #[arg(long = "web-allow-nonloopback", default_value_t = false)]
+    pub web_allow_nonloopback: bool,
+
     /// TOML configuration file (version = 1 or 2; owner-only permissions required on Unix)
     #[arg(long = "config", global = true)]
     pub config: Option<PathBuf>,
@@ -193,6 +213,9 @@ pub enum ServerSubcommand {
     /// Attach an interactive or batch console to a running resident undertow-server daemon
     Attach(AttachCliArgs),
 
+    /// Generate an operator token file (0600) and print TOML hashed entry for operators.toml
+    OperatorToken(OperatorTokenCliArgs),
+
     /// Mint a one-time enrollment token file (0600)
     EnrollToken(EnrollTokenCliArgs),
 
@@ -257,7 +280,20 @@ pub struct FleetImportCliArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct OperatorTokenCliArgs {
+    #[arg(long = "name")]
+    pub name: String,
+    #[arg(long = "role", default_value = "viewer")]
+    pub role: String,
+    #[arg(long = "out")]
+    pub out: PathBuf,
+}
+
+#[derive(Debug, Args)]
 pub struct AttachCliArgs {
+    /// `0600` file containing an operator token to log in before running `-e` commands
+    #[arg(long = "operator-token-file")]
+    pub operator_token_file: Option<PathBuf>,
     /// Unix domain control socket path of the resident daemon
     #[arg(long = "control-socket")]
     pub control_socket: Option<PathBuf>,

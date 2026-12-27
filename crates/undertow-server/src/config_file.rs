@@ -23,6 +23,11 @@ pub struct ControlSection {
     pub socket: Option<PathBuf>,
     pub addr: Option<String>,
     pub admin_token_file: Option<PathBuf>,
+    pub operators_file: Option<PathBuf>,
+    pub web_console: Option<bool>,
+    pub web_bind: Option<String>,
+    pub web_token_file: Option<PathBuf>,
+    pub web_allow_nonloopback: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,6 +152,32 @@ impl ServerFileConfig {
             if let Some(a) = &ctl.addr {
                 if !has("control-addr") {
                     args.control_addr = Some(a.clone());
+                }
+            }
+            if let Some(p) = &ctl.operators_file {
+                if !has("operators-file") {
+                    args.operators_file = Some(p.clone());
+                }
+            }
+            if let Some(v) = ctl.web_console {
+                if !has("web-console") {
+                    args.web_console = v;
+                }
+            }
+            if let Some(b) = &ctl.web_bind {
+                if !has("web-bind") {
+                    args.web_bind = b.clone();
+                    args.web_console = true;
+                }
+            }
+            if let Some(p) = &ctl.web_token_file {
+                if !has("web-token-file") {
+                    args.web_token_file = Some(p.clone());
+                }
+            }
+            if let Some(v) = ctl.web_allow_nonloopback {
+                if !has("web-allow-nonloopback") {
+                    args.web_allow_nonloopback = v;
                 }
             }
         }
