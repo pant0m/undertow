@@ -1053,11 +1053,12 @@
                 ${useCovert ? `<option value="2592000" ${ttlVal === '2592000' ? 'selected' : ''}>30 天（离线证书推荐）</option>` : ''}
               </select>
             </div>
-            <details class="details-box" ${(m.wsPathDraft && m.wsPathDraft !== defaultPathForMode) || (m.backupsDraft && m.backupsDraft.trim()) ? 'open' : ''}>
-              <summary>高可用与路径选项（${isGrpcCdn ? 'gRPC 服务路径' : 'WebSocket 路径'} · 备用上级故障转移）</summary>
+            <details class="details-box" ${(m.wsPathDraft && m.wsPathDraft !== defaultPathForMode) || (m.backupsDraft && m.backupsDraft.trim()) || (m.binUrlDraft && m.binUrlDraft.trim()) ? 'open' : ''}>
+              <summary>高可用、路径与自动下载选项（选填）</summary>
               <div class="details-body">
                 <div class="field"><label for="ob-wspath">${isGrpcCdn ? 'gRPC 服务路径' : 'WebSocket 路径'}</label><input id="ob-wspath" class="input mono" value="${esc(cdnWsPath)}" placeholder="${defaultPathForMode}"></div>
                 <div class="field"><label for="ob-backups">备用上级地址（选填，主入口失联后自动轮询切换）</label><textarea id="ob-backups" class="textarea mono" rows="2" placeholder="每行或逗号分隔，如 backup1.example.com:443, 1.2.3.4:443">${esc(m.backupsDraft || '')}</textarea><span class="xs">主入口或中间节点离线时，节点自动切向备用入口，身后子网保持连接并原地复活。</span></div>
+                <div class="field"><label for="ob-binurl">节点程序下载地址（选填，目标机缺少 undertow-node 时自动按系统架构下载）</label><input id="ob-binurl" class="input mono" value="${esc(m.binUrlDraft || '')}" placeholder="例如 https://github.com/.../releases/latest/download 或直链"><span class="xs">填发布目录地址将按 Linux/macOS/Windows 与 CPU 架构自动匹配，填直链则直接下载。</span></div>
               </div>
             </details>`;
         } else {
@@ -1098,10 +1099,11 @@
                 <option value="86400" ${ttlVal === '86400' ? 'selected' : ''}>24 小时</option>
               </select>
             </div>
-            <details class="details-box" ${m.backupsDraft && m.backupsDraft.trim() ? 'open' : ''}>
-              <summary>高可用选项（备用上级地址，断链自动故障转移）</summary>
+            <details class="details-box" ${(m.backupsDraft && m.backupsDraft.trim()) || (m.binUrlDraft && m.binUrlDraft.trim()) ? 'open' : ''}>
+              <summary>高可用与自动下载选项（备用上级 · 节点程序下载地址，选填）</summary>
               <div class="details-body">
                 <div class="field"><label for="ob-backups">备用上级地址（选填，逗号或换行分隔）</label><textarea id="ob-backups" class="textarea mono" rows="2" placeholder="例如 backup-relay-a:9000, backup-relay-b:9000">${esc(m.backupsDraft || '')}</textarea><span class="xs">适合多级链路中继/出口节点：主上级失联时自动切换备用中继，身后子网无需人工干预自动复活。</span></div>
+                <div class="field"><label for="ob-binurl">节点程序下载地址（选填，目标机缺少 undertow-node 时自动按系统架构下载）</label><input id="ob-binurl" class="input mono" value="${esc(m.binUrlDraft || '')}" placeholder="例如 https://github.com/.../releases/latest/download 或直链"><span class="xs">若目标机已放好 undertow-node，留空即可直接启动。</span></div>
               </div>
             </details>`;
         }
@@ -1109,17 +1111,71 @@
       } else {
         const r = m.result;
         const isBundle = !!r.bundle_delivery_id;
+        const bs = m.bootstrap || null;
+        const osKey = ['linux', 'macos', 'windows'].includes(m.bsOs) ? m.bsOs : 'linux';
+        const runKey = m.bsRun === 'service' ? 'service' : 'daemon';
+        const cmdField = `${osKey}_${runKey}`;
+        const activeCmd = bs && bs[cmdField] ? bs[cmdField] : '';
+        const uninstCmd = bs && bs[`uninstall_${osKey}`] ? bs[`uninstall_${osKey}`] : '';
+        const osHint = osKey === 'windows'
+          ? (runKey === 'service'
+            ? '在 Windows PowerShell 粘贴运行：自动锁定目录仅当前用户/SYSTEM 可读，写入配置并注册开机/登录自启计划任务（UndertowNode）后立即启动。'
+            : '在 Windows PowerShell 粘贴运行：无需管理员权限，自动锁定目录权限、写入配置并后台拉起节点。')
+          : osKey === 'macos'
+            ? (runKey === 'service'
+              ? '在 macOS 终端粘贴运行：无需 sudo，写入 0600 配置、解除隔离标记并注册 LaunchAgent 开机自启。'
+              : '在 macOS 终端粘贴运行：无需 sudo，写入 0600 配置、解除隔离标记并后台立即启动。')
+            : (runKey === 'service'
+              ? '在 Linux 终端粘贴运行：自动识别 root/非 root，写入 0600 配置并注册 systemd 开机自启（无 systemd 容器内自动回退后台常驻）。'
+              : '在 Linux 终端粘贴运行：兼容 Ubuntu / Debian / Alpine，无需 root，写入 0600 配置并后台立即启动。');
         body = `<div class="notice warn">${esc(r.security_note)}</div>
           <dl class="kv">${r.uuid ? `<dt>节点 UUID</dt><dd class="mono">${esc(r.uuid)}</dd>` : ''}<dt>${isBundle ? '证书序号' : '令牌序号'}</dt><dd class="mono">${esc(r.serial)}</dd><dt>控制端根指纹</dt><dd class="mono">${esc(h.shortFp(r.server_pubkey))}</dd></dl>
-          <p class="xs">将两个文件放进同一目录后执行（<code>undertow-node</code> 会自动读取当前目录 <code>node.toml</code>）：</p>
-          <div class="code-wrap"><div class="pre">${esc(r.bootstrap_hint)}</div><button class="copy-btn" data-copy="${esc(r.bootstrap_hint)}">复制</button></div>
-          <div class="row wrap">
-            ${isBundle
-              ? `<a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.bundle_delivery_id)}">下载 ${esc(r.bundle_filename || 'node.bundle')}（仅限一次）</a>`
-              : `<a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.token_delivery_id)}">下载 enroll.token（仅限一次）</a>`}
-            ${r.config_delivery_id ? `<a class="btn" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.config_delivery_id)}">下载 node.toml（仅限一次）</a>` : ''}
-          </div>`;
-        foot = `<button class="btn primary" data-act="close-modal">完成</button>`;
+          ${activeCmd ? `
+            <div class="ob-controls">
+              <div class="seg" data-seg="ob-os">
+                <button data-act="ob-os:linux" aria-pressed="${osKey === 'linux'}">Linux</button>
+                <button data-act="ob-os:macos" aria-pressed="${osKey === 'macos'}">macOS</button>
+                <button data-act="ob-os:windows" aria-pressed="${osKey === 'windows'}">Windows</button>
+              </div>
+              <div class="seg" data-seg="ob-run">
+                <button data-act="ob-run:daemon" aria-pressed="${runKey === 'daemon'}">后台立即运行</button>
+                <button data-act="ob-run:service" aria-pressed="${runKey === 'service'}">开机自启服务</button>
+              </div>
+            </div>
+            <p class="xs">${esc(osHint)}</p>
+            <div class="code-wrap"><div class="pre pre-cmd">${esc(activeCmd)}</div><button class="copy-btn" data-act="ob-copy-cmd">一键复制</button></div>
+            ${uninstCmd ? `
+              <details class="details-box">
+                <summary>停止与卸载命令（${osKey === 'windows' ? 'Windows PowerShell' : osKey === 'macos' ? 'macOS' : 'Linux'}）</summary>
+                <div class="details-body">
+                  <div class="code-wrap"><div class="pre pre-cmd">${esc(uninstCmd)}</div><button class="copy-btn" data-act="ob-copy-uninst">复制</button></div>
+                </div>
+              </details>
+            ` : ''}
+            <details class="details-box">
+              <summary>或手动下载独立文件（node.toml / ${esc(isBundle ? (r.bundle_filename || 'node.bundle') : 'enroll.token')}）</summary>
+              <div class="details-body">
+                <p class="xs">手动放进同一目录后执行：</p>
+                <div class="code-wrap"><div class="pre">${esc(r.bootstrap_hint)}</div><button class="copy-btn" data-copy="${esc(r.bootstrap_hint)}">复制</button></div>
+                <div class="row wrap mt-xs">
+                  ${isBundle
+                    ? `<a class="btn" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.bundle_delivery_id)}">下载 ${esc(r.bundle_filename || 'node.bundle')}（仅限一次）</a>`
+                    : `<a class="btn" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.token_delivery_id)}">下载 enroll.token（仅限一次）</a>`}
+                  ${r.config_delivery_id ? `<a class="btn" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.config_delivery_id)}">下载 node.toml（仅限一次）</a>` : ''}
+                </div>
+              </div>
+            </details>
+          ` : `
+            <p class="xs">将两个文件放进同一目录后执行（<code>undertow-node</code> 会自动读取当前目录 <code>node.toml</code>）：</p>
+            <div class="code-wrap"><div class="pre">${esc(r.bootstrap_hint)}</div><button class="copy-btn" data-copy="${esc(r.bootstrap_hint)}">复制</button></div>
+            <div class="row wrap">
+              ${isBundle
+                ? `<a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.bundle_delivery_id)}">下载 ${esc(r.bundle_filename || 'node.bundle')}（仅限一次）</a>`
+                : `<a class="btn primary" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.token_delivery_id)}">下载 enroll.token（仅限一次）</a>`}
+              ${r.config_delivery_id ? `<a class="btn" data-one-time-dl="1" href="/api/v1/deliveries/${esc(r.config_delivery_id)}">下载 node.toml（仅限一次）</a>` : ''}
+            </div>
+          `}`;
+        foot = `${activeCmd ? `<button class="btn primary" data-act="ob-copy-cmd">复制一键安装命令</button>` : ''}<button class="btn${activeCmd ? '' : ' primary'}" data-act="close-modal">完成</button>`;
       }
     } else if (m.type === 'add_listener') {
       const proto = m.proto || 'wss';
@@ -2509,6 +2565,8 @@
       const picked = listeners.find((l) => l.id === el.value);
       st.modal.addrDraft = picked ? smartConnectAddr(picked.local_addr) : (($('#ob-addr') && $('#ob-addr').value) || '');
       if ($('#ob-ttl')) st.modal.ttl = $('#ob-ttl').value;
+      if ($('#ob-backups')) st.modal.backupsDraft = $('#ob-backups').value;
+      if ($('#ob-binurl')) st.modal.binUrlDraft = $('#ob-binurl').value;
       renderModalLayer({ animateBody: false, focusSel: '#ob-listener' });
     } else if (el.id === 'ls-proto' && st.modal.type === 'add_listener') {
       st.modal.proto = el.value;
@@ -3378,13 +3436,49 @@
         const listeners = (st.snapshot && st.snapshot.listeners) || [];
         const hasWs = listeners.some((l) => l.protocol === 'ws' || l.protocol === 'wss');
         const hasGrpc = listeners.some((l) => l.protocol === 'grpc' || l.protocol === 'grpcs');
-        openModal({ type: 'onboard', mode: 'direct', cdnProto: (!hasWs && hasGrpc) ? 'grpcs' : 'ws', result: null, listenerId: listeners[0] ? listeners[0].id : '__manual__', scene: 'raw', ttl: '600' });
+        openModal({
+          type: 'onboard',
+          mode: 'direct',
+          cdnProto: (!hasWs && hasGrpc) ? 'grpcs' : 'ws',
+          result: null,
+          bootstrap: null,
+          bsOs: st.lastBootstrapOs || 'linux',
+          bsRun: st.lastBootstrapRun || 'daemon',
+          binUrlDraft: st.lastBinUrl || '',
+          listenerId: listeners[0] ? listeners[0].id : '__manual__',
+          scene: 'raw',
+          ttl: '600'
+        });
+      }
+      else if (k === 'ob-os') {
+        if (!st.modal || st.modal.type !== 'onboard' || st.modal.bsOs === v) return;
+        captureSegRect('ob-os');
+        st.modal.bsOs = v;
+        st.lastBootstrapOs = v;
+        renderModalLayer({ animateBody: false, segKey: 'ob-os', focusSel: '[data-act="ob-os:' + v + '"]' });
+      }
+      else if (k === 'ob-run') {
+        if (!st.modal || st.modal.type !== 'onboard' || st.modal.bsRun === v) return;
+        captureSegRect('ob-run');
+        st.modal.bsRun = v;
+        st.lastBootstrapRun = v;
+        renderModalLayer({ animateBody: false, segKey: 'ob-run', focusSel: '[data-act="ob-run:' + v + '"]' });
+      }
+      else if (k === 'ob-copy-cmd' || k === 'ob-copy-uninst') {
+        if (!st.modal || st.modal.type !== 'onboard' || !st.modal.bootstrap) return;
+        const osKey = ['linux', 'macos', 'windows'].includes(st.modal.bsOs) ? st.modal.bsOs : 'linux';
+        const runKey = st.modal.bsRun === 'service' ? 'service' : 'daemon';
+        const text = k === 'ob-copy-uninst'
+          ? st.modal.bootstrap[`uninstall_${osKey}`]
+          : st.modal.bootstrap[`${osKey}_${runKey}`];
+        if (text) await copyText(text, el);
       }
       else if (k === 'ob-mode') {
         if (st.modal.mode === v) return;
         captureSegRect('ob-mode');
         if ($('#ob-ttl')) st.modal.ttl = $('#ob-ttl').value;
         if ($('#ob-backups')) st.modal.backupsDraft = $('#ob-backups').value;
+        if ($('#ob-binurl')) st.modal.binUrlDraft = $('#ob-binurl').value;
         if (st.modal.mode === 'cdn') {
           if ($('#ob-addr')) st.modal.cdnAddrDraft = $('#ob-addr').value;
           if ($('#ob-domain')) st.modal.domainDraft = $('#ob-domain').value;
@@ -3400,6 +3494,8 @@
         if (st.modal.cdnProto === nextProto) return;
         captureSegRect('ob-cdn-proto');
         if ($('#ob-ttl')) st.modal.ttl = $('#ob-ttl').value;
+        if ($('#ob-backups')) st.modal.backupsDraft = $('#ob-backups').value;
+        if ($('#ob-binurl')) st.modal.binUrlDraft = $('#ob-binurl').value;
         if ($('#ob-domain')) st.modal.domainDraft = $('#ob-domain').value;
         const prevPath = $('#ob-wspath') ? $('#ob-wspath').value.trim() : (st.modal.wsPathDraft || '');
         const wasGrpc = st.modal.cdnProto === 'grpc' || st.modal.cdnProto === 'grpcs';
@@ -3474,6 +3570,8 @@
           const cdnTls = cdnProtoVal === 'wss' || cdnProtoVal === 'grpcs';
           const backupsRaw = ($('#ob-backups') && $('#ob-backups').value) || mRef.backupsDraft || '';
           const backupEndpoints = backupsRaw.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
+          const binUrlVal = (($('#ob-binurl') && $('#ob-binurl').value) || mRef.binUrlDraft || '').trim();
+          if (binUrlVal) st.lastBinUrl = binUrlVal;
           let res;
           if (isCdn && wireProfile && pubkeyVal) {
             res = await apiFetch('/api/v1/fleet/issue-cert', {
@@ -3488,7 +3586,8 @@
                 tls_enable: cdnTls,
                 domain: domainVal,
                 ws_path: wsPathVal,
-                wire_profile: wireProfile
+                wire_profile: wireProfile,
+                bin_url: binUrlVal || null
               }
             });
           } else {
@@ -3502,6 +3601,7 @@
                   domain: domainVal,
                   ws_path: wsPathVal,
                   wire_profile: wireProfile,
+                  bin_url: binUrlVal || null,
                   ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
                 }
               : {
@@ -3512,6 +3612,7 @@
                   scene: ($('#ob-scene') && $('#ob-scene').value) || 'raw',
                   connect_addr: addrVal,
                   connect_endpoints: backupEndpoints,
+                  bin_url: binUrlVal || null,
                   ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
                 };
             res = await apiFetch('/api/v1/fleet/enroll-token', {
@@ -3519,10 +3620,19 @@
               json: payload
             });
           }
+          let bootstrapBundle = null;
+          if (res && res.bootstrap_delivery_id) {
+            try {
+              bootstrapBundle = await apiFetch('/api/v1/deliveries/' + encodeURIComponent(res.bootstrap_delivery_id));
+            } catch (_) {
+              bootstrapBundle = null;
+            }
+          }
           if (seq === modalReqSeq && st.modal === mRef) {
             mRef.result = res;
+            mRef.bootstrap = bootstrapBundle;
             mRef.busy = false;
-            renderModalLayer({ animateBody: true, focusSel: '[data-one-time-dl]' });
+            renderModalLayer({ animateBody: true, focusSel: bootstrapBundle ? '[data-act="ob-copy-cmd"]' : '[data-one-time-dl]' });
           }
         }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
       }

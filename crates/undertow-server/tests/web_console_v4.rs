@@ -801,6 +801,56 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         Some("icmp")
     );
 
+    // 4g) Cross-OS one-click install & run command delivery (`bootstrap_delivery_id`) + `bin_url` safety
+    let bs_dlv = icmp_tok["bootstrap_delivery_id"]
+        .as_str()
+        .expect("bootstrap_delivery_id must be returned");
+    let (st_bs1, _, bs_body) = http_req(
+        port,
+        "GET",
+        &format!("/api/v1/deliveries/{bs_dlv}"),
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_bs1, 200, "first fetch of bootstrap_delivery_id failed: {bs_body}");
+    let bs_json: Value = serde_json::from_str(&bs_body).expect("bootstrap JSON");
+    for field in [
+        "linux_daemon",
+        "linux_service",
+        "macos_daemon",
+        "macos_service",
+        "windows_daemon",
+        "windows_service",
+        "uninstall_linux",
+        "uninstall_macos",
+        "uninstall_windows",
+    ] {
+        assert!(
+            bs_json[field].as_str().is_some_and(|s| !s.is_empty()),
+            "missing bootstrap field {field}: {bs_body}"
+        );
+    }
+    let (st_bs2, _, _) = http_req(
+        port,
+        "GET",
+        &format!("/api/v1/deliveries/{bs_dlv}"),
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_bs2, 404, "bootstrap_delivery_id must be strictly one-time");
+
+    let (st_bad_bin, _, _) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/enroll-token",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"ttl_secs":300,"scene":"raw","connect_addr":"10.0.0.1:9000","bin_url":"https://evil.example/x;rm -rf /"}"#,
+    )
+    .await;
+    assert_eq!(st_bad_bin, 400, "shell-injection bin_url must be rejected with 400");
+
     // 5) Role-scoped audit visibility: viewer summary_only, operator self, admin global.
     let (st, _, av) = http_req(port, "GET", "/api/v1/audit", &[("Cookie", &view_ck)], &[]).await;
     assert_eq!(st, 200);

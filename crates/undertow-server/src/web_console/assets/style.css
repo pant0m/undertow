@@ -292,6 +292,8 @@ body.is-resizing{cursor:col-resize !important;user-select:none !important}
 .qitem:last-child{border-bottom:0}
 
 .jlog,.pre{font:12px/1.65 var(--mono);background:var(--code-bg);color:var(--code-ink);padding:12px 14px;border-radius:8px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.pre-cmd{max-height:176px;user-select:all}
+.ob-controls{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .jlog{border-radius:0 0 12px 12px;max-height:260px}
 .jlog>div+div{border-top:1px solid var(--code-line);margin-top:6px;padding-top:6px}
 .audit-row{display:grid;grid-template-columns:82px 168px minmax(160px,1fr) minmax(160px,1fr) auto;gap:12px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line-soft);font-size:12.5px;transition:background-color var(--dur-micro) var(--ease-inout)}

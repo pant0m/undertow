@@ -11,6 +11,9 @@ use undertow_protocol::Sha256Hasher;
 use undertow_transport::profile::{DecoyConfig, DecoyKind, WireProfile};
 
 use crate::operators::OperatorRole;
+use crate::web_console::bootstrap::{
+    env_default_bin_url, store_bootstrap_delivery, validate_optional_bin_url,
+};
 use crate::web_console::error::ApiError;
 use crate::web_console::state::SharedWebState;
 
@@ -58,6 +61,8 @@ pub struct EnrollTokenReq {
     pub ws_path: Option<String>,
     #[serde(default)]
     pub wire_profile: Option<WireProfile>,
+    #[serde(default)]
+    pub bin_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -171,6 +176,8 @@ pub struct IssueCertReq {
     pub listener_id: Option<String>,
     #[serde(default)]
     pub wire_profile: Option<WireProfile>,
+    #[serde(default)]
+    pub bin_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -237,6 +244,7 @@ pub async fn post_issue_enroll_token(
     }
     let req_domain = validate_optional_host_domain(req.domain.as_deref())?;
     let req_ws_path = validate_optional_ws_path(req.ws_path.as_deref())?;
+    let eff_bin_url = validate_optional_bin_url(req.bin_url.as_deref())?.or_else(env_default_bin_url);
 
     let (mut up_wire, mut tls_enable, mut ws_path_opt, mut domain_opt, mut profile_opt, default_addr) =
         if let Some(l) = selected_listener {
@@ -349,13 +357,23 @@ pub async fn post_issue_enroll_token(
         .fleet_issue_enroll_token_mem(req.ttl_secs, req.scopes, Some(&p.actor))
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
+    let token_body = format!("{token_hex}\n");
+    let bootstrap_delivery_id = store_bootstrap_delivery(
+        &st,
+        &p.actor,
+        &node_toml,
+        "enroll.token",
+        &token_body,
+        false,
+        eff_bin_url.as_deref(),
+    )?;
     let token_delivery_id = st
         .deliveries
         .put(
             p.actor.clone(),
             "enroll.token".to_string(),
             "text/plain; charset=utf-8".to_string(),
-            format!("{token_hex}\n").into_bytes(),
+            token_body.into_bytes(),
         )
         .map_err(delivery_put_err)?;
     let config_delivery_id = st
@@ -378,8 +396,9 @@ pub async fn post_issue_enroll_token(
             "token_format": "signed_hex_not_encrypted",
             "token_delivery_id": token_delivery_id,
             "config_delivery_id": config_delivery_id,
-            "bootstrap_hint": "chmod 600 enroll.token node.toml && undertow-node",
-            "security_note": "EnrollTokenV1 为根签名十六进制一次性凭证（非加密），单次交付拉取后立即作废；请落地后确保 0600 权限且勿发群聊。",
+            "bootstrap_delivery_id": bootstrap_delivery_id,
+            "bootstrap_hint": "chmod 600 enroll.token node.toml && undertow-node --daemon",
+            "security_note": "EnrollTokenV1 为根签名一次性凭证（非加密），单次交付拉取后立即作废；一键命令已内置 0600 / 仅当前用户可读权限保护，勿发群聊。",
         })),
     ))
 }
@@ -408,7 +427,8 @@ pub async fn post_issue_cert(
         None => None,
     };
 
-    // Validate optional node.toml fields BEFORE minting certificate so invalid requests never burn a serial.
+    // Validate optional bin_url and node.toml fields BEFORE minting certificate so invalid requests never burn a serial.
+    let eff_bin_url = validate_optional_bin_url(req.bin_url.as_deref())?.or_else(env_default_bin_url);
     let mut cfg_toml_opt: Option<(String, String)> = None;
     if let Some(raw_conn) = req.connect_addr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if raw_conn
@@ -503,17 +523,18 @@ pub async fn post_issue_cert(
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     let bundle_filename = format!("node-{uuid}.bundle");
+    let bundle_body = format!("{bundle_hex}\n");
     let delivery_id = st
         .deliveries
         .put(
             p.actor.clone(),
             bundle_filename.clone(),
             "text/plain; charset=utf-8".to_string(),
-            format!("{bundle_hex}\n").into_bytes(),
+            bundle_body.as_bytes().to_vec(),
         )
         .map_err(delivery_put_err)?;
 
-    let config_delivery_id = if let Some((connect_target, encoded)) = cfg_toml_opt {
+    let (config_delivery_id, bootstrap_delivery_id) = if let Some((connect_target, encoded)) = cfg_toml_opt {
         let (head, profile_block) = encoded.split_once('|').unwrap_or((&encoded, ""));
         let mut lines = head.splitn(2, '\n');
         let up_wire = lines.next().unwrap_or("ws");
@@ -522,18 +543,27 @@ pub async fn post_issue_cert(
             "version = 2\n\n[network]\nconnect = {:?}\nup = {:?}\n{}reconnect = 3\n\n[security]\nserver_pubkey = {:?}\nid_file = \"node.id\"\n\n[fleet]\nbundle_file = {:?}\n\n[lifecycle]\nreconnect_base_secs = 3\nreconnect_max_secs = 30\n{}",
             connect_target, up_wire, net_extra, summary.server_pubkey, bundle_filename, profile_block
         );
-        Some(
-            st.deliveries
-                .put(
-                    p.actor.clone(),
-                    "node.toml".to_string(),
-                    "application/toml; charset=utf-8".to_string(),
-                    node_toml.into_bytes(),
-                )
-                .map_err(delivery_put_err)?,
-        )
+        let b_id = store_bootstrap_delivery(
+            &st,
+            &p.actor,
+            &node_toml,
+            &bundle_filename,
+            &bundle_body,
+            true,
+            eff_bin_url.as_deref(),
+        )?;
+        let c_id = st
+            .deliveries
+            .put(
+                p.actor.clone(),
+                "node.toml".to_string(),
+                "application/toml; charset=utf-8".to_string(),
+                node_toml.into_bytes(),
+            )
+            .map_err(delivery_put_err)?;
+        (Some(c_id), Some(b_id))
     } else {
-        None
+        (None, None)
     };
 
     st.next_event_rev();
@@ -546,7 +576,8 @@ pub async fn post_issue_cert(
             "bundle_filename": bundle_filename,
             "bundle_delivery_id": delivery_id,
             "config_delivery_id": config_delivery_id,
-            "bootstrap_hint": format!("chmod 600 node.id {bundle_filename} node.toml && undertow-node"),
+            "bootstrap_delivery_id": bootstrap_delivery_id,
+            "bootstrap_hint": format!("chmod 600 node.id {bundle_filename} node.toml && undertow-node --daemon"),
             "security_note": "已签发离线 V3 节点证书包与隐蔽接入配置（单次交付拉取后立即作废，不含任何源站伪装目录信息）。",
         })),
     ))

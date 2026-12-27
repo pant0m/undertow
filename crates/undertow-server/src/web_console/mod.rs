@@ -20,6 +20,7 @@ mod api_terminal;
 mod api_tunnels;
 mod assets;
 mod auth;
+mod bootstrap;
 mod error;
 mod events;
 mod legacy;
