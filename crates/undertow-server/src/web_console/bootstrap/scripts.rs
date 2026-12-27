@@ -112,11 +112,18 @@ fn unix_download_stmt(
     }
 }
 
-/// Walks every path component of `$D` and rejects any symlink component (allowing only macOS's
-/// OS-standard `/tmp` -> `/private/tmp`, `/var` -> `/private/var`, `/etc` -> `/private/etc`).
+/// Walks every path component of `$D` with globbing disabled (`set -f`) and rejects any symlink
+/// component (allowing only macOS's OS-standard `/tmp`, `/var`, `/etc`), plus rejects newlines
+/// and ASCII control characters upfront so `$(pwd -P)` can never strip a trailing newline.
 /// Contains ZERO single quotes so it embeds safely inside `sh -c '...'`.
-fn unix_reject_symlink_components() -> &'static str {
-    "OSN=\"$(uname -s)\"; \
+fn unix_validate_raw_path_and_components() -> &'static str {
+    "NL=\"$(printf \"\\nX\")\"; NL=\"${NL%X}\"; \
+     case \"$D\" in *\"$NL\"*) echo \"[!] Refusing newline in UNDERTOW_DIR\" >&2; exit 1;; esac; \
+     if printf \"%s\" \"$D\" | LC_ALL=C grep -q \"[[:cntrl:]]\"; then echo \"[!] Refusing control character in UNDERTOW_DIR\" >&2; exit 1; fi; \
+     if [ -z \"$D\" ] || [ -L \"$D\" ]; then echo \"[!] Refusing unsafe or symlinked UNDERTOW_DIR=$D\" >&2; exit 1; fi; \
+     case \"/$D/\" in */../*|*/./*) echo \"[!] Refusing relative path segment in UNDERTOW_DIR=$D\" >&2; exit 1;; esac; \
+     OSN=\"$(uname -s)\"; \
+     set -f; \
      case \"$D\" in /*) W=\"\";; *) W=\".\";; esac; \
      OIFS=\"$IFS\"; IFS=\"/\"; \
      for seg in $D; do \
@@ -125,22 +132,35 @@ fn unix_reject_symlink_components() -> &'static str {
        if [ -L \"$W\" ]; then \
          case \"$OSN:$W\" in \
            Darwin:/tmp|Darwin:/var|Darwin:/etc) ;; \
-           *) IFS=\"$OIFS\"; echo \"[!] Refusing symlink component in path: $W\" >&2; exit 1;; \
+           *) IFS=\"$OIFS\"; set +f; echo \"[!] Refusing symlink component in path: $W\" >&2; exit 1;; \
          esac; \
        fi; \
      done; \
-     IFS=\"$OIFS\""
+     IFS=\"$OIFS\"; set +f"
+}
+
+/// Losslessly resolves `$D` to physical canonical path `$CD` (preserving sentinel `X` against
+/// trailing-newline stripping) and verifies `$D` and `$CD` refer to the exact same inode.
+fn unix_resolve_canonical_checked() -> &'static str {
+    "CDX=\"$(cd -P -- \"$D\" && pwd -P && printf X)\"; \
+     CD=\"${CDX%X}\"; CD=\"${CD%$NL}\"; \
+     case \"$CD\" in *\"$NL\"*) echo \"[!] Refusing canonical path containing newline\" >&2; exit 1;; esac; \
+     I1=\"$(ls -di -- \"$D\" | (read -r n _; printf \"%s\" \"$n\"))\"; \
+     I2=\"$(ls -di -- \"$CD\" | (read -r n _; printf \"%s\" \"$n\"))\"; \
+     if [ -z \"$I1\" ] || [ \"$I1\" != \"$I2\" ]; then echo \"[!] Path resolution mismatch: $D != $CD\" >&2; exit 1; fi"
 }
 
 /// Shared POSIX pre-flight guard (NO single quotes so it embeds safely inside `sh -c '...'`).
-/// Validates `$D` path components, readability, and ownership/emptiness BEFORE any `chmod` or write.
+/// Validates `$D` control chars, path components, inode identity, readability, and
+/// ownership/emptiness BEFORE any `chmod` or write.
 fn unix_prepare_managed_dir(is_macos: bool, is_bundle: bool, cred_file: &str) -> String {
     let dir_expr = if is_macos {
         "D=\"${UNDERTOW_DIR:-$HOME/.undertow-node}\""
     } else {
         "D=\"${UNDERTOW_DIR:-$([ \"$(id -u)\" -eq 0 ] && echo /etc/undertow-node || echo \"$HOME/.undertow-node\")}\""
     };
-    let walk = unix_reject_symlink_components();
+    let walk = unix_validate_raw_path_and_components();
+    let canon = unix_resolve_canonical_checked();
     let bundle_existing_check = if is_bundle {
         "elif [ \"$UT_LS\" = \"node.id\" ] && [ -f \"$CD/node.id\" ] && [ ! -L \"$CD/node.id\" ]; then :; "
     } else {
@@ -149,14 +169,12 @@ fn unix_prepare_managed_dir(is_macos: bool, is_bundle: bool, cred_file: &str) ->
 
     format!(
         "{dir_expr}; \
-         if [ -z \"$D\" ] || [ -L \"$D\" ]; then echo \"[!] Refusing unsafe or symlinked UNDERTOW_DIR=$D\" >&2; exit 1; fi; \
-         case \"/$D/\" in */../*|*/./*) echo \"[!] Refusing relative path segment in UNDERTOW_DIR=$D\" >&2; exit 1;; esac; \
          {walk}; \
          HD=\"$(cd -P -- \"${{HOME:-/nonexistent}}\" 2>/dev/null && pwd -P || printf \"%s\" \"${{HOME:-}}\")\"; \
          case \"$D\" in /|\"$HOME\"|\"$HOME/\"|\"$HD\"|\"$HD/\"|/tmp|/tmp/|/private/tmp|/private/tmp/|/var|/var/|/private/var|/private/var/|/etc|/etc/|/private/etc|/private/etc/|/usr|/usr/|/opt|/opt/|/root|/root/|/home|/home/|/Users|/Users/) echo \"[!] Refusing unsafe UNDERTOW_DIR=$D\" >&2; exit 1;; esac; \
          if [ -e \"$D\" ]; then \
            if [ ! -d \"$D\" ] || [ -L \"$D\" ]; then echo \"[!] Refusing non-directory UNDERTOW_DIR=$D\" >&2; exit 1; fi; \
-           CD=\"$(cd -P -- \"$D\" && pwd -P)\"; \
+           {canon}; \
            case \"$CD\" in \"\"|/|\"$HD\"|/tmp|/private/tmp|/var|/private/var|/etc|/private/etc|/usr|/opt|/root|/home|/Users) echo \"[!] Refusing unsafe canonical UNDERTOW_DIR=$CD\" >&2; exit 1;; esac; \
            if [ -L \"$CD/.undertow-managed\" ]; then echo \"[!] Refusing symlinked marker in $CD\" >&2; exit 1; fi; \
            if [ -f \"$CD/.undertow-managed\" ]; then :; \
@@ -175,7 +193,7 @@ fn unix_prepare_managed_dir(is_macos: bool, is_bundle: bool, cred_file: &str) ->
            P=\"$(dirname -- \"$D\")\"; \
            if [ ! -d \"$P\" ]; then mkdir -p -- \"$P\"; fi; \
            mkdir -m 700 -- \"$D\"; \
-           CD=\"$(cd -P -- \"$D\" && pwd -P)\"; \
+           {canon}; \
            case \"$CD\" in \"\"|/|\"$HD\"|/tmp|/private/tmp|/var|/private/var|/etc|/private/etc|/usr|/opt|/root|/home|/Users) rmdir -- \"$D\" 2>/dev/null || true; echo \"[!] Refusing unsafe canonical UNDERTOW_DIR=$CD\" >&2; exit 1;; esac; \
            D=\"$CD\"; \
          fi; \
@@ -313,7 +331,8 @@ fn unix_safe_uninstall_body(is_macos: bool) -> String {
     } else {
         "D=\"${UNDERTOW_DIR:-$([ \"$(id -u)\" -eq 0 ] && echo /etc/undertow-node || echo \"$HOME/.undertow-node\")}\""
     };
-    let walk = unix_reject_symlink_components();
+    let walk = unix_validate_raw_path_and_components();
+    let canon = unix_resolve_canonical_checked();
     let svc_stop = if is_macos {
         "P=\"$HOME/Library/LaunchAgents/io.undertow.node.plist\"; \
          if [ -f \"$P\" ] && [ ! -L \"$P\" ] && grep -Fq -- \"<string>$CD/node.toml</string>\" \"$P\" 2>/dev/null; then \
@@ -334,11 +353,9 @@ fn unix_safe_uninstall_body(is_macos: bool) -> String {
 
     format!(
         "set -eu; {dir_expr}; \
-         if [ -z \"$D\" ] || [ -L \"$D\" ]; then echo \"[!] Refusing unsafe or symlinked UNDERTOW_DIR=$D\" >&2; exit 1; fi; \
-         case \"/$D/\" in */../*|*/./*) echo \"[!] Refusing relative path segment in UNDERTOW_DIR=$D\" >&2; exit 1;; esac; \
          {walk}; \
          if [ ! -d \"$D\" ]; then echo \"[!] Undertow directory not found: $D\" >&2; exit 1; fi; \
-         CD=\"$(cd -P -- \"$D\" && pwd -P)\"; \
+         {canon}; \
          HD=\"$(cd -P -- \"${{HOME:-/nonexistent}}\" 2>/dev/null && pwd -P || printf \"%s\" \"${{HOME:-}}\")\"; \
          case \"$CD\" in \"\"|/|\"$HD\"|/tmp|/private/tmp|/var|/private/var|/etc|/private/etc|/usr|/opt|/root|/home|/Users) echo \"[!] Refusing unsafe canonical UNDERTOW_DIR=$CD\" >&2; exit 1;; esac; \
          if [ -L \"$CD/.undertow-managed\" ] || [ ! -f \"$CD/.undertow-managed\" ]; then echo \"[!] Refusing uninstall: $CD is not a managed Undertow directory (.undertow-managed missing)\" >&2; exit 1; fi; \
@@ -397,7 +414,7 @@ pub(super) fn build_unix_setup(
 
     format!(
         "set -eu; umask 077; UT_TMP=\"\"; UT_EX=\"\"; \
-         trap \"[ -n \\\"$UT_TMP\\\" ] && rm -f -- \\\"$UT_TMP\\\"; [ -n \\\"$UT_EX\\\" ] && rm -rf -- \\\"$UT_EX\\\"\" EXIT INT TERM HUP; \
+         trap \"[ -n \\\"\\$UT_TMP\\\" ] && rm -f -- \\\"\\$UT_TMP\\\"; [ -n \\\"\\$UT_EX\\\" ] && rm -rf -- \\\"\\$UT_EX\\\"\" EXIT INT TERM HUP; \
          {prep_dir}; \
          b64d(){{ if echo YQ== | base64 -d >/dev/null 2>&1; then base64 -d; else base64 -D; fi; }}; \
          rm -f -- \"$D/node.toml\" \"$D/{cred_file}\"; \

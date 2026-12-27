@@ -373,6 +373,59 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
     assert!(!inst_c.join(".undertow-managed").exists());
     assert_eq!(fs::read_to_string(pre_ex.join("keep.txt")).unwrap(), "user-data-in-ut-extract");
 
+    // 12. Directory name with trailing newline (`inst-nl\n`) MUST be refused BEFORE touching
+    //     sibling managed instance `inst-nl` (P0: pwd -P trailing newline stripping)!
+    let inst_nl = sandbox.path.join("inst-nl");
+    assert!(run_sh(install_cmd, &home, &inst_nl, Some(&fake_bin)).status.success());
+    let inst_nl_bad = sandbox.path.join("inst-nl\n");
+    fs::create_dir_all(&inst_nl_bad).unwrap();
+    fs::set_permissions(&inst_nl_bad, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(inst_nl_bad.join("keep.txt"), "newline-dir-data").unwrap();
+    assert!(!run_sh(install_cmd, &home, &inst_nl_bad, Some(&fake_bin)).status.success());
+    assert!(!run_sh(uninstall_cmd, &home, &inst_nl_bad, Some(&fake_bin)).status.success());
+    // Both sibling `inst-nl` AND `inst-nl\n` must remain completely untouched!
+    assert!(inst_nl.join(".undertow-managed").is_file());
+    assert!(inst_nl.join("node.toml").is_file());
+    assert_eq!(fs::metadata(&inst_nl).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::read_to_string(inst_nl_bad.join("keep.txt")).unwrap(), "newline-dir-data");
+    assert_eq!(fs::metadata(&inst_nl_bad).unwrap().permissions().mode() & 0o777, 0o755);
+
+    // 13. Directory name containing shell glob characters (`inst-[a-z]`) MUST NOT glob-expand
+    //     into sibling `inst-z` during path validation!
+    let inst_z = sandbox.path.join("inst-z");
+    assert!(run_sh(install_cmd, &home, &inst_z, Some(&fake_bin)).status.success());
+    let inst_glob = sandbox.path.join("inst-[a-z]");
+    assert!(run_sh(install_cmd, &home, &inst_glob, Some(&fake_bin)).status.success());
+    assert!(run_sh(uninstall_cmd, &home, &inst_glob, Some(&fake_bin)).status.success());
+    assert!(!inst_glob.exists());
+    assert!(inst_z.join(".undertow-managed").is_file(), "sibling inst-z must remain intact");
+
+    // 14. Self-contained script failing mid-download MUST clean up its `$UT_TMP` via deferred trap (P2)!
+    let fail_dir = sandbox.path.join("fail-dl-cleanup");
+    let out_fail_dl = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(install_cmd)
+        .env_clear()
+        .env("HOME", &home)
+        .env("UNDERTOW_DIR", &fail_dir)
+        .env("UNDERTOW_BIN_URL", "http://127.0.0.1:1/undertow-node")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run failing download");
+    assert!(!out_fail_dl.status.success(), "download from closed port must fail");
+    let leftover_temps: Vec<_> = fs::read_dir(&fail_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".ut-dl.") || n.starts_with(".ut-ex.")
+        })
+        .collect();
+    assert!(
+        leftover_temps.is_empty(),
+        "deferred trap must remove temp files on failure; leftovers={leftover_temps:?}"
+    );
+
     drop(handle);
     ctrl.shutdown();
 }
