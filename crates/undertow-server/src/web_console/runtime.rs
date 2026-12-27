@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -22,8 +22,8 @@ use crate::web_console::error::ApiError;
 use crate::web_console::origin::apply_security_headers;
 use crate::web_console::state::SharedWebState;
 use crate::web_console::{
-    api_allowlist, api_cascade, api_files, api_fleet, api_memo, api_read, api_revocations,
-    api_terminal, api_tunnels, assets, auth, events, legacy,
+    api_allowlist, api_cascade, api_files, api_fleet, api_listeners, api_memo, api_read,
+    api_revocations, api_terminal, api_tunnels, assets, auth, events, legacy,
 };
 
 pub fn build_router(state: SharedWebState) -> Router {
@@ -106,11 +106,32 @@ pub fn build_router(state: SharedWebState) -> Router {
         )
         .route(
             "/api/v1/fleet/snapshot/preview",
-            post(api_fleet::post_preview_snapshot),
+            post(api_fleet::post_preview_snapshot)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
             "/api/v1/fleet/snapshot/import",
-            post(api_fleet::post_import_snapshot),
+            post(api_fleet::post_import_snapshot)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/fleet/snapshot/export",
+            post(api_fleet::post_export_snapshot),
+        )
+        // V4.5 Dynamic Multi-Protocol Server Listeners, Active Dials & Proxy Destination ACL
+        .route(
+            "/api/v1/listeners",
+            get(api_listeners::get_listeners).post(api_listeners::post_add_listener),
+        )
+        .route(
+            "/api/v1/listeners/{id}",
+            delete(api_listeners::delete_listener),
+        )
+        .route("/api/v1/dials", post(api_listeners::post_add_dial))
+        .route("/api/v1/dials/{id}", delete(api_listeners::delete_dial))
+        .route(
+            "/api/v1/proxy-acl",
+            get(api_listeners::get_proxy_acl).put(api_listeners::put_proxy_acl),
         )
         .route(
             "/api/v1/deliveries/{id}",

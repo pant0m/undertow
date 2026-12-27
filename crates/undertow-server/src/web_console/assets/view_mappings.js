@@ -5,9 +5,13 @@ window.UTViews.mappings = function (st, h) {
   const esc = h.esc;
   const tunnels = st.tunnels || [];
   const desired = st.desiredTunnels || [];
-  const allow = st.allowlist || { enforced: false, count: 0, items: [] };
+  const allow = st.allowlist || { enforced: false, count: 0, items: [], user_stats: [] };
+  const acl = (st.snapshot && st.snapshot.proxy_acl) || {
+    enabled: false, block_cloud_metadata: true, block_loopback: false, block_private_lan: false,
+    allow_rules: [], deny_rules: [], denied_count: 0
+  };
   const canManage = h.hasCap('tunnels_write');
-  const canAdmin = h.hasCap('fleet_admin');
+  const canAcl = h.hasCap('proxy_acl_admin');
 
   const cntSocks = tunnels.filter((t) => t.kind === 'socks').length;
   const cntFwd = tunnels.filter((t) => t.kind === 'forward').length;
@@ -19,37 +23,47 @@ window.UTViews.mappings = function (st, h) {
   const byId = Object.fromEntries((st.nodes || []).map((n) => [n.id, n]));
   const pendingDesired = desired.filter((d) => d.restore_status && d.restore_status.state !== 'active' && d.restore_status.state !== 'restored');
   const originUrl = window.location.origin;
+  const knockCmd = `curl -fsS -X POST ${originUrl}/api/v1/allowlist/knock -H "Authorization: Bearer $(cat <你的代理API密钥文件>)"`;
+  const showAllowBody = allow.enforced || (allow.items && allow.items.length > 0) || (allow.user_stats && allow.user_stats.length > 0) || st.showAllowGuide;
+  const showAclBody = acl.enabled || !!acl.load_error || (acl.denied_count || 0) > 0 || (acl.allow_rules && acl.allow_rules.length > 0) || (acl.deny_rules && acl.deny_rules.length > 0);
+
+  const fmtTtl = (secs) => {
+    if (secs === null || secs === undefined) return '';
+    if (secs < 60) return `${secs}s`;
+    if (secs < 3600) return `${Math.floor(secs / 60)}m ${secs % 60}s`;
+    return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
+  };
 
   return `<div class="bar">
     <div>
       <h1>代理与端口映射</h1>
-      <p class="sub mt-xs">箭头方向表示访问入口指向目标服务；新建规则默认在服务端重启后自动恢复（0600 持久化，已吊销节点不恢复）。</p>
+      <p class="sub mt-xs">单端口同时支持 SOCKS5 (TCP/UDP) 与 HTTP 代理；支持常驻自动恢复或限时自动关闭。</p>
     </div>
     <div class="row wrap">
       ${canManage && st.nodes.length ? `
-        <button class="btn" data-act="open-socks-modal">+ 新建 SOCKS5</button>
+        <button class="btn" data-act="open-socks-modal">+ 新建代理</button>
         <button class="btn primary" data-act="open-map-modal:${esc(st.selectedId && byId[st.selectedId] ? st.selectedId : st.nodes[0].id)}">+ 新建端口映射</button>
       ` : ''}
     </div>
   </div>
 
-  ${pendingDesired.length ? `<div class="notice warn">检测到 <b>${pendingDesired.length}</b> 条持久化隧道规则正在等待节点回连或恢复异常，详见下方持久化状态表。</div>` : ''}
+  ${pendingDesired.length ? `<div class="notice warn">有 <b>${pendingDesired.length}</b> 条常驻规则正在等待对应节点上线后自动恢复。</div>` : ''}
 
   <div class="dir-grid">
-    <button class="dir-card" data-act="map-kind:socks" aria-pressed="${st.mapFilterKind === 'socks'}">
-      <div class="bar"><span class="xs">动态多目标代理</span><span class="tag blue">${cntSocks} 条</span></div>
-      <div class="arrow-line"><span>控制服务器端口</span><span class="arr"></span><span>按请求目标决定</span></div>
-      <p class="xs">SOCKS5 TCP + UDP 转发，口令加密保存不进入投影。</p>
+    <button class="dir-card" data-act="map-kind-toggle:socks" aria-pressed="${st.mapFilterKind === 'socks'}">
+      <div class="bar"><span class="xs">SOCKS5 / HTTP 代理</span><span class="tag blue">${cntSocks} 条</span></div>
+      <div class="arrow-line"><span>控制端端口</span><span class="arr"></span><span>按请求目标决定</span></div>
+      <p class="xs">单端口自动识别 SOCKS5 (TCP/UDP) 与 HTTP 代理，密码加密保存、永不回显明文。</p>
     </button>
-    <button class="dir-card" data-act="map-kind:forward" aria-pressed="${st.mapFilterKind === 'forward'}">
+    <button class="dir-card" data-act="map-kind-toggle:forward" aria-pressed="${st.mapFilterKind === 'forward'}">
       <div class="bar"><span class="xs">正向映射 (Forward)</span><span class="tag blue">${cntFwd} 条</span></div>
-      <div class="arrow-line"><span>控制服务器端口</span><span class="arr"></span><span>节点内网目标</span></div>
-      <p class="xs">从控制服务器端口经目标节点访问其可达内网。</p>
+      <div class="arrow-line"><span>控制端端口</span><span class="arr"></span><span>节点内网目标</span></div>
+      <p class="xs">从控制端端口经目标节点访问其可达内网服务。</p>
     </button>
-    <button class="dir-card" data-act="map-kind:backward" aria-pressed="${st.mapFilterKind === 'backward'}">
+    <button class="dir-card" data-act="map-kind-toggle:backward" aria-pressed="${st.mapFilterKind === 'backward'}">
       <div class="bar"><span class="xs">反向映射 (Backward)</span><span class="tag blue">${cntBwd} 条</span></div>
-      <div class="arrow-line"><span>节点侧监听端口</span><span class="arr"></span><span>控制服务器目标</span></div>
-      <p class="xs">在节点侧监听并回传至控制服务器（后端无字节统计时显示未上报）。</p>
+      <div class="arrow-line"><span>节点侧端口</span><span class="arr"></span><span>控制端目标</span></div>
+      <p class="xs">在节点端监听并回传至控制端内网服务。</p>
     </button>
   </div>
 
@@ -57,41 +71,50 @@ window.UTViews.mappings = function (st, h) {
     <div class="card-head">
       <div class="row wrap">
         <h2>活跃代理与映射 <span class="xs">显示 ${list.length} / 全部 ${tunnels.length} 条</span></h2>
-        ${st.mapFilterNode !== 'all' ? `<span class="tag blue">筛选节点：${esc(st.mapFilterNode)} <button class="btn link sm" data-act="map-node:all">清除</button></span>` : ''}
+        ${st.mapFilterNode !== 'all' ? `<span class="tag blue">筛选节点：${esc(byId[st.mapFilterNode] ? ('#' + byId[st.mapFilterNode].numeric_id + ' ' + byId[st.mapFilterNode].hostname) : st.mapFilterNode)} <button class="btn link sm" data-act="map-node:all">清除</button></span>` : ''}
       </div>
       <div class="seg">
-        ${[['all', '全部'], ['socks', 'SOCKS5'], ['forward', '正向'], ['backward', '反向']].map(([k, l]) => `<button data-act="map-kind:${k}" aria-pressed="${st.mapFilterKind === k}">${l}</button>`).join('')}
+        ${[['all', '全部'], ['socks', '代理'], ['forward', '正向'], ['backward', '反向']].map(([k, l]) => `<button data-act="map-kind:${k}" aria-pressed="${st.mapFilterKind === k}">${l}</button>`).join('')}
       </div>
     </div>
     <div class="table-wrap">
       <table class="table">
-        <thead><tr><th>所属节点</th><th>类型</th><th>访问入口 → 目标服务</th><th>重启策略</th><th class="num">活跃连接</th><th class="num">发 / 收字节</th><th>操作</th></tr></thead>
+        <thead><tr><th>所属节点</th><th>类型</th><th>访问入口 → 目标服务</th><th>生命周期</th><th class="num">连接</th><th class="num">上行 / 下行</th><th>操作</th></tr></thead>
         <tbody>
           ${list.length ? list.map((t) => {
             const nd = byId[t.node_id];
-            const kLabel = t.kind === 'socks' ? 'SOCKS5' : t.kind === 'forward' ? '正向' : '反向';
+            const kLabel = t.kind === 'socks' ? 'SOCKS5 / HTTP' : t.kind === 'forward' ? '正向' : '反向';
+            const cleanTarget = String(t.source_label || '').replace(/^控制端\s*|^节点侧监听\s*/, '').trim();
             const stopAct = t.kind === 'socks'
               ? `stop-socks:${t.node_id}`
               : t.kind === 'forward'
                 ? `stop-fwd:${t.node_id}:${t.choice}`
                 : `stop-bwd:${t.node_id}:${t.choice}`;
+            const armKey = t.kind === 'socks' ? stopAct : `${stopAct}|${cleanTarget}`;
+            const armed = st.armedAct === armKey;
+            const liveRem = t.expires_at_ms
+              ? Math.max(0, Math.floor((Number(t.expires_at_ms) - Date.now()) / 1000))
+              : t.remaining_secs;
+            const ttlBadge = t.expires_at_ms
+              ? `<span class="tag warn" data-ttl-exp="${esc(t.expires_at_ms)}" title="到期时间：${esc(h.fmtTime(t.expires_at_ms))}">限时 · 剩 ${esc(fmtTtl(liveRem))}</span>`
+              : (t.desired_rule_id && canManage
+                  ? `<button class="tag ${t.auto_restore ? 'ok' : ''}" data-act="toggle-auto:${esc(t.desired_rule_id)}:${t.auto_restore ? '0' : '1'}" title="点击切换服务端重启后是否自动恢复">${t.auto_restore ? '常驻 · 自动恢复' : '仅本次会话'}</button>`
+                  : `<span class="tag ${t.auto_restore ? 'ok' : ''}">${t.auto_restore ? '常驻 · 自动恢复' : '仅本次会话'}</span>`);
             return `<tr>
-              <td><b>${esc(nd ? (nd.hostname || nd.id) : t.node_id)}</b><div class="xs mono">${esc(t.node_id)}</div></td>
+              <td><b>${esc(nd ? ('#' + nd.numeric_id + ' ' + (nd.hostname || nd.id)) : t.node_id)}</b><div class="xs mono">${esc(t.node_id)}</div></td>
               <td><span class="tag ${t.kind === 'socks' ? 'blue' : ''}">${kLabel}</span></td>
               <td><span class="mono">${esc(t.source_label)}</span> → <span class="mono">${esc(t.target_label)}</span></td>
-              <td>${t.desired_rule_id && canManage
-                ? `<button class="tag ${t.auto_restore ? 'ok' : ''}" data-act="toggle-auto:${esc(t.desired_rule_id)}:${t.auto_restore ? '0' : '1'}">${t.auto_restore ? '常驻 · 自动恢复' : '仅本次会话'}</button>`
-                : `<span class="tag ${t.auto_restore ? 'ok' : ''}">${t.auto_restore ? '常驻 · 自动恢复' : '仅本次会话'}</span>`}</td>
+              <td>${ttlBadge}</td>
               <td class="num">${esc(t.active_conns)}</td>
-              <td class="num">${t.tx_bytes !== null && t.tx_bytes !== undefined ? `${esc(h.fmtBytes(t.tx_bytes))} / ${esc(h.fmtBytes(t.rx_bytes))}` : '<span class="xs">未上报</span>'}</td>
+              <td class="num">${t.tx_bytes !== null && t.tx_bytes !== undefined ? `${esc(h.fmtBytes(t.tx_bytes))} / ${esc(h.fmtBytes(t.rx_bytes))}` : '<span class="xs" title="反向映射暂不统计字节数">—</span>'}</td>
               <td>
                 <div class="row gap-sm">
-                  <button class="btn link sm" data-act="snippet:${esc(t.kind)}:${esc(t.source_label)}">脱敏用法</button>
-                  ${canManage ? `<button class="btn danger-outline sm" data-act="${esc(stopAct)}">停止</button>` : ''}
+                  <button class="btn link sm" data-act="snippet:${esc(t.kind)}:${esc(t.source_label)}">用法</button>
+                  ${canManage ? `<button class="btn danger-outline sm ${armed ? 'armed' : ''}" data-act="${esc(stopAct)}" data-target="${esc(cleanTarget)}">${armed ? '再按确认停止' : '停止'}</button>` : ''}
                 </div>
               </td>
             </tr>`;
-          }).join('') : `<tr><td colspan="7" class="center-cell sub">当前筛选条件下没有活跃代理或端口映射。</td></tr>`}
+          }).join('') : `<tr><td colspan="7" class="center-cell sub">当前筛选条件下没有活跃代理或映射。</td></tr>`}
         </tbody>
       </table>
     </div>
@@ -100,27 +123,74 @@ window.UTViews.mappings = function (st, h) {
   <section class="card">
     <div class="card-head">
       <div class="row wrap">
-        <h2>入口动态 IP 白名单（独立 API Key 敲门 · OpenResty 兼容）</h2>
-        <span class="tag ${allow.enforced ? 'ok' : ''}">${allow.enforced ? '已开启入口拦截' : '默认关闭（未拦截）'}</span>
+        <h2>代理目标出口 ACL（SSRF 防护）</h2>
+        <span class="tag ${acl.load_error ? 'red' : acl.enabled ? 'ok' : ''}">${acl.load_error ? '加载异常 · 已故障封闭拦截' : acl.enabled ? '已开启拦截' : '已关闭（当前放行）'}</span>
+        ${acl.denied_count ? `<span class="tag warn" title="历史累计拦截次数">累计拦截 ${esc(acl.denied_count)} 次</span>` : ''}
       </div>
-      ${canAdmin ? `<button class="btn sm" data-act="allowlist-policy:${allow.enforced ? '0' : '1'}">${allow.enforced ? '关闭入口强制加白' : '开启入口强制加白'}</button>` : ''}
+      ${canAcl ? `<button class="btn sm" data-act="open-acl-modal">${acl.enabled ? '编辑策略' : '配置并启用'}</button>` : ''}
     </div>
-    <div class="card-body stack">
-      <p class="xs">仅作用于控制服务器入口的 SOCKS5 与正向映射端口（节点间与反向映射不受影响）。用户需使用 <code>operators.toml</code> 中与登录令牌完全隔离的独立 <code>api_key_sha256</code> 敲门加白：</p>
-      <div class="pre">curl -fsS -X POST ${esc(originUrl)}/api/v1/allowlist/knock -H "Authorization: Bearer $(cat my_proxy_api.key)"</div>
+    ${showAclBody ? `<div class="card-body stack">
+      ${acl.load_error ? `<div class="notice red">${esc(acl.load_error)}</div>` : ''}
+      <div class="row wrap gap-sm">
+        <span class="tag ${acl.enabled && acl.block_cloud_metadata ? 'ok' : ''}">云元数据 (169.254.169.254)：${acl.block_cloud_metadata ? (acl.enabled ? '拦截中' : '已配置（未生效）') : '放行'}</span>
+        <span class="tag ${acl.enabled && acl.block_loopback ? 'ok' : ''}">回环 (127.0.0.1 / ::1)：${acl.block_loopback ? (acl.enabled ? '拦截中' : '已配置（未生效）') : '放行'}</span>
+        ${acl.block_private_lan ? `<span class="tag ${acl.enabled ? 'warn' : ''}">私网段：${acl.enabled ? '拦截中' : '已配置（未生效）'}</span>` : ''}
+        ${(acl.allow_rules || []).length ? `<span class="tag ${acl.enabled ? 'blue' : ''}">仅允许：${esc(acl.allow_rules.join(', '))}${acl.enabled ? '' : '（未生效）'}</span>` : ''}
+        ${(acl.deny_rules || []).length ? `<span class="tag ${acl.enabled ? 'red' : ''}">禁止：${esc(acl.deny_rules.join(', '))}${acl.enabled ? '' : '（未生效）'}</span>` : ''}
+      </div>
+      <p class="xs">说明：对 IP 字面量由控制端实时判定，域名按名称规则匹配（若需限制解析后 IP 请配合节点 <code>--sandbox</code>）；仅对新建连接生效，不中断既有连接。</p>
+    </div>` : ''}
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="row wrap">
+        <h2>入口动态 IP 白名单与估算流量（API Key 敲门）</h2>
+        <span class="tag ${allow.enforced ? 'ok' : ''}">${allow.enforced ? '已开启入口拦截' : '默认关闭（未拦截）'}</span>
+        ${allow.count ? `<span class="tag blue">已加白 ${esc(allow.count)} 个 IP</span>` : ''}
+      </div>
+      <div class="row wrap">
+        ${!showAllowBody ? `<button class="btn ghost sm" data-act="toggle-allow-guide">展开敲门用法</button>` : (!allow.enforced && !(allow.items || []).length && !(allow.user_stats || []).length ? `<button class="btn ghost sm" data-act="toggle-allow-guide">收起</button>` : '')}
+        ${canAcl ? `<button class="btn sm ${allow.enforced && st.armedAct === 'allowlist-policy:0' ? 'armed' : ''}" data-act="allowlist-policy:${allow.enforced ? '0' : '1'}">${allow.enforced ? (st.armedAct === 'allowlist-policy:0' ? '再按确认关闭加白' : '关闭入口加白') : '开启入口加白'}</button>` : ''}
+      </div>
+    </div>
+    ${showAllowBody ? `<div class="card-body stack">
+      <p class="xs">仅作用于控制端入口的代理与正向映射端口（兼容 OpenResty）。使用独立的代理 API Key（默认初始化位于 <code>&lt;账号&gt;_proxy.key</code>，服务端仅存其 SHA-256 摘要）敲门后自动放行：</p>
+      <div class="code-wrap"><div class="pre">${esc(knockCmd)}</div><button class="copy-btn" data-copy="${esc(knockCmd)}">复制</button></div>
       <div class="table-wrap">
         <table class="table">
-          <thead><tr><th>已加白来源 IP</th><th>归属操作员</th><th class="num">剩余有效期</th><th>操作</th></tr></thead>
+          <thead><tr><th>已加白来源 IP</th><th>归属操作员</th><th class="num">剩余有效期</th>${canManage ? '<th>操作</th>' : ''}</tr></thead>
           <tbody>
-            ${(allow.items || []).length ? allow.items.map((a) => `<tr>
-              <td class="mono"><b>${esc(a.ip)}</b></td>
-              <td>${esc(a.owner)}</td>
-              <td class="num">${esc(a.remaining_secs)} s</td>
-              <td>${canManage ? `<button class="btn danger-outline sm" data-act="allowlist-revoke:${esc(a.ip)}">立即撤白</button>` : '<span class="xs">只读</span>'}</td>
-            </tr>`).join('') : `<tr><td colspan="4" class="center-cell sub">${h.hasCap('audit_detail') ? '当前暂无活跃白名单 IP（已登记条目：' + esc(allow.count) + '）。' : 'viewer 仅可见白名单总数：' + esc(allow.count) + ' 条。'}</td></tr>`}
+            ${(allow.items || []).length ? allow.items.map((a) => {
+              const revAct = 'allowlist-revoke:' + a.ip;
+              const armed = st.armedAct === revAct;
+              return `<tr>
+                <td class="mono"><b>${esc(a.ip)}</b></td>
+                <td>${esc(a.owner)}</td>
+                <td class="num">${esc(fmtTtl(a.remaining_secs))}</td>
+                ${canManage ? `<td><button class="btn danger-outline sm ${armed ? 'armed' : ''}" data-act="${esc(revAct)}">${armed ? '再按确认撤白' : '撤白'}</button></td>` : ''}
+              </tr>`;
+            }).join('') : `<tr><td colspan="${canManage ? 4 : 3}" class="center-cell sub">${h.hasCap('audit_detail') ? '暂无活跃白名单 IP（敲门后自动出现）。' : '当前共有 ' + esc(allow.count) + ' 个活跃白名单 IP。'}</td></tr>`}
           </tbody>
         </table>
       </div>
-    </div>
+      ${(allow.user_stats || []).length ? `<div class="stack">
+        <p class="xs">按加白来源 IP 归因的 TCP 流量估算（仅供观测参考；共享 NAT 下归属最近敲门者，不含 UDP 流量）：</p>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>归因操作员</th><th>最近来源 IP</th><th class="num">在线 IP</th><th class="num">活跃 / 总连接</th><th class="num">估算 TCP 上行 / 下行</th></tr></thead>
+            <tbody>
+              ${allow.user_stats.map((u) => `<tr>
+                <td><b>${esc(u.owner)}</b></td>
+                <td class="mono">${esc(u.last_ip || '—')}</td>
+                <td class="num">${esc(u.active_ips)}</td>
+                <td class="num">${esc(u.active_conns)} / ${esc(u.total_conns)}</td>
+                <td class="num">${esc(h.fmtBytes(u.tx_bytes))} / ${esc(h.fmtBytes(u.rx_bytes))}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>` : ''}
+    </div>` : ''}
   </section>`;
 };

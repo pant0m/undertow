@@ -2,17 +2,38 @@
 //! and single-use delivery download endpoints.
 
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use undertow_protocol::Sha256Hasher;
 
 use crate::operators::OperatorRole;
 use crate::web_console::error::ApiError;
 use crate::web_console::state::SharedWebState;
 
-const MAX_SNAPSHOT_HEX_LEN: usize = 64 * 1024 * 1024;
+/// Unified Web round-trip snapshot cap (12 MiB hex text fits comfortably inside the 16 MiB
+/// route-specific JSON body limit; larger cold-standby snapshots should use CLI `fleet-snapshot`).
+const MAX_SNAPSHOT_HEX_LEN: usize = 12 * 1024 * 1024;
+
+fn sha256_hex_str(s: &str) -> String {
+    let mut h = Sha256Hasher::new();
+    h.update(s.as_bytes());
+    hex::encode(h.finish())
+}
+
+fn delivery_put_err(e: anyhow::Error) -> ApiError {
+    if e.to_string().contains("delivery_budget_exceeded") {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "delivery_budget_exceeded",
+            "当前待领取的一次性交付项占用内存已达上限，请先领取旧文件或稍后重试。",
+        )
+    } else {
+        ApiError::unavailable("csprng_failed", "生成一次性交付 ID 失败。")
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct EnrollTokenReq {
@@ -24,6 +45,8 @@ pub struct EnrollTokenReq {
     pub scene: String,
     #[serde(default)]
     pub connect_addr: String,
+    #[serde(default)]
+    pub listener_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +70,10 @@ pub struct SnapshotHexReq {
     pub snapshot_hex: String,
     #[serde(default)]
     pub confirmed: bool,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_local_revision: Option<String>,
 }
 
 fn default_enroll_ttl() -> u64 {
@@ -63,34 +90,78 @@ pub async fn post_issue_enroll_token(
     Json(req): Json<EnrollTokenReq>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
+    let summary = st.controller.fleet_summary();
+    // P0-13: validate listener_id BEFORE minting any enroll token so stale references never
+    // produce orphaned tokens or fall back silently to mismatched protocol defaults.
+    let selected_listener = match req.listener_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(lid) => {
+            let found = st
+                .controller
+                .list_listeners()
+                .into_iter()
+                .find(|l| l.id == lid);
+            let Some(l) = found else {
+                return Err(ApiError::not_found(
+                    "所选监听器已不存在，请刷新列表后重新选择再签发凭证。",
+                ));
+            };
+            Some(l)
+        }
+        None => None,
+    };
+
+    let (up_wire, tls_enable, ws_path_opt, domain_opt, default_addr) =
+        if let Some(l) = selected_listener {
+            let up = match l.protocol.as_str() {
+                "quic" => "quic",
+                "ws" | "wss" => "ws",
+                "http" | "https" => "http",
+                _ => "raw",
+            };
+            (
+                up,
+                l.tls_enable || l.protocol == "wss" || l.protocol == "quic",
+                l.ws_path,
+                if l.domain.is_empty() { None } else { Some(l.domain) },
+                Some(l.local_addr),
+            )
+        } else {
+            let up = match req.scene.trim().to_ascii_lowercase().as_str() {
+                "quic" => "quic",
+                "wss" => "ws",
+                "ws" => "ws",
+                _ => "raw",
+            };
+            let tls = matches!(req.scene.trim().to_ascii_lowercase().as_str(), "wss" | "quic")
+                || summary.tls_enable;
+            (up, tls, None, None, summary.listen_addr.clone())
+        };
+    let mut net_extra = String::new();
+    if tls_enable {
+        net_extra.push_str("tls_enable = true\n");
+    }
+    if let Some(wp) = ws_path_opt {
+        net_extra.push_str(&format!("ws_path = {:?}\n", wp));
+    }
+    if let Some(d) = domain_opt {
+        net_extra.push_str(&format!("domain = {:?}\n", d));
+    }
+    let connect_target = if !req.connect_addr.trim().is_empty() {
+        req.connect_addr.trim().to_string()
+    } else {
+        default_addr.unwrap_or_else(|| "<SERVER_HOST:PORT>".to_string())
+    };
+    // P0-13: `enroll_token_file` belongs under `[fleet]` (strict `NodeFileConfig` schema).
+    // Locked A4: generated node.toml defaults to automatic reconnect (3s base, 30s backoff max).
+    let node_toml = format!(
+        "version = 2\n\n[network]\nconnect = {:?}\nup = {:?}\n{}reconnect = 3\n\n[security]\nserver_pubkey = {:?}\nid_file = \"node.id\"\n\n[fleet]\nenroll_token_file = \"enroll.token\"\n\n[lifecycle]\nreconnect_base_secs = 3\nreconnect_max_secs = 30\n",
+        connect_target, up_wire, net_extra, summary.server_pubkey
+    );
+
     let (serial, expires_at, token_hex) = st
         .controller
         .fleet_issue_enroll_token_mem(req.ttl_secs, req.scopes, Some(&p.actor))
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-
-    let summary = st.controller.fleet_summary();
-    let up_wire = match req.scene.trim().to_ascii_lowercase().as_str() {
-        "quic" => "quic",
-        "wss" | "ws" => "ws",
-        _ => "raw",
-    };
-    let tls_line = if up_wire == "ws" || summary.tls_enable {
-        "tls_enable = true\n"
-    } else {
-        ""
-    };
-    let connect_target = if !req.connect_addr.trim().is_empty() {
-        req.connect_addr.trim().to_string()
-    } else {
-        summary
-            .listen_addr
-            .unwrap_or_else(|| "<SERVER_HOST:PORT>".to_string())
-    };
-    // Locked A4: generated node.toml defaults to automatic reconnect (3s base, 30s backoff max).
-    let node_toml = format!(
-        "version = 2\n\n[network]\nconnect = {:?}\nup = {:?}\n{}reconnect = 3\n\n[security]\nserver_pubkey = {:?}\nenroll_token_file = \"enroll.token\"\nid_file = \"node.id\"\n\n[lifecycle]\nreconnect_base_secs = 3\nreconnect_max_secs = 30\n",
-        connect_target, up_wire, tls_line, summary.server_pubkey
-    );
 
     let token_delivery_id = st
         .deliveries
@@ -100,7 +171,7 @@ pub async fn post_issue_enroll_token(
             "text/plain; charset=utf-8".to_string(),
             format!("{token_hex}\n").into_bytes(),
         )
-        .map_err(|_| ApiError::unavailable("csprng_failed", "生成一次性交付 ID 失败。"))?;
+        .map_err(delivery_put_err)?;
     let config_delivery_id = st
         .deliveries
         .put(
@@ -109,7 +180,7 @@ pub async fn post_issue_enroll_token(
             "application/toml; charset=utf-8".to_string(),
             node_toml.into_bytes(),
         )
-        .map_err(|_| ApiError::unavailable("csprng_failed", "生成配置文件交付 ID 失败。"))?;
+        .map_err(delivery_put_err)?;
 
     st.next_event_rev();
     Ok((
@@ -151,7 +222,7 @@ pub async fn post_issue_cert(
             "text/plain; charset=utf-8".to_string(),
             format!("{bundle_hex}\n").into_bytes(),
         )
-        .map_err(|_| ApiError::unavailable("csprng_failed", "生成交付 ID 失败。"))?;
+        .map_err(delivery_put_err)?;
 
     st.next_event_rev();
     Ok((
@@ -187,7 +258,7 @@ pub async fn post_issue_restore_grant(
             "text/plain; charset=utf-8".to_string(),
             format!("{grant_hex}\n").into_bytes(),
         )
-        .map_err(|_| ApiError::unavailable("csprng_failed", "生成交付 ID 失败。"))?;
+        .map_err(delivery_put_err)?;
     st.next_event_rev();
     Ok((
         StatusCode::CREATED,
@@ -206,19 +277,22 @@ pub async fn post_preview_snapshot(
     Json(req): Json<SnapshotHexReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
-    if req.snapshot_hex.len() > MAX_SNAPSHOT_HEX_LEN {
+    let trimmed = req.snapshot_hex.trim();
+    if trimmed.len() > MAX_SNAPSHOT_HEX_LEN {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "snapshot_too_large",
-            "快照超过最大允许体积。",
+            "快照超过 Web 入口上限（12 MiB），请改用 CLI `fleet-snapshot` 命令恢复。",
         ));
     }
     let preview = st
         .controller
-        .fleet_preview_snapshot_hex(&req.snapshot_hex)
+        .fleet_preview_snapshot_hex(trimmed)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let snapshot_sha256 = sha256_hex_str(trimmed);
     Ok(Json(json!({
         "preview": preview,
+        "snapshot_sha256": snapshot_sha256,
         "confidential_warning": "FleetStateSnapshot 含节点 envelope_key 密钥材料，仅使用本机信任根验签，导入不会撤销任何现有吊销记录。",
     })))
 }
@@ -232,16 +306,58 @@ pub async fn post_import_snapshot(
     if !req.confirmed {
         return Err(ApiError::bad_request("导入冷备快照必须先核验预览并确认 confirmed: true。"));
     }
-    if req.snapshot_hex.len() > MAX_SNAPSHOT_HEX_LEN {
+    let trimmed = req.snapshot_hex.trim();
+    if trimmed.len() > MAX_SNAPSHOT_HEX_LEN {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "snapshot_too_large",
-            "快照超过最大允许体积。",
+            "快照超过 Web 入口上限（12 MiB），请改用 CLI `fleet-snapshot` 命令恢复。",
+        ));
+    }
+    // P0-09: Bind confirmation strictly to the exact previewed SHA-256 and local revision.
+    let actual_sha = sha256_hex_str(trimmed);
+    let exp_sha = req
+        .expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request("导入快照必须携带预览返回的 expected_sha256 校验摘要。")
+        })?;
+    if !exp_sha.eq_ignore_ascii_case(&actual_sha) {
+        return Err(ApiError::conflict(
+            "snapshot_content_changed",
+            "提交的快照内容与已核验预览不一致，请重新点击「先验签预览」后再导入。",
+        ));
+    }
+    let exp_rev = req
+        .expected_local_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request("导入快照必须携带预览返回的 expected_local_revision 版本号。")
+        })?;
+    let cur_rev = st.controller.fleet_summary().revision;
+    if exp_rev != cur_rev {
+        return Err(ApiError::conflict(
+            "fleet_revision_changed",
+            format!("本机集群状态已更新（v{exp_rev} -> v{cur_rev}），请重新预览差异后再确认导入。"),
+        ));
+    }
+    let preview = st
+        .controller
+        .fleet_preview_snapshot_hex(trimmed)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if preview.binding_conflicts > 0 {
+        return Err(ApiError::conflict(
+            "binding_conflicts_detected",
+            format!("检测到 {} 处节点身份绑定冲突，已阻止导入以避免覆盖既有信任关系。", preview.binding_conflicts),
         ));
     }
     let rev = st
         .controller
-        .fleet_import_snapshot_hex(&req.snapshot_hex, Some(&p.actor))
+        .fleet_import_snapshot_hex(trimmed, Some(&p.actor))
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     st.next_event_rev();
     Ok(Json(json!({
@@ -250,12 +366,58 @@ pub async fn post_import_snapshot(
     })))
 }
 
+pub async fn post_export_snapshot(
+    State(st): State<SharedWebState>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
+    let (rev, node_count, snap_hex) = st
+        .controller
+        .fleet_export_snapshot_hex_mem(Some(&p.actor))
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if snap_hex.len() > MAX_SNAPSHOT_HEX_LEN {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "snapshot_too_large",
+            "冷备快照体积超过 Web 往返上限（12 MiB），请改用 CLI `fleet-snapshot` 命令导出与恢复。",
+        ));
+    }
+    let delivery_id = st
+        .deliveries
+        .put(
+            p.actor.clone(),
+            format!("fleet-snapshot-rev{rev}.hex"),
+            "text/plain; charset=utf-8".to_string(),
+            format!("{snap_hex}\n").into_bytes(),
+        )
+        .map_err(delivery_put_err)?;
+    st.next_event_rev();
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "revision": rev.to_string(),
+            "node_count": node_count,
+            "snapshot_delivery_id": delivery_id,
+            "confidential_warning": "此快照包含节点 envelope_key 密钥材料，属机密冷备资产！拉取后请立即设为 0600 离线妥善保管，严禁公开传输。",
+        })),
+    ))
+}
+
 /// Consumes a one-time delivery item (second fetch returns 404). Bound strictly to issuing actor.
+/// P1-02: explicitly rejects HEAD so probing never silently consumes a one-time secret.
 pub async fn get_one_time_delivery(
     State(st): State<SharedWebState>,
+    method: Method,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
+    if method != Method::GET {
+        return Err(ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "一次性交付接口仅支持 GET 拉取（禁止 HEAD 探测）。",
+        ));
+    }
     let p = st.authenticate_read(&headers, true)?;
     p.require_manage(st.mode, OperatorRole::Admin)?;
     let (filename, content_type, bytes) = st

@@ -42,6 +42,21 @@ pub async fn get_snapshot(
     let forward_count = st.controller.all_forward_services().len();
     let backward_count = st.controller.all_backward_services().len();
     let desired_tunnels = st.controller.desired_tunnels();
+    let all_listeners = st.controller.list_listeners();
+    let all_dials = st.controller.list_active_dials();
+    let listeners_count = all_listeners.len();
+    let active_dials_count = all_dials.len();
+    let listeners_load_error = st.controller.listeners_load_error();
+    let mut proxy_acl = st.controller.proxy_acl_view();
+    // P1-05: redact detailed listener targets & custom ACL rule lists for read-only viewer/shared accounts.
+    let is_viewer_only = p.is_shared || p.role == OperatorRole::Viewer;
+    let (listeners, active_dials) = if is_viewer_only {
+        proxy_acl.allow_rules.clear();
+        proxy_acl.deny_rules.clear();
+        (Vec::new(), Vec::new())
+    } else {
+        (all_listeners, all_dials)
+    };
     let audit_health = st.controller.audit_health();
 
     Ok(Json(SnapshotView {
@@ -55,12 +70,18 @@ pub async fn get_snapshot(
         forward_count,
         backward_count,
         desired_tunnels,
+        listeners_count,
+        active_dials_count,
+        listeners_load_error,
+        listeners,
+        active_dials,
+        proxy_acl,
         fleet: fleet.clone(),
         audit_health,
         operators_configured: ops_cfg,
         operators_healthy: ops_healthy,
         operators_error: ops_err,
-        capabilities: p.capabilities(st.mode, fleet.read_only),
+        capabilities: p.capabilities(st.mode, fleet.enabled, fleet.read_only, fleet.enroll_enabled),
     }))
 }
 
@@ -105,6 +126,7 @@ pub async fn get_nodes(
         } else {
             Some(n.parent_uuid.clone())
         };
+        let (rtt_ms, reconnect_count) = st.controller.node_rtt(&n.uuid);
         items.push(NodeView {
             id: n.uuid.clone(),
             numeric_id: n.id_num,
@@ -123,6 +145,8 @@ pub async fn get_nodes(
             observed_ms: obs.last_observed_ms,
             descendants_count: descendants,
             session_busy: st.controller.is_node_session_active(&n.uuid),
+            rtt_ms,
+            reconnect_count,
         });
     }
     Ok(Json(json!({ "items": items })))
@@ -155,6 +179,7 @@ pub async fn get_node_detail(
     } else {
         Some(n.parent_uuid.clone())
     };
+    let (rtt_ms, reconnect_count) = st.controller.node_rtt(&n.uuid);
     Ok(Json(NodeView {
         id: n.uuid.clone(),
         numeric_id: n.id_num,
@@ -173,6 +198,8 @@ pub async fn get_node_detail(
         observed_ms: obs.last_observed_ms,
         descendants_count: descendants,
         session_busy: st.controller.is_node_session_active(&n.uuid),
+        rtt_ms,
+        reconnect_count,
     }))
 }
 
@@ -195,7 +222,7 @@ pub async fn get_tunnels(
             node_id: s.node_uuid,
             kind: "socks",
             choice: None,
-            source_label: format!("控制服务器 {addr_s}"),
+            source_label: format!("控制端 {addr_s}"),
             target_label: "按请求目标决定".to_string(),
             active_conns: s.active_conns.to_string(),
             tx_bytes: Some(s.metrics.tx_bytes.to_string()),
@@ -203,6 +230,8 @@ pub async fn get_tunnels(
             has_auth: !s.username.is_empty() || !s.password.is_empty(),
             auto_restore: matched.map(|d| d.auto_restore).unwrap_or(false),
             desired_rule_id: matched.map(|d| d.id.clone()),
+            expires_at_ms: matched.and_then(|d| d.expires_at_ms),
+            remaining_secs: matched.and_then(|d| d.remaining_secs),
             state: "on",
         });
     }
@@ -218,7 +247,7 @@ pub async fn get_tunnels(
             node_id: f.node_uuid,
             kind: "forward",
             choice: Some(f.choice),
-            source_label: format!("控制服务器 {addr_s}"),
+            source_label: format!("控制端 {addr_s}"),
             target_label: format!("节点内网 {}", f.remote_addr),
             active_conns: f.active_conns.to_string(),
             tx_bytes: Some(f.metrics.tx_bytes.to_string()),
@@ -226,6 +255,8 @@ pub async fn get_tunnels(
             has_auth: false,
             auto_restore: matched.map(|d| d.auto_restore).unwrap_or(false),
             desired_rule_id: matched.map(|d| d.id.clone()),
+            expires_at_ms: matched.and_then(|d| d.expires_at_ms),
+            remaining_secs: matched.and_then(|d| d.remaining_secs),
             state: "on",
         });
     }
@@ -241,13 +272,15 @@ pub async fn get_tunnels(
             kind: "backward",
             choice: Some(b.choice),
             source_label: format!("节点侧监听 {}", b.rport),
-            target_label: format!("控制服务器 {}", b.lport),
+            target_label: format!("控制端 {}", b.lport),
             active_conns: b.active_conns.to_string(),
             tx_bytes: None,
             rx_bytes: None,
             has_auth: false,
             auto_restore: matched.map(|d| d.auto_restore).unwrap_or(false),
             desired_rule_id: matched.map(|d| d.id.clone()),
+            expires_at_ms: matched.and_then(|d| d.expires_at_ms),
+            remaining_secs: matched.and_then(|d| d.remaining_secs),
             state: "on",
         });
     }

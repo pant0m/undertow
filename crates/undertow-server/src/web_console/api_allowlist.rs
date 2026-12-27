@@ -148,11 +148,13 @@ pub async fn get_allowlist(
     let p = st.authenticate_read(&headers, false)?;
     let enforced = st.controller.allowlist_enforced();
     let all = st.controller.allowlist_list();
+    let all_stats = st.controller.allowlist_user_stats();
     if p.is_shared || p.role == OperatorRole::Viewer {
         return Ok(Json(json!({
             "enforced": enforced,
             "count": all.len(),
             "items": [],
+            "user_stats": [],
         })));
     }
     let items: Vec<_> = if p.role == OperatorRole::Admin {
@@ -160,10 +162,16 @@ pub async fn get_allowlist(
     } else {
         all.into_iter().filter(|e| e.owner == p.actor).collect()
     };
+    let user_stats: Vec<_> = if p.role == OperatorRole::Admin {
+        all_stats
+    } else {
+        all_stats.into_iter().filter(|s| s.owner == p.actor).collect()
+    };
     Ok(Json(json!({
         "enforced": enforced,
         "count": items.len(),
         "items": items,
+        "user_stats": user_stats,
     })))
 }
 

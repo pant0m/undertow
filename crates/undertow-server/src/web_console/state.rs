@@ -34,11 +34,63 @@ pub struct WebState {
     pub staging_dir: std::path::PathBuf,
     pub staging_max_bytes: u64,
     pub(super) event_rev: AtomicU64,
+    memo_lock: tokio::sync::Mutex<()>,
+    view_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl WebState {
+    pub(super) fn new_sync_primitives() -> (tokio::sync::Mutex<()>, tokio::sync::watch::Sender<u64>) {
+        (tokio::sync::Mutex::new(()), tokio::sync::watch::channel(1).0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_parts(
+        controller: Controller,
+        mode: WebConsoleMode,
+        origin: OriginPolicy,
+        operators: Option<OperatorRegistry>,
+        fallback_token: String,
+        instance_id: String,
+        file_root: Option<std::path::PathBuf>,
+        staging_dir: std::path::PathBuf,
+        staging_max_bytes: u64,
+        memo_lock: tokio::sync::Mutex<()>,
+        view_tx: tokio::sync::watch::Sender<u64>,
+    ) -> Self {
+        Self {
+            controller,
+            mode,
+            origin,
+            operators,
+            fallback_token,
+            sessions: SessionStore::default(),
+            rate_limiter: LoginRateLimiter::default(),
+            idempotency: IdempotencyStore::default(),
+            deliveries: OneTimeDeliveryStore::default(),
+            observations: NodeObservationStore::default(),
+            file_jobs: FileJobStore::default(),
+            instance_id,
+            file_root,
+            staging_dir,
+            staging_max_bytes,
+            event_rev: AtomicU64::new(1),
+            memo_lock,
+            view_tx,
+        }
+    }
+
+    pub async fn lock_memo(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.memo_lock.lock().await
+    }
+
+    pub fn subscribe_view_rev(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.view_tx.subscribe()
+    }
+
     pub fn next_event_rev(&self) -> u64 {
-        self.event_rev.fetch_add(1, Ordering::Relaxed) + 1
+        let rev = self.event_rev.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.view_tx.send(rev);
+        rev
     }
 
     pub fn current_event_rev(&self) -> u64 {

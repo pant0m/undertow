@@ -12,6 +12,7 @@ mod api_allowlist;
 mod api_cascade;
 mod api_files;
 mod api_fleet;
+mod api_listeners;
 mod api_memo;
 mod api_read;
 mod api_revocations;
@@ -41,14 +42,10 @@ use undertow_transport::{read_private_secret, tls::build_server_tls_config, writ
 
 use crate::app::Controller;
 use crate::operators::OperatorRegistry;
-use crate::web_console::api_files::FileJobStore;
 use crate::web_console::origin::OriginPolicy;
 pub use crate::web_console::policy::WebConsoleMode;
-use crate::web_console::sessions::{
-    random_hex_32, IdempotencyStore, LoginRateLimiter, OneTimeDeliveryStore, SessionStore,
-};
+use crate::web_console::sessions::random_hex_32;
 use crate::web_console::state::WebState;
-use crate::web_console::views::NodeObservationStore;
 
 const DEFAULT_STAGING_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 
@@ -199,24 +196,20 @@ pub async fn spawn_web_console_v4(
         std::env::temp_dir().join(format!("undertow-web-staging-{}", std::process::id()))
     });
 
-    let state = Arc::new(WebState {
+    let (memo_lock, view_tx) = WebState::new_sync_primitives();
+    let state = Arc::new(WebState::from_parts(
         controller,
-        mode: opts.mode,
+        opts.mode,
         origin,
-        operators: opts.operators,
-        fallback_token: fallback_token.clone(),
-        sessions: SessionStore::default(),
-        rate_limiter: LoginRateLimiter::default(),
-        idempotency: IdempotencyStore::default(),
-        deliveries: OneTimeDeliveryStore::default(),
-        observations: NodeObservationStore::default(),
-        file_jobs: FileJobStore::default(),
+        opts.operators,
+        fallback_token.clone(),
         instance_id,
-        file_root: opts.file_root,
+        opts.file_root,
         staging_dir,
-        staging_max_bytes: opts.staging_max_bytes.max(1024 * 1024),
-        event_rev: std::sync::atomic::AtomicU64::new(1),
-    });
+        opts.staging_max_bytes.max(1024 * 1024),
+        memo_lock,
+        view_tx,
+    ));
 
     let router = runtime::build_router(state.clone());
     let task = runtime::spawn_http_server(listener, router, state, tls_acceptor);

@@ -85,7 +85,13 @@ impl Principal {
         self.require_manage(mode, OperatorRole::Admin)
     }
 
-    pub fn capabilities(&self, mode: WebConsoleMode, fleet_read_only: bool) -> Vec<CapabilityItem> {
+    pub fn capabilities(
+        &self,
+        mode: WebConsoleMode,
+        fleet_enabled: bool,
+        fleet_read_only: bool,
+        enroll_enabled: bool,
+    ) -> Vec<CapabilityItem> {
         let cap = |name: &'static str, res: Result<(), ApiError>| match res {
             Ok(()) => CapabilityItem {
                 name,
@@ -98,11 +104,17 @@ impl Principal {
                 reason_code: Some(e.code),
             },
         };
-        let fleet_write = if fleet_read_only {
-            Err(ApiError::forbidden(
-                "fleet_read_only",
-                "当前处于冷备只读模式。",
-            ))
+        let fleet_write = if !fleet_enabled {
+            Err(ApiError::forbidden("fleet_disabled", "当前未启用证书集群（--enable-fleet）。"))
+        } else if fleet_read_only {
+            Err(ApiError::forbidden("fleet_read_only", "当前处于冷备只读模式。"))
+        } else {
+            self.require_manage(mode, OperatorRole::Admin)
+        };
+        let enroll_write = if fleet_read_only {
+            Err(ApiError::forbidden("fleet_read_only", "当前处于冷备只读模式。"))
+        } else if fleet_enabled && !enroll_enabled {
+            Err(ApiError::forbidden("enroll_disabled", "在线注册功能已关闭。"))
         } else {
             self.require_manage(mode, OperatorRole::Admin)
         };
@@ -113,6 +125,9 @@ impl Principal {
             cap("files_transfer", self.require_manage(mode, OperatorRole::Operator)),
             cap("node_shutdown", self.require_manage(mode, OperatorRole::Admin)),
             cap("node_revoke", self.require_manage(mode, OperatorRole::Admin)),
+            cap("listeners_admin", self.require_manage(mode, OperatorRole::Admin)),
+            cap("proxy_acl_admin", self.require_manage(mode, OperatorRole::Admin)),
+            cap("enroll_admin", enroll_write),
             cap("fleet_admin", fleet_write),
             cap("web_terminal", self.require_exec(mode)),
             CapabilityItem {

@@ -10,6 +10,8 @@ use crate::app::fleet_api::FleetSummary;
 use crate::audit::AuditHealth;
 use crate::operators::OperatorRole;
 use crate::services::desired_tunnels::DesiredTunnelView;
+use crate::services::listeners::{ActiveDialView, ServerListenerView};
+use crate::services::proxy_acl::ProxyAclView;
 use crate::web_console::policy::CapabilityItem;
 
 pub fn now_unix_ms() -> u64 {
@@ -106,6 +108,9 @@ pub struct NodeView {
     pub observed_ms: u64,
     pub descendants_count: usize,
     pub session_busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    pub reconnect_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,6 +131,10 @@ pub struct TunnelServiceView {
     pub auto_restore: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desired_rule_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_secs: Option<u64>,
     pub state: &'static str,
 }
 
@@ -141,6 +150,13 @@ pub struct SnapshotView {
     pub forward_count: usize,
     pub backward_count: usize,
     pub desired_tunnels: Vec<DesiredTunnelView>,
+    pub listeners_count: usize,
+    pub active_dials_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listeners_load_error: Option<String>,
+    pub listeners: Vec<ServerListenerView>,
+    pub active_dials: Vec<ActiveDialView>,
+    pub proxy_acl: ProxyAclView,
     pub fleet: FleetSummary,
     pub audit_health: AuditHealth,
     pub operators_configured: bool,

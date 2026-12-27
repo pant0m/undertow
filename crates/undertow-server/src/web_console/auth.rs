@@ -196,7 +196,7 @@ pub async fn get_session(
         auth_revision: p.auth_revision.to_string(),
         expires_ms: p.expires_unix_ms,
         csrf_token: p.csrf_token.clone(),
-        capabilities: p.capabilities(st.mode, fleet.read_only),
+        capabilities: p.capabilities(st.mode, fleet.enabled, fleet.read_only, fleet.enroll_enabled),
     }))
 }
 

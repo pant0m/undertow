@@ -5,26 +5,35 @@ window.UTViews.terminal = function (st, h) {
   const esc = h.esc;
   const term = st.terminal;
   if (!term) return '';
+  const isSsh = term.kind === 'ssh';
   return `<div class="backdrop" data-act="noop">
     <div class="modal wide" role="dialog" aria-modal="true" aria-label="目标锁定交互终端">
       <div class="modal-head">
         <div>
-          <h2>目标锁定终端 · ${esc(term.nodeLabel)}</h2>
-          <p class="xs">切换拓扑不会改变此终端目标 · 具名 admin · --web-allow-exec · 输入输出不落盘审计</p>
+          <h2>${isSsh ? 'SSH 终端' : 'Shell 终端'} · ${esc(term.nodeLabel)}</h2>
+          <p class="xs">目标节点已锁定，后台切换页面不改变目标 · 输入输出绝不落盘审计</p>
         </div>
-        <button class="btn danger-outline sm" data-act="term:close">结束并关闭会话</button>
+        <button class="btn danger-outline sm" data-act="term:close">断开并关闭</button>
       </div>
       <div class="modal-body">
-        <div class="notice">节点侧 <code>ShellResize</code> 暂未实现真 PTY 缩放，当前为诚实标准行交互，暂不承诺 <code>vim</code>/<code>htop</code> 全屏渲染。</div>
-        ${term.statusMsg ? `<div class="notice ${term.error ? 'red' : 'ok'}">${esc(term.statusMsg)}</div>` : ''}
-        <div class="term-out" id="term-out">${esc(term.output)}</div>
-        <div class="term-in-row">
-          <input id="term-in" class="term-in" placeholder="输入命令后按回车发送（如 whoami、id、uname -a）…" ${term.connected ? '' : 'disabled'}>
-          <button class="btn primary" data-act="term:send" ${term.connected ? '' : 'disabled'}>发送</button>
-        </div>
+        ${isSsh && term.awaitingSsh ? `
+          <div class="notice">经节点 <b>${esc(term.nodeLabel)}</b> 跳板登录目标 SSH；密码仅用于本次握手，绝不写入日志。</div>
+          <div class="field"><label for="ssh-addr">目标 SSH 地址 (host:port)</label><input id="ssh-addr" class="input mono" value="${esc(term.sshAddr || '')}" placeholder="10.0.0.10:22" autofocus></div>
+          <div class="field"><label for="ssh-user">用户名</label><input id="ssh-user" class="input" value="${esc(term.sshUser || '')}" placeholder="root"></div>
+          <div class="field"><label for="ssh-pass">密码</label><input id="ssh-pass" class="input" type="password"></div>
+          <button class="btn primary" data-act="term:ssh-connect">连接 SSH</button>
+        ` : `
+          <p class="xs">支持常规命令行交互（如 whoami、ls、curl）；暂不支持 vim/top 等全屏界面。</p>
+          ${term.statusMsg ? `<div class="notice ${term.error ? 'red' : 'ok'}">${esc(term.statusMsg)}</div>` : ''}
+          <div class="term-out" id="term-out">${esc(term.output)}</div>
+          <div class="term-in-row">
+            <input id="term-in" class="term-in" placeholder="输入命令后按 Enter 发送…" ${term.connected ? '' : 'disabled'}>
+            <button class="btn primary" data-act="term:send" ${term.connected ? '' : 'disabled'}>发送</button>
+          </div>
+        `}
       </div>
       <div class="modal-foot">
-        <span class="xs mr-auto">关闭窗口将立即向节点发送 ShellExit</span>
+        <span class="xs mr-auto">Enter 发送命令 · Esc 或关闭窗口立即结束远端会话</span>
         <button class="btn danger-outline" data-act="term:close">关闭终端</button>
       </div>
     </div>

@@ -96,6 +96,9 @@ pub async fn put_node_memo(
         ));
     }
 
+    // Serialize If-Match check + remote add_memo + version bump (P0-11) so only one concurrent
+    // writer against a given ETag can ever commit.
+    let _memo_guard = st.lock_memo().await;
     let cur_ver = st.observations.memo_version(&id);
     if if_match != format!("v{cur_ver}") {
         return Err(ApiError::precondition_failed(
@@ -111,6 +114,7 @@ pub async fn put_node_memo(
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "memo_send_failed", e.to_string()))?;
 
     let new_ver = st.observations.bump_memo_version(&id);
+    drop(_memo_guard);
     st.next_event_rev();
     st.controller.audit_event(
         AuditEvent::new(AuditAction::OperatorCommand, AuditOutcome::Success)

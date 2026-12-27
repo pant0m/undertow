@@ -18,6 +18,9 @@ const MAX_FAILS_PER_SOURCE: usize = 5;
 const MAX_FAILS_GLOBAL: usize = 30;
 const IDEMPOTENCY_TTL: Duration = Duration::from_secs(10 * 60);
 const DELIVERY_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_DELIVERY_ITEMS: usize = 128;
+const MAX_TOTAL_DELIVERY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ACTOR_DELIVERY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SessionRecord {
@@ -283,6 +286,18 @@ impl OneTimeDeliveryStore {
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
         g.retain(|_, v| now.duration_since(v.created_at) < DELIVERY_TTL);
+        let total_bytes: usize = g.values().map(|v| v.bytes.len()).sum();
+        let actor_bytes: usize = g
+            .values()
+            .filter(|v| v.owner_actor == owner_actor)
+            .map(|v| v.bytes.len())
+            .sum();
+        if g.len() >= MAX_DELIVERY_ITEMS
+            || total_bytes.saturating_add(bytes.len()) > MAX_TOTAL_DELIVERY_BYTES
+            || actor_bytes.saturating_add(bytes.len()) > MAX_ACTOR_DELIVERY_BYTES
+        {
+            anyhow::bail!("delivery_budget_exceeded");
+        }
         g.insert(
             id.clone(),
             DeliveryItem {

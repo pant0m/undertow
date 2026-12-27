@@ -44,6 +44,8 @@ pub async fn get_events(
     let mut ctrl_rx = st.controller.subscribe_events();
     let mut audit_rx = st.controller.subscribe_audit();
     let mut shutdown_rx = st.controller.subscribe_root_online();
+    let mut epoch_rx = st.controller.subscribe_epoch();
+    let mut view_rx = st.subscribe_view_rev();
     let actor = principal.actor.clone();
     let role = principal.role;
     let is_shared = principal.is_shared;
@@ -66,6 +68,30 @@ pub async fn get_events(
                         .id(format!("{}.{rev}", st.instance_id))
                         .event("view.changed")
                         .data(json!({"revision": rev.to_string(), "resource": "snapshot"}).to_string());
+                    if tx.send(ev).await.is_err() { break; }
+                }
+                Ok(()) = epoch_rx.changed() => {
+                    if !session_still_valid(&st, cookie_sid.as_deref(), &actor, role, is_shared, auth_rev) {
+                        let _ = tx.send(Event::default().event("auth.expired").data("{\"reason\":\"session_invalid\"}")).await;
+                        break;
+                    }
+                    let rev = st.current_event_rev().max(*epoch_rx.borrow());
+                    let ev = Event::default()
+                        .id(format!("{}.{rev}", st.instance_id))
+                        .event("view.changed")
+                        .data(json!({"revision": rev.to_string(), "resource": "state"}).to_string());
+                    if tx.send(ev).await.is_err() { break; }
+                }
+                Ok(()) = view_rx.changed() => {
+                    if !session_still_valid(&st, cookie_sid.as_deref(), &actor, role, is_shared, auth_rev) {
+                        let _ = tx.send(Event::default().event("auth.expired").data("{\"reason\":\"session_invalid\"}")).await;
+                        break;
+                    }
+                    let rev = *view_rx.borrow();
+                    let ev = Event::default()
+                        .id(format!("{}.{rev}", st.instance_id))
+                        .event("view.changed")
+                        .data(json!({"revision": rev.to_string(), "resource": "view"}).to_string());
                     if tx.send(ev).await.is_err() { break; }
                 }
                 res = ctrl_rx.recv() => {

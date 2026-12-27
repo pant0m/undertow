@@ -1,6 +1,6 @@
 //! SOCKS5, Forward, Backward, and Desired-Tunnel auto-restore management APIs.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
@@ -26,6 +26,8 @@ pub struct StartSocksReq {
     pub name: String,
     #[serde(default = "default_true")]
     pub auto_restore: bool,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,6 +38,8 @@ pub struct StartForwardReq {
     pub name: String,
     #[serde(default = "default_true")]
     pub auto_restore: bool,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,11 +50,21 @@ pub struct StartBackwardReq {
     pub name: String,
     #[serde(default = "default_true")]
     pub auto_restore: bool,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ToggleAutoRestoreReq {
     pub auto_restore: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct StopTargetQuery {
+    #[serde(default)]
+    pub addr: Option<String>,
+    #[serde(default)]
+    pub rport: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -83,15 +97,21 @@ pub async fn post_start_socks(
         (req.username.trim().to_string(), req.password.clone(), None)
     };
 
-    let (addr, rule_id) = st
+    let auto_restore = if req.ttl_secs.is_some_and(|s| s > 0) {
+        false
+    } else {
+        req.auto_restore
+    };
+    let (addr, rule_id, eff_ttl) = st
         .controller
-        .socks_start_with_meta(
+        .socks_start_with_ttl(
             &node_id,
             &bind_spec,
             &username,
             &password,
             req.name.trim(),
-            req.auto_restore,
+            auto_restore,
+            req.ttl_secs,
         )
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -110,7 +130,8 @@ pub async fn post_start_socks(
             "node_id": node_id,
             "listen_addr": addr.to_string(),
             "desired_rule_id": rule_id,
-            "auto_restore": req.auto_restore,
+            "auto_restore": auto_restore,
+            "ttl_secs": eff_ttl,
             "has_auth": !username.is_empty() || !password.is_empty(),
             "username": if username.is_empty() { Value::Null } else { json!(username) },
             "generated_password_once": generated_once,
@@ -146,14 +167,20 @@ pub async fn post_start_forward(
     Json(req): Json<StartForwardReq>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let p = st.authenticate_mutation(&headers, OperatorRole::Operator)?;
-    let (addr, rule_id) = st
+    let auto_restore = if req.ttl_secs.is_some_and(|s| s > 0) {
+        false
+    } else {
+        req.auto_restore
+    };
+    let (addr, rule_id, eff_ttl) = st
         .controller
-        .forward_start_with_meta(
+        .forward_start_with_ttl(
             &node_id,
             req.local_bind.trim(),
             req.remote_addr.trim(),
             req.name.trim(),
-            req.auto_restore,
+            auto_restore,
+            req.ttl_secs,
         )
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -171,7 +198,8 @@ pub async fn post_start_forward(
             "local_addr": addr.to_string(),
             "remote_addr": req.remote_addr.trim(),
             "desired_rule_id": rule_id,
-            "auto_restore": req.auto_restore,
+            "auto_restore": auto_restore,
+            "ttl_secs": eff_ttl,
         })),
     ))
 }
@@ -180,13 +208,24 @@ pub async fn delete_stop_forward(
     State(st): State<SharedWebState>,
     headers: HeaderMap,
     Path((node_id, choice)): Path<(String, usize)>,
+    Query(query): Query<StopTargetQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let p = st.authenticate_mutation(&headers, OperatorRole::Operator)?;
     let removed = st
         .controller
-        .forward_stop(&node_id, choice)
+        .forward_stop_verified(&node_id, choice, query.addr.as_deref())
         .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("forward_target_changed") {
+                ApiError::conflict(
+                    "forward_target_changed",
+                    "正向映射列表已发生变化，原选中的监听端口不再匹配，请刷新确认后再操作。",
+                )
+            } else {
+                ApiError::bad_request(msg)
+            }
+        })?;
     st.next_event_rev();
     st.controller.audit_event(
         AuditEvent::new(AuditAction::TunnelClosed, AuditOutcome::Success)
@@ -204,14 +243,20 @@ pub async fn post_start_backward(
     Json(req): Json<StartBackwardReq>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let p = st.authenticate_mutation(&headers, OperatorRole::Operator)?;
-    let rule_id = st
+    let auto_restore = if req.ttl_secs.is_some_and(|s| s > 0) {
+        false
+    } else {
+        req.auto_restore
+    };
+    let (rule_id, eff_ttl) = st
         .controller
-        .backward_start_with_meta(
+        .backward_start_with_ttl(
             &node_id,
             req.lport.trim(),
             req.rport.trim(),
             req.name.trim(),
-            req.auto_restore,
+            auto_restore,
+            req.ttl_secs,
         )
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -229,7 +274,8 @@ pub async fn post_start_backward(
             "rport": req.rport.trim(),
             "lport": req.lport.trim(),
             "desired_rule_id": rule_id,
-            "auto_restore": req.auto_restore,
+            "auto_restore": auto_restore,
+            "ttl_secs": eff_ttl,
         })),
     ))
 }
@@ -238,11 +284,28 @@ pub async fn delete_stop_backward(
     State(st): State<SharedWebState>,
     headers: HeaderMap,
     Path((node_id, choice)): Path<(String, usize)>,
+    Query(query): Query<StopTargetQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let p = st.authenticate_mutation(&headers, OperatorRole::Operator)?;
+    let expected_rport = query
+        .rport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref rp) = expected_rport {
+        let cur = st.controller.backward_info(&node_id);
+        let matches = cur.iter().any(|b| b.rport == *rp);
+        if !matches {
+            return Err(ApiError::conflict(
+                "backward_target_changed",
+                "反向映射列表已发生变化，原选中的端口不再存在，请刷新后再操作。",
+            ));
+        }
+    }
     let removed = st
         .controller
-        .backward_stop(&node_id, choice, None)
+        .backward_stop(&node_id, choice, expected_rport)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     st.next_event_rev();
@@ -265,6 +328,7 @@ pub async fn patch_desired_tunnel(
     let updated = st
         .controller
         .set_tunnel_auto_restore(&rule_id, req.auto_restore)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("未找到该持久化隧道规则。"))?;
     st.next_event_rev();
     st.controller.audit_event(

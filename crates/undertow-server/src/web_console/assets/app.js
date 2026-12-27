@@ -12,13 +12,25 @@
     drawerOpen: true,
     editingMemo: false,
     memoDraft: '',
+    memoBaseNodeId: '',
+    memoBaseEtag: '',
+    memoConflict: null,
     mapFilterKind: 'all',
     mapFilterNode: 'all',
+    showAllowGuide: false,
     fileTab: 'upload',
     fileFilterNode: 'all',
+    fileTargetNode: '',
+    fileUploadRemote: '',
+    fileUploadAuto: false,
+    fileDownloadRemote: '',
     auditView: 'summary',
     auditPaused: false,
     sseState: 'connecting',
+    refreshFailed: false,
+    lastRefreshOkMs: 0,
+    pendingRender: false,
+    armedAct: '',
     session: null,
     snapshot: null,
     nodes: [],
@@ -36,7 +48,46 @@
   let es = null;
   let termWs = null;
   let toastTimer = null;
+  let armTimer = null;
+  let sseDebounce = null;
   let isComposingMemo = false;
+  let refreshSeq = 0;
+  let modalReqSeq = 0;
+  let lastFocusEl = null;
+
+  function openModal(modalObj) {
+    if (!st.modal && document.activeElement && document.activeElement !== document.body) {
+      lastFocusEl = document.activeElement;
+    }
+    modalReqSeq += 1;
+    st.modal = modalObj;
+    render();
+    requestAnimationFrame(() => {
+      const m = $('.modal');
+      if (!m) return;
+      const focusable = m.querySelector('input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href]');
+      if (focusable) focusable.focus();
+    });
+  }
+
+  function closeModal() {
+    if (!st.modal) return;
+    modalReqSeq += 1;
+    st.modal = null;
+    render();
+    flushPendingRender();
+    if (lastFocusEl && lastFocusEl.isConnected) {
+      try { lastFocusEl.focus(); } catch (_) {}
+    }
+    lastFocusEl = null;
+  }
+
+  function fmtTtlShort(secs) {
+    const s = Math.max(0, Math.floor(Number(secs || 0)));
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+    return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+  }
 
   const h = {
     esc,
@@ -74,6 +125,101 @@
     }, 3200);
   }
 
+  function disarm() {
+    if (!st.armedAct) return;
+    st.armedAct = '';
+    clearTimeout(armTimer);
+  }
+
+  // 2-step inline arming for reversible stops (prevents accidental misclick without heavy popups)
+  function checkArmed(actKey) {
+    if (st.armedAct === actKey) {
+      disarm();
+      return true;
+    }
+    st.armedAct = actKey;
+    clearTimeout(armTimer);
+    armTimer = setTimeout(() => {
+      st.armedAct = '';
+      if (!isUserInteracting()) render();
+    }, 4000);
+    render();
+    toast('再点一次确认执行（4 秒内有效，按 Esc 取消）');
+    return false;
+  }
+
+  async function copyText(text, btnEl) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (!ok) throw new Error('copy_failed');
+      }
+      if (btnEl) {
+        const orig = btnEl.textContent;
+        btnEl.textContent = '已复制 ✓';
+        setTimeout(() => { if (btnEl.isConnected) btnEl.textContent = orig; }, 1400);
+      }
+      toast('已复制到剪贴板');
+    } catch (_) {
+      toast('自动复制失败，请手动选中文本复制');
+    }
+  }
+
+  // Never interrupt an active modal, terminal, memo edit, text input, or queued file selection!
+  function isUserInteracting() {
+    if (st.modal || st.terminal || st.editingMemo) return true;
+    const ae = document.activeElement;
+    if (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return true;
+    const fi = $('#ft-file');
+    if (fi && fi.files && fi.files.length > 0) return true;
+    return false;
+  }
+
+  function flushPendingRender() {
+    if (st.pendingRender && !isUserInteracting()) {
+      st.pendingRender = false;
+      render();
+    }
+  }
+
+  function smartConnectAddr(rawAddr) {
+    if (!rawAddr) return '';
+    const m = rawAddr.match(/^(?:0\.0\.0\.0|\[::\]):(\d+)$/);
+    if (m) {
+      const host = window.location.hostname;
+      if (host && host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
+        return host + ':' + m[1];
+      }
+      return '127.0.0.1:' + m[1];
+    }
+    return rawAddr;
+  }
+
+  async function withBusy(btnEl, fn) {
+    if (!btnEl || btnEl.dataset.busy === '1') return;
+    const orig = btnEl.textContent;
+    btnEl.dataset.busy = '1';
+    btnEl.disabled = true;
+    btnEl.textContent = '处理中…';
+    try {
+      await fn();
+    } finally {
+      if (btnEl.isConnected) {
+        btnEl.disabled = false;
+        btnEl.textContent = orig;
+        delete btnEl.dataset.busy;
+      }
+    }
+  }
+
   async function apiFetch(url, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
     const method = (opts.method || 'GET').toUpperCase();
@@ -98,12 +244,16 @@
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       const msg = (data && data.error && data.error.message) || ('请求失败 (' + resp.status + ')');
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = resp.status;
+      err.code = data && data.error && data.error.code;
+      throw err;
     }
     return data;
   }
 
-  async function refreshAll() {
+  async function refreshAll(forceRender = false) {
+    const mySeq = ++refreshSeq;
     try {
       const [sess, snap, nodesRes, tunRes, jobsRes, allowRes] = await Promise.all([
         apiFetch('/api/v1/session'),
@@ -113,6 +263,21 @@
         apiFetch('/api/v1/jobs'),
         apiFetch('/api/v1/allowlist')
       ]);
+      if (mySeq !== refreshSeq) return; // P1-12: drop stale out-of-order response
+      let auditRes = st.audit;
+      if (!st.auditPaused) {
+        auditRes = await apiFetch('/api/v1/audit?limit=50');
+        if (mySeq !== refreshSeq) return;
+      }
+      // P0-07: If tunnel/listener list changed while an inline 2-step confirmation is armed,
+      // disarm immediately so stale confirmations never land on a shifted target.
+      const prevTunnelsSig = JSON.stringify((st.tunnels || []).map((t) => [t.id, t.source_label]));
+      const nextTunnelsSig = JSON.stringify((tunRes.items || []).map((t) => [t.id, t.source_label]));
+      const prevLsSig = JSON.stringify(((st.snapshot && st.snapshot.listeners) || []).map((l) => l.id));
+      const nextLsSig = JSON.stringify((snap.listeners || []).map((l) => l.id));
+      if (st.armedAct && (prevTunnelsSig !== nextTunnelsSig || prevLsSig !== nextLsSig)) {
+        disarm();
+      }
       st.session = sess;
       st.snapshot = snap;
       st.nodes = nodesRes.items || [];
@@ -121,22 +286,36 @@
       st.jobs = jobsRes.items || [];
       st.jobsMeta = jobsRes;
       st.allowlist = allowRes;
-      if (!st.auditPaused) {
-        st.audit = await apiFetch('/api/v1/audit?limit=50');
+      st.audit = auditRes;
+      st.refreshFailed = false;
+      st.lastRefreshOkMs = Date.now();
+      if (!forceRender && isUserInteracting()) {
+        st.pendingRender = true;
+        renderFooterOnly();
+      } else {
+        st.pendingRender = false;
+        render();
       }
-      render();
     } catch (err) {
+      if (mySeq !== refreshSeq) return;
+      st.refreshFailed = true;
+      renderFooterOnly();
       toast(err.message || '刷新失败');
     }
+  }
+
+  function scheduleSseRefresh() {
+    clearTimeout(sseDebounce);
+    sseDebounce = setTimeout(() => { refreshAll(false); }, 250);
   }
 
   function connectSse() {
     if (es) { es.close(); es = null; }
     es = new EventSource('/api/events');
     es.addEventListener('ready', () => { st.sseState = 'live'; renderFooterOnly(); });
-    es.addEventListener('view.changed', () => { st.sseState = 'live'; refreshAll(); });
-    es.addEventListener('audit.appended', () => { if (!st.auditPaused) refreshAll(); });
-    es.addEventListener('reset', () => { st.sseState = 'live'; refreshAll(); });
+    es.addEventListener('view.changed', () => { st.sseState = 'live'; scheduleSseRefresh(); });
+    es.addEventListener('audit.appended', () => { if (!st.auditPaused) scheduleSseRefresh(); });
+    es.addEventListener('reset', () => { st.sseState = 'live'; scheduleSseRefresh(); });
     es.addEventListener('auth.expired', () => {
       if (es) es.close();
       window.location.href = '/login';
@@ -147,14 +326,35 @@
   function renderFooterOnly() {
     const f = $('#ut-foot-status');
     if (!f) return;
-    if (st.sseState === 'live') {
+    const rev = (st.snapshot && st.snapshot.revision) || '0';
+    const ts = st.lastRefreshOkMs ? (' · 更新于 ' + h.fmtTime(st.lastRefreshOkMs)) : '';
+    if (st.refreshFailed) {
+      f.className = 'dot red';
+      f.textContent = '最近刷新失败，状态可能已过期' + ts;
+    } else if (st.sseState === 'live') {
       f.className = 'dot on';
-      f.textContent = 'SSE 实时同步中 · 快照 #' + ((st.snapshot && st.snapshot.revision) || '0');
+      f.textContent = st.pendingRender
+        ? ('已收到新状态 (#' + rev + ') · 完成当前操作后自动更新')
+        : ('实时同步中 · 状态 #' + rev + ts);
     } else {
       f.className = 'dot warn';
-      f.textContent = 'SSE 同步暂停，正在重试…';
+      f.textContent = '实时同步重连中…' + ts;
     }
   }
+
+  // P1-12: Tick live TTL countdown badges every second in place without re-rendering or interrupting drafts.
+  setInterval(() => {
+    const now = Date.now();
+    let expiredAny = false;
+    $$('[data-ttl-exp]').forEach((el) => {
+      const exp = Number(el.dataset.ttlExp || 0);
+      if (!exp) return;
+      const rem = Math.max(0, Math.floor((exp - now) / 1000));
+      el.textContent = rem > 0 ? ('限时 · 剩 ' + fmtTtlShort(rem)) : '限时 · 回收中…';
+      if (rem === 0) expiredAny = true;
+    });
+    if (expiredAny && !isUserInteracting()) scheduleSseRefresh();
+  }, 1000);
 
   function renderHeader() {
     const tabs = [
@@ -171,12 +371,21 @@
         ${tabs.map(([id, label]) => `<button data-act="tab:${id}" ${st.tab === id ? 'aria-current="page"' : ''}>${label}</button>`).join('')}
       </nav>
       <div class="head-right">
-        <span class="tag ${s.is_https ? 'ok' : ''}">${s.is_https ? 'HTTPS · 可信源' : '本地环回 HTTP'}</span>
+        <span class="tag ${s.is_https ? 'ok' : ''}">${s.is_https ? 'HTTPS · 安全连接' : '本地环回 HTTP'}</span>
         <span class="tag ${s.mode === 'monitor' ? '' : 'blue'}">${modeLabel}</span>
         <span class="tag">${esc((s.actor || '—') + ' · ' + (s.role || ''))}</span>
         <button class="btn ghost sm" data-act="logout">退出</button>
       </div>
     </header>`;
+  }
+
+  function renderNodePicker(idAttr, selectedNodeId) {
+    if (st.nodes.length <= 1) return '';
+    return `<div class="field"><label for="${idAttr}">所属节点</label>
+      <select id="${idAttr}" class="select">
+        ${st.nodes.map((n) => `<option value="${esc(n.id)}" ${n.id === selectedNodeId ? 'selected' : ''}>#${esc(n.numeric_id)} ${esc(n.hostname || n.id)}${n.memo ? ' · ' + esc(n.memo) : ''}</option>`).join('')}
+      </select>
+    </div>`;
   }
 
   function renderModal() {
@@ -185,116 +394,228 @@
     let title = '', body = '', foot = '';
 
     if (m.type === 'onboard') {
-      title = m.result ? '一次性接入凭证已签发' : '添加节点（两步向导）';
+      title = m.result ? '节点接入包已就绪' : '添加节点';
+      const listeners = (st.snapshot && st.snapshot.listeners) || [];
       if (!m.result) {
-        body = `<div class="notice">本向导签发 <code>EnrollTokenV1</code>（根签名十六进制一次性凭证，非加密）并生成默认开启 <code>reconnect = 3</code> 自动回连的 <code>node.toml</code>，零明文 <code>-s</code>。</div>
-          <div class="field"><label for="ob-scene">联网场景</label>
-            <select id="ob-scene" class="select">
-              <option value="raw">同一内网直连 (RAW AEAD)</option>
-              <option value="quic" selected>跨公网 / 弱网 (QUIC 16-Stream)</option>
-              <option value="wss">经由 CDN / 域名 (WSS + TLS)</option>
+        const picked = listeners.find((l) => l.id === m.listenerId);
+        const manualMode = !listeners.length || m.listenerId === '__manual__';
+        const defaultAddr = m.addrDraft !== undefined
+          ? m.addrDraft
+          : smartConnectAddr((picked && picked.local_addr) || (listeners[0] && listeners[0].local_addr) || '');
+        body = `<div class="notice">系统自动签发一次性接入令牌并生成默认开启断线重连的 <code>node.toml</code>，节点启动后自动上线。</div>
+          ${listeners.length ? `<div class="field"><label for="ob-listener">接入端口（自动匹配对应协议）</label>
+            <select id="ob-listener" class="select">
+              ${listeners.map((l) => `<option value="${esc(l.id)}" ${m.listenerId === l.id ? 'selected' : ''}>${esc(l.name)} · ${esc(l.local_addr)} (${esc(l.protocol.toUpperCase())})</option>`).join('')}
+              <option value="__manual__" ${m.listenerId === '__manual__' ? 'selected' : ''}>手动指定协议与地址…</option>
             </select>
-          </div>
-          <div class="field"><label for="ob-addr">节点连接的服务端地址 (host:port)</label><input id="ob-addr" class="input mono" value="${esc((st.snapshot && st.snapshot.fleet && st.snapshot.fleet.listen_addr) || '')}" placeholder="例如 1.2.3.4:9000"></div>
-          <div class="field"><label for="ob-ttl">有效时间（秒，默认 600）</label><input id="ob-ttl" class="input mono" value="600"></div>`;
-        foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="ob-issue">签发一次性令牌</button>`;
+          </div>` : ''}
+          ${manualMode ? `<div class="field"><label for="ob-scene">传输协议</label>
+            <select id="ob-scene" class="select">
+              <option value="raw" ${m.scene === 'raw' ? 'selected' : ''}>raw（内网高速直连）</option>
+              <option value="wss" ${m.scene === 'wss' ? 'selected' : ''}>wss（过反代 / CDN / 防火墙）</option>
+              <option value="quic" ${m.scene === 'quic' ? 'selected' : ''}>quic（弱网 / 跨公网低延迟）</option>
+            </select>
+          </div>` : ''}
+          <div class="field"><label for="ob-addr">节点连接地址 (公网或内网 host:port)</label><input id="ob-addr" class="input mono" value="${esc(defaultAddr)}" placeholder="例如 1.2.3.4:9000"></div>
+          <div class="field"><label for="ob-ttl">令牌有效期（秒）</label><input id="ob-ttl" class="input mono" value="${esc(m.ttl || '600')}"></div>`;
+        foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="ob-issue">生成配置与令牌</button>`;
       } else {
         const r = m.result;
         body = `<div class="notice warn">${esc(r.security_note)}</div>
-          <dl class="kv"><dt>令牌序号</dt><dd class="mono">${esc(r.serial)}</dd><dt>服务端公钥</dt><dd class="mono">${esc(h.shortFp(r.server_pubkey))}</dd></dl>
-          <div class="pre">${esc(r.bootstrap_hint)}</div>
+          <dl class="kv"><dt>令牌序号</dt><dd class="mono">${esc(r.serial)}</dd><dt>控制端根指纹</dt><dd class="mono">${esc(h.shortFp(r.server_pubkey))}</dd></dl>
+          <div class="code-wrap"><div class="pre">${esc(r.bootstrap_hint)}</div><button class="copy-btn" data-copy="${esc(r.bootstrap_hint)}">复制</button></div>
           <div class="row wrap">
-            <a class="btn primary" href="/api/v1/deliveries/${esc(r.token_delivery_id)}">单次下载 enroll.token</a>
-            <a class="btn" href="/api/v1/deliveries/${esc(r.config_delivery_id)}">单次下载 node.toml</a>
+            <a class="btn primary" href="/api/v1/deliveries/${esc(r.token_delivery_id)}">下载 enroll.token（仅限一次）</a>
+            <a class="btn" href="/api/v1/deliveries/${esc(r.config_delivery_id)}">下载 node.toml（仅限一次）</a>
           </div>`;
         foot = `<button class="btn primary" data-act="close-modal">完成</button>`;
       }
+    } else if (m.type === 'add_listener') {
+      const proto = m.proto || 'wss';
+      const showWs = proto === 'ws' || proto === 'wss';
+      const showDomain = proto === 'raw_tls' || proto === 'wss' || proto === 'quic';
+      // P0-10: Default strictly to loopback (127.0.0.1); switching protocol NEVER widens a user-edited bind address!
+      const defPort = proto === 'raw' ? '9000' : proto === 'quic' ? '8443' : '9443';
+      const defBind = m.bindDraft !== undefined ? m.bindDraft : ('127.0.0.1:' + defPort);
+      title = '新增控制端监听端口';
+      body = `<div class="notice">免重启立即生效，自动沿用当前 V3 证书安全策略。默认仅监听本机回环 <code>127.0.0.1</code>；如需公网接入请显式改为指定网卡或 <code>0.0.0.0:端口</code>。</div>
+        <div class="field"><label for="ls-proto">传输协议</label>
+          <select id="ls-proto" class="select">
+            <option value="raw" ${proto === 'raw' ? 'selected' : ''}>raw — 纯 TCP（V3 证书 + AEAD 加密，速度最快）</option>
+            <option value="raw_tls" ${proto === 'raw_tls' ? 'selected' : ''}>raw + TLS 1.3 — 外层标准 TLS</option>
+            <option value="ws" ${proto === 'ws' ? 'selected' : ''}>ws — WebSocket (RFC 6455)</option>
+            <option value="wss" ${proto === 'wss' ? 'selected' : ''}>wss — WebSocket + TLS 1.3（适合反代 / CDN）</option>
+            <option value="quic" ${proto === 'quic' ? 'selected' : ''}>quic — UDP + TLS 1.3（抗弱网低延迟）</option>
+          </select>
+        </div>
+        <div class="field"><label for="ls-bind">监听地址 (ip:port)</label><input id="ls-bind" class="input mono" value="${esc(defBind)}" placeholder="127.0.0.1:9443"></div>
+        <div class="field"><label for="ls-name">显示名称（留空自动命名）</label><input id="ls-name" class="input" value="${esc(m.nameDraft || '')}" placeholder="例如 公网 WSS 入口"></div>
+        ${showWs ? `<div class="field"><label for="ls-wspath">WebSocket 路径（可选）</label><input id="ls-wspath" class="input mono" value="${esc(m.wsPathDraft || '')}" placeholder="/ws"></div>` : ''}
+        ${showDomain ? `<div class="field"><label for="ls-domain">TLS SNI 域名（可选）</label><input id="ls-domain" class="input mono" value="${esc(m.domainDraft || '')}" placeholder="edge.example.com"></div>` : ''}
+        <label class="row"><input id="ls-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复此监听</span></label>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="ls-submit">开启监听</button>`;
+    } else if (m.type === 'add_dial') {
+      const proto = m.proto || 'raw';
+      title = '主动连入被动根节点';
+      body = `<div class="field"><label for="dl-target">被动节点地址 (ip:port)</label><input id="dl-target" class="input mono" value="${esc(m.targetDraft || '')}" placeholder="10.0.0.8:9999"></div>
+        <div class="field"><label for="dl-proto">传输协议</label>
+          <select id="dl-proto" class="select">
+            <option value="raw" ${proto === 'raw' ? 'selected' : ''}>raw (TCP)</option>
+            <option value="raw_tls" ${proto === 'raw_tls' ? 'selected' : ''}>raw + TLS</option>
+            <option value="ws" ${proto === 'ws' ? 'selected' : ''}>ws</option>
+            <option value="wss" ${proto === 'wss' ? 'selected' : ''}>wss (TLS)</option>
+            <option value="quic" ${proto === 'quic' ? 'selected' : ''}>quic (UDP)</option>
+          </select>
+        </div>
+        <label class="row"><input id="dl-auto" type="checkbox" checked><span>控制端重启后自动重连</span></label>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="dl-submit">开始连接</button>`;
+    } else if (m.type === 'acl') {
+      const a = m.acl || {};
+      title = '代理目标出口 ACL（SSRF 防护）';
+      body = `${a.load_error ? `<div class="notice red">${esc(a.load_error)}。重新保存有效策略后将恢复正常状态。</div>` : ''}
+        <div class="notice">作用于所有新建的 SOCKS5 / HTTP 代理连接与正向映射（不中断既有连接）。对 IP 字面量实时生效；域名按名称规则匹配，若需防止 DNS 解析至受限 IP，请同时在出口节点开启 <code>--sandbox</code>。禁止规则优先于允许规则。${a.persistent === false ? ' 当前为仅内存模式（未配置持久化路径），重启后不会保留。' : ''}</div>
+        <label class="row"><input id="acl-en" type="checkbox" ${a.enabled ? 'checked' : ''}><span><b>启用目标出口拦截</b></span></label>
+        <label class="row"><input id="acl-meta" type="checkbox" ${a.block_cloud_metadata ? 'checked' : ''}><span>禁止访问云厂商元数据（169.254.169.254 / 100.100.100.200）</span></label>
+        <label class="row"><input id="acl-loop" type="checkbox" ${a.block_loopback ? 'checked' : ''}><span>禁止访问本机回环地址（127.0.0.0/8 / ::1 / localhost）</span></label>
+        <label class="row"><input id="acl-lan" type="checkbox" ${a.block_private_lan ? 'checked' : ''}><span>禁止访问私网段（10.0.0.0/8 / 172.16.0.0/12 / 192.168.0.0/16）</span></label>
+        <div class="field"><label for="acl-allow">仅允许访问的目标（每行一条 CIDR/IP/域名，留空表示不限）</label><textarea id="acl-allow" class="textarea mono">${esc((a.allow_rules || []).join('\n'))}</textarea></div>
+        <div class="field"><label for="acl-deny">明确禁止的目标（每行一条，优先于允许规则）</label><textarea id="acl-deny" class="textarea mono">${esc((a.deny_rules || []).join('\n'))}</textarea></div>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="acl-submit">保存并生效</button>`;
+    } else if (m.type === 'issue_cert') {
+      title = '离线签发节点 V3 证书包';
+      body = `<div class="notice">在离线内网节点运行 <code>undertow-node --init-identity node.id</code> 获取 64 位公钥，粘贴到下方即可签发证书包。</div>
+        <div class="field"><label for="ic-pub">节点公钥（64 位十六进制）</label><input id="ic-pub" class="input mono" placeholder="粘贴 64 位 hex 公钥"></div>
+        <div class="field"><label for="ic-ttl">有效期（秒，留空为长期有效）</label><input id="ic-ttl" class="input mono" placeholder="例如 2592000（30 天）"></div>
+        ${m.result ? `<div class="notice ok">已签发节点 UUID <code>${esc(m.result.uuid)}</code> · 证书序号 <code>${esc(m.result.serial)}</code></div>
+          <a class="btn primary" href="/api/v1/deliveries/${esc(m.result.bundle_delivery_id)}">下载 node-${esc(m.result.uuid)}.bundle（仅限一次）</a>` : ''}`;
+      foot = `<button class="btn" data-act="close-modal">关闭</button><button class="btn primary" data-act="ic-submit">签发证书包</button>`;
+    } else if (m.type === 'export_snapshot') {
+      const r = m.result || {};
+      title = '导出机密冷备快照';
+      body = `<div class="notice warn">${esc(r.confidential_warning || '')}</div>
+        <dl class="kv"><dt>快照修订号</dt><dd class="mono">#${esc(r.revision || '0')}</dd><dt>包含节点证书</dt><dd>${esc(r.node_count || 0)} 台</dd></dl>
+        <a class="btn primary" href="/api/v1/deliveries/${esc(r.snapshot_delivery_id || '')}">下载冷备快照（仅限一次）</a>`;
+      foot = `<button class="btn" data-act="close-modal">关闭</button>`;
     } else if (m.type === 'map') {
-      title = '新建端口映射 · ' + esc(m.nodeId);
-      body = `<div class="seg">
-          <button data-act="mm-kind:forward" aria-pressed="${m.kind === 'forward'}">正向：控制服务器 → 节点内网</button>
-          <button data-act="mm-kind:backward" aria-pressed="${m.kind === 'backward'}">反向：节点侧监听 → 控制服务器</button>
+      const ttlVal = Number(m.ttl || 0);
+      title = '新建端口映射';
+      body = `${renderNodePicker('mm-node', m.nodeId)}
+        <div class="seg">
+          <button data-act="mm-kind:forward" aria-pressed="${m.kind === 'forward'}">正向：控制端 → 节点内网</button>
+          <button data-act="mm-kind:backward" aria-pressed="${m.kind === 'backward'}">反向：节点侧 → 控制端</button>
         </div>
         ${m.kind === 'forward' ? `
-          <div class="field"><label for="mm-src">控制服务器监听地址</label><input id="mm-src" class="input mono" value="127.0.0.1:0" placeholder="127.0.0.1:8080"></div>
-          <div class="field"><label for="mm-dst">节点内网目标地址</label><input id="mm-dst" class="input mono" placeholder="172.16.0.10:80"></div>
+          <div class="field"><label for="mm-src">控制端监听地址（:0 自动分配端口）</label><input id="mm-src" class="input mono" value="${esc(m.fwdSrc !== undefined ? m.fwdSrc : '127.0.0.1:0')}" placeholder="127.0.0.1:8080"></div>
+          <div class="field"><label for="mm-dst">节点内网目标地址</label><input id="mm-dst" class="input mono" value="${esc(m.fwdDst || '')}" placeholder="172.16.0.10:80"></div>
         ` : `
-          <div class="field"><label for="mm-src">节点侧监听端口</label><input id="mm-src" class="input mono" placeholder="18080"></div>
-          <div class="field"><label for="mm-dst">控制服务器目标地址</label><input id="mm-dst" class="input mono" placeholder="127.0.0.1:3000"></div>
+          <div class="field"><label for="mm-src">节点侧监听端口</label><input id="mm-src" class="input mono" value="${esc(m.bwdSrc || '')}" placeholder="18080"></div>
+          <div class="field"><label for="mm-dst">控制端目标地址</label><input id="mm-dst" class="input mono" value="${esc(m.bwdDst || '')}" placeholder="127.0.0.1:3000"></div>
         `}
-        <label class="row"><input id="mm-auto" type="checkbox" checked><span>服务端重启后自动恢复（默认开启）</span></label>`;
+        <div class="field"><label for="mm-ttl">有效期</label>
+          <select id="mm-ttl" class="select">
+            <option value="0" ${ttlVal === 0 ? 'selected' : ''}>永久（手动停止前保持有效）</option>
+            <option value="1800" ${ttlVal === 1800 ? 'selected' : ''}>临时 30 分钟（到期自动关闭）</option>
+            <option value="7200" ${ttlVal === 7200 ? 'selected' : ''}>临时 2 小时（到期自动关闭）</option>
+            <option value="86400" ${ttlVal === 86400 ? 'selected' : ''}>临时 24 小时（到期自动关闭）</option>
+          </select>
+        </div>
+        ${ttlVal > 0 ? `<p class="xs">临时映射到期后自动停止并断开连接，不会跨重启恢复。</p>` : `<label class="row"><input id="mm-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复</span></label>`}`;
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="mm-submit">立即创建</button>`;
     } else if (m.type === 'socks') {
-      title = '新建 SOCKS5 代理 · ' + esc(m.nodeId);
-      body = `<div class="field"><label for="sk-bind">控制服务器监听地址（:0 自动分配空闲端口）</label><input id="sk-bind" class="input mono" value="127.0.0.1:0"></div>
-        <div class="field"><label for="sk-user">可选认证用户名</label><input id="sk-user" class="input" placeholder="留空表示无认证"></div>
-        <label class="row"><input id="sk-gen" type="checkbox" checked><span>自动生成强随机口令（仅响应返回一次，加密持久化）</span></label>
-        <label class="row"><input id="sk-auto" type="checkbox" checked><span>服务端重启后自动恢复（默认开启）</span></label>`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="sk-submit">开启 SOCKS5</button>`;
+      const ttlVal = Number(m.ttl || 0);
+      const genPw = m.genPw !== false;
+      title = '新建 SOCKS5 / HTTP 代理';
+      body = `<div class="notice">单端口自动兼容 SOCKS5 (TCP/UDP) 与 HTTP CONNECT，客户端无需区分端口。</div>
+        ${renderNodePicker('sk-node', m.nodeId)}
+        <div class="field"><label for="sk-bind">控制端监听地址（:0 自动分配空闲端口）</label><input id="sk-bind" class="input mono" value="${esc(m.bindDraft || '127.0.0.1:0')}"></div>
+        <div class="field"><label for="sk-user">认证用户名（${genPw ? '留空自动设为 ut' : '留空表示无认证'}）</label><input id="sk-user" class="input" value="${esc(m.userDraft || '')}" placeholder="${genPw ? '留空自动使用 ut' : '留空表示无密码认证'}"></div>
+        <label class="row"><input id="sk-gen" type="checkbox" ${genPw ? 'checked' : ''}><span>自动生成高强度随机密码（仅展示一次，加密保存）</span></label>
+        ${!genPw ? `<div class="field"><label for="sk-pass">自定义认证密码（留空表示无认证）</label><input id="sk-pass" class="input" type="password" value="${esc(m.passDraft || '')}" placeholder="输入自定义密码或留空"></div>` : ''}
+        <div class="field"><label for="sk-ttl">有效期</label>
+          <select id="sk-ttl" class="select">
+            <option value="0" ${ttlVal === 0 ? 'selected' : ''}>永久（手动停止前保持有效）</option>
+            <option value="1800" ${ttlVal === 1800 ? 'selected' : ''}>临时 30 分钟（到期自动关闭）</option>
+            <option value="7200" ${ttlVal === 7200 ? 'selected' : ''}>临时 2 小时（到期自动关闭）</option>
+            <option value="86400" ${ttlVal === 86400 ? 'selected' : ''}>临时 24 小时（到期自动关闭）</option>
+          </select>
+        </div>
+        ${ttlVal > 0 ? `<p class="xs">临时代理到期后自动停止并清理连接，不会跨重启恢复。</p>` : `<label class="row"><input id="sk-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复</span></label>`}`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="sk-submit">开启代理</button>`;
     } else if (m.type === 'cascade') {
-      title = '级联下级节点 · ' + esc(m.nodeId);
+      title = '级联下级节点';
       body = `<div class="seg">
-          <button data-act="cas-mode:listen" aria-pressed="${m.mode === 'listen'}">打开下级监听 (listen)</button>
+          <button data-act="cas-mode:listen" aria-pressed="${m.mode === 'listen'}">等待下级连入 (listen)</button>
           <button data-act="cas-mode:connect" aria-pressed="${m.mode === 'connect'}">主动连被动节点 (connect)</button>
           <button data-act="cas-mode:sshtunnel" aria-pressed="${m.mode === 'sshtunnel'}">SSH 隧道级联</button>
         </div>
         ${m.mode === 'sshtunnel' ? `
-          <div class="field"><label for="cas-ssh">SSH 跳板地址</label><input id="cas-ssh" class="input mono" placeholder="10.0.0.2:22"></div>
-          <div class="field"><label for="cas-port">目标被动节点端口</label><input id="cas-port" class="input mono" placeholder="9999"></div>
-          <div class="field"><label for="cas-user">SSH 用户名</label><input id="cas-user" class="input"></div>
-          <div class="field"><label for="cas-pass">SSH 密码（绝不落盘审计）</label><input id="cas-pass" class="input" type="password"></div>
-        ` : `<div class="field"><label for="cas-addr">${m.mode === 'listen' ? '监听地址 (ip:port)' : '被动节点地址 (ip:port)'}</label><input id="cas-addr" class="input mono" placeholder="0.0.0.0:9009"></div>`}`;
+          <div class="field"><label for="cas-ssh">SSH 跳板地址</label><input id="cas-ssh" class="input mono" value="${esc(m.sshAddr || '')}" placeholder="10.0.0.2:22"></div>
+          <div class="field"><label for="cas-port">目标被动节点端口</label><input id="cas-port" class="input mono" value="${esc(m.sshPort || '')}" placeholder="9999"></div>
+          <div class="field"><label for="cas-user">SSH 用户名</label><input id="cas-user" class="input" value="${esc(m.sshUser || '')}"></div>
+          <div class="field"><label for="cas-pass">SSH 密码（仅本次使用，绝不入日志）</label><input id="cas-pass" class="input" type="password"></div>
+        ` : m.mode === 'listen' ? `
+          <div class="field"><label for="cas-method">监听方式</label>
+            <select id="cas-method" class="select">
+              <option value="0" ${(m.listenMethod || 0) === 0 ? 'selected' : ''}>常规监听（独立端口）</option>
+              <option value="1" ${m.listenMethod === 1 ? 'selected' : ''}>端口复用模式（SO_REUSEPORT 复用现有业务端口）</option>
+            </select>
+          </div>
+          <div class="field"><label for="cas-addr">监听地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.listenAddr || '')}" placeholder="0.0.0.0:9009"></div>
+        ` : `<div class="field"><label for="cas-addr">被动节点地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.connectAddr || '')}" placeholder="10.0.0.9:9009"></div>`}`;
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary" data-act="cas-submit">执行</button>`;
     } else if (m.type === 'revoke') {
-      title = m.report ? '5 维吊销结果证据' : '确认吊销此节点身份？';
+      title = m.report ? '节点吊销结果报告' : '危险操作：永久吊销节点身份';
       if (!m.report) {
         const pv = m.preview || {};
         body = `<dl class="kv">
           <dt>节点 UUID</dt><dd class="mono">${esc(m.nodeId)}</dd>
           <dt>公钥指纹</dt><dd class="mono">${esc(pv.pubkey_fingerprint || '未绑定')}</dd>
           <dt>证书序号</dt><dd class="mono">${esc(pv.cert_serial || '无')}</dd>
-          <dt>受影响下级</dt><dd>${esc(pv.affected_descendants || 0)} 台（下级身份不被连带吊销）</dd>
-          <dt>并发前置版本</dt><dd class="mono">${esc(pv.etag || '')}</dd>
+          <dt>受影响下级</dt><dd>${esc(pv.affected_descendants || 0)} 台（下级身份保留，仅链路断开）</dd>
         </dl>
-        <div class="notice warn">确认后将立即拦截该身份并清理连接，无论存储成功与否均返回 5 维完整证据。</div>`;
-        foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn danger" data-act="rev-confirm">确认吊销身份</button>`;
+        <label class="check-confirm"><input id="rev-ack" type="checkbox" ${m.acked ? 'checked' : ''}><span>我确认永久吊销该节点证书：将立即断开其连接并拒绝后续重连，此操作不可撤销。</span></label>`;
+        foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn danger" id="rev-confirm-btn" data-act="rev-confirm" ${m.acked ? '' : 'disabled'}>永久吊销身份</button>`;
       } else {
         const r = m.report;
         body = `<div class="notice ${r.state === 'completed' ? 'ok' : 'warn'}">${esc(r.message)}</div>
           <dl class="kv">
-            <dt>1. 内存拦截 (enforcement)</dt><dd>${esc(r.enforcement)}</dd>
-            <dt>2. 身份存储 (identity_store)</dt><dd>${esc(r.durability.identity_store)}</dd>
-            <dt>2. 集群存储 (fleet_store)</dt><dd>${esc(r.durability.fleet_store)}</dd>
-            <dt>3. 连接清理 (disconnect)</dt><dd>${esc(r.disconnect.state)}（影响下级 ${esc(r.disconnect.affected_descendants)} 台）</dd>
-            <dt>4. 身份绑定 (binding)</dt><dd>id=${esc(r.binding.id)} / key=${esc(r.binding.key)} / serial=${esc(r.binding.serial)}</dd>
-            <dt>5. 安全审计 (audit)</dt><dd>${esc(r.audit.state)} (${esc(r.audit.ref_id)})</dd>
+            <dt>1. 内存实时拦截</dt><dd>${esc(r.enforcement)}</dd>
+            <dt>2. 身份存储落盘</dt><dd>${esc(r.durability.identity_store)}</dd>
+            <dt>2. 集群存储落盘</dt><dd>${esc(r.durability.fleet_store)}</dd>
+            <dt>3. 连接清理</dt><dd>${esc(r.disconnect.state)}（影响下级 ${esc(r.disconnect.affected_descendants)} 台）</dd>
+            <dt>4. 吊销维度</dt><dd>id=${esc(r.binding.id)} / key=${esc(r.binding.key)} / serial=${esc(r.binding.serial)}</dd>
+            <dt>5. 安全审计</dt><dd>${esc(r.audit.state)}</dd>
           </dl>`;
         foot = `<button class="btn primary" data-act="close-modal">关闭</button>`;
       }
     } else if (m.type === 'shutdown') {
-      title = '确认优雅下线节点？ · ' + esc(m.nodeId);
-      body = `<div class="notice warn">仅向目标节点发送下线指令，不会吊销身份；“指令已发出”不代表确认远端宿主机进程已退出。</div>`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn danger" data-act="shutdown-confirm">发送下线指令</button>`;
+      title = '优雅下线节点 · ' + esc(m.nodeId);
+      body = `<div class="notice warn">仅通知目标节点退出进程，不会吊销其证书；后续需要时仍可重新拉起接入。</div>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn danger" data-act="shutdown-confirm">确认发送下线指令</button>`;
     } else if (m.type === 'restore_grant') {
-      title = '签发守护监听恢复授权 (restore-grant)';
+      title = '签发节点监听恢复授权';
       body = `<div class="field"><label for="rg-uuid">节点 UUID</label><input id="rg-uuid" class="input mono" value="${esc(st.selectedId !== 'ctrl' ? st.selectedId : '')}"></div>
         <div class="field"><label for="rg-listen">授权恢复监听地址</label><input id="rg-listen" class="input mono" placeholder="0.0.0.0:9001"></div>
-        <div class="field"><label for="rg-ttl">TTL（秒）</label><input id="rg-ttl" class="input mono" value="3600"></div>
-        ${m.deliveryId ? `<a class="btn primary" href="/api/v1/deliveries/${esc(m.deliveryId)}">单次下载 restore-grant.txt</a>` : ''}`;
+        <div class="field"><label for="rg-ttl">有效期（秒）</label><input id="rg-ttl" class="input mono" value="3600"></div>
+        ${m.deliveryId ? `<a class="btn primary" href="/api/v1/deliveries/${esc(m.deliveryId)}">下载 restore-grant.txt（仅限一次）</a>` : ''}`;
       foot = `<button class="btn" data-act="close-modal">关闭</button><button class="btn primary" data-act="rg-submit">签发授权</button>`;
     } else if (m.type === 'snapshot') {
-      title = '冷备快照核验与导入';
-      body = `<div class="notice warn">快照含节点 <code>envelope_key</code> 密钥材料，先只读验签预览，确认无冲突后再提交导入。</div>
-        <div class="field"><label for="sn-hex">粘贴十六进制签名快照内容</label><textarea id="sn-hex" class="textarea mono">${esc(m.hex || '')}</textarea></div>
+      const hasConflicts = !!(m.preview && Number(m.preview.binding_conflicts || 0) > 0);
+      title = '导入冷备快照';
+      body = `<div class="notice warn">导入前将先使用本机信任根只读验签，预览差异并与当前内容摘要绑定后再正式合并（单次上限 12 MiB）。修改文本会立即失效预览。</div>
+        <div class="field"><label for="sn-hex">粘贴冷备快照十六进制内容</label><textarea id="sn-hex" class="textarea mono">${esc(m.hex || '')}</textarea></div>
         ${m.preview ? `<dl class="kv">
-          <dt>本地 → 快照修订</dt><dd class="mono">${esc(m.preview.local_revision)} → ${esc(m.preview.snapshot_revision)}</dd>
+          <dt>修订号变更</dt><dd class="mono">#${esc(m.preview.local_revision)} → #${esc(m.preview.snapshot_revision)}</dd>
           <dt>快照节点 / 新增 / 冲突</dt><dd>${esc(m.preview.snapshot_nodes)} / +${esc(m.preview.new_nodes)} / 冲突 ${esc(m.preview.binding_conflicts)}</dd>
-          <dt>新增吊销合并</dt><dd>+${esc(m.preview.added_revocations)} 条</dd>
-        </dl>` : ''}`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn" data-act="sn-preview">1. 只读验签预览</button>${m.preview ? '<button class="btn primary" data-act="sn-import">2. 确认导入</button>' : ''}`;
+          <dt>吊销记录合并</dt><dd>+${esc(m.preview.added_revocations)} 条</dd>
+          <dt>已核验内容摘要</dt><dd class="mono">${esc((m.previewSha256 || '').slice(0, 16))}…</dd>
+        </dl>${hasConflicts ? `<div class="notice red">检测到 ${esc(m.preview.binding_conflicts)} 处节点身份绑定冲突，已禁用导入按钮。请先排查冲突节点。</div>` : ''}` : ''}`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn" data-act="sn-preview">1. 验签预览</button>${m.preview ? `<button class="btn primary" data-act="sn-import" ${hasConflicts ? 'disabled' : ''}>2. 确认导入</button>` : ''}`;
     } else if (m.type === 'info') {
       title = m.title;
-      body = `<div class="notice">${esc(m.text)}</div>${m.code ? `<div class="pre">${esc(m.code)}</div>` : ''}`;
+      body = `<div class="notice">${esc(m.text)}</div>
+        ${m.secretBlock ? `<div class="notice warn">一次性认证凭据（关闭窗口后不再显示明文）：</div><div class="code-wrap"><div class="pre">${esc(m.secretBlock)}</div><button class="copy-btn" data-copy="${esc(m.secretBlock)}">复制凭据</button></div>` : ''}
+        ${m.code ? `<div class="code-wrap"><div class="pre">${esc(m.code)}</div><button class="copy-btn" data-copy="${esc(m.code)}">复制命令</button></div>` : ''}`;
       foot = `<button class="btn primary" data-act="close-modal">知道了</button>`;
     }
 
@@ -332,7 +653,7 @@
     const app = $('#app');
     app.innerHTML = renderHeader()
       + `<main class="main">${viewFn(st, h)}</main>`
-      + `<footer class="foot"><span id="ut-foot-status" class="dot ${st.sseState === 'live' ? 'on' : 'warn'}">${st.sseState === 'live' ? ('SSE 实时同步中 · 快照 #' + ((st.snapshot && st.snapshot.revision) || '0')) : '正在建立 SSE 实时同步…'}</span><span>Undertow V4 控制台</span></footer>`
+      + `<footer class="foot"><span id="ut-foot-status" class="dot ${st.sseState === 'live' ? 'on' : 'warn'}">${st.sseState === 'live' ? ('实时同步中 · 状态 #' + ((st.snapshot && st.snapshot.revision) || '0')) : '正在建立实时同步…'}</span><span>Undertow 控制台</span></footer>`
       + renderModal()
       + window.UTViews.terminal(st, h)
       + `<div id="ut-toast" class="toast" role="status">${esc(st.toast)}</div>`;
@@ -354,56 +675,207 @@
       memoIn.addEventListener('compositionend', () => { isComposingMemo = false; });
       memoIn.addEventListener('input', (e) => { st.memoDraft = e.target.value; });
       memoIn.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !isComposingMemo) { e.preventDefault(); saveMemo(); }
-        else if (e.key === 'Escape') { st.editingMemo = false; render(); }
+        if (e.isComposing || e.keyCode === 229 || isComposingMemo) return;
+        if (e.key === 'Enter') { e.preventDefault(); saveMemo(); }
+        else if (e.key === 'Escape') { st.editingMemo = false; st.memoConflict = null; render(); flushPendingRender(); }
       });
     }
     const termIn = $('#term-in');
     if (termIn) {
       termIn.focus();
-      termIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); sendTerminalInput(); } });
+      termIn.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') { e.preventDefault(); sendTerminalInput(); }
+      });
     }
   }
 
+  // Track user edits cleanly without interrupting typing (P0-09, P0-10, P1-18, P1-19).
+  document.addEventListener('input', (e) => {
+    const el = e.target;
+    if (!el || !el.id) return;
+    if (el.id === 'ft-remote') {
+      delete el.dataset.autofilled;
+      st.fileUploadAuto = false;
+      st.fileUploadRemote = el.value;
+    } else if (el.id === 'ft-dl-remote') {
+      st.fileDownloadRemote = el.value;
+    } else if (el.id === 'ssh-addr' && st.terminal) {
+      st.terminal.sshAddr = el.value;
+    } else if (el.id === 'ssh-user' && st.terminal) {
+      st.terminal.sshUser = el.value;
+    } else if (el.id === 'ls-bind' && st.modal && st.modal.type === 'add_listener') {
+      st.modal.bindDraft = el.value;
+      st.modal.bindUserEdited = true;
+    } else if (el.id === 'sn-hex' && st.modal && st.modal.type === 'snapshot') {
+      st.modal.hex = el.value;
+      if (st.modal.preview) {
+        st.modal.preview = null;
+        st.modal.previewSha256 = '';
+        st.modal.previewLocalRev = '';
+        render();
+        const sn = $('#sn-hex');
+        if (sn) { sn.focus(); sn.setSelectionRange(sn.value.length, sn.value.length); }
+      }
+    }
+  });
+
+  // Dynamic reactive form controls (change events) — keeps forms smart without extra clicks!
+  document.addEventListener('change', (e) => {
+    const el = e.target;
+    if (!el || !el.id) return;
+    if (el.id === 'ft-node') {
+      st.fileTargetNode = el.value;
+      return;
+    }
+    // P1-18: File upload auto-fills remote path ONLY if blank or still system-autofilled!
+    if (el.id === 'ft-file' && el.files && el.files[0]) {
+      const rem = $('#ft-remote');
+      if (rem && (!rem.value.trim() || st.fileUploadAuto)) {
+        rem.value = '/tmp/' + el.files[0].name;
+        rem.dataset.autofilled = '1';
+        st.fileUploadAuto = true;
+        st.fileUploadRemote = rem.value;
+      }
+      return;
+    }
+    if (!st.modal) return;
+    if (el.id === 'ob-listener' && st.modal.type === 'onboard') {
+      st.modal.listenerId = el.value;
+      const listeners = (st.snapshot && st.snapshot.listeners) || [];
+      const picked = listeners.find((l) => l.id === el.value);
+      st.modal.addrDraft = picked ? smartConnectAddr(picked.local_addr) : (($('#ob-addr') && $('#ob-addr').value) || '');
+      st.modal.ttl = ($('#ob-ttl') && $('#ob-ttl').value) || '600';
+      render();
+    } else if (el.id === 'ls-proto' && st.modal.type === 'add_listener') {
+      st.modal.proto = el.value;
+      st.modal.nameDraft = ($('#ls-name') && $('#ls-name').value) || '';
+      st.modal.wsPathDraft = ($('#ls-wspath') && $('#ls-wspath').value) || '';
+      st.modal.domainDraft = ($('#ls-domain') && $('#ls-domain').value) || '';
+      st.modal.auto = !!($('#ls-auto') && $('#ls-auto').checked);
+      // P0-10: NEVER overwrite user-edited bind address or widen loopback to 0.0.0.0!
+      if (!st.modal.bindUserEdited) {
+        const defPort = el.value === 'raw' ? '9000' : el.value === 'quic' ? '8443' : '9443';
+        st.modal.bindDraft = '127.0.0.1:' + defPort;
+      } else {
+        st.modal.bindDraft = ($('#ls-bind') && $('#ls-bind').value) || st.modal.bindDraft;
+      }
+      render();
+    } else if ((el.id === 'sk-gen' || el.id === 'sk-ttl' || el.id === 'sk-node') && st.modal.type === 'socks') {
+      st.modal.nodeId = ($('#sk-node') && $('#sk-node').value) || st.modal.nodeId;
+      st.modal.bindDraft = ($('#sk-bind') && $('#sk-bind').value) || '127.0.0.1:0';
+      st.modal.userDraft = ($('#sk-user') && $('#sk-user').value) || '';
+      st.modal.passDraft = ($('#sk-pass') && $('#sk-pass').value) || '';
+      st.modal.genPw = !!($('#sk-gen') && $('#sk-gen').checked);
+      st.modal.ttl = Number(($('#sk-ttl') && $('#sk-ttl').value) || 0);
+      st.modal.auto = $('#sk-auto') ? $('#sk-auto').checked : st.modal.auto;
+      render();
+    } else if ((el.id === 'mm-ttl' || el.id === 'mm-node') && st.modal.type === 'map') {
+      st.modal.nodeId = ($('#mm-node') && $('#mm-node').value) || st.modal.nodeId;
+      if (st.modal.kind === 'forward') {
+        st.modal.fwdSrc = ($('#mm-src') && $('#mm-src').value) || '';
+        st.modal.fwdDst = ($('#mm-dst') && $('#mm-dst').value) || '';
+      } else {
+        st.modal.bwdSrc = ($('#mm-src') && $('#mm-src').value) || '';
+        st.modal.bwdDst = ($('#mm-dst') && $('#mm-dst').value) || '';
+      }
+      st.modal.ttl = Number(($('#mm-ttl') && $('#mm-ttl').value) || 0);
+      st.modal.auto = $('#mm-auto') ? $('#mm-auto').checked : st.modal.auto;
+      render();
+    } else if (el.id === 'rev-ack' && st.modal.type === 'revoke') {
+      st.modal.acked = el.checked;
+      const btn = $('#rev-confirm-btn');
+      if (btn) btn.disabled = !el.checked;
+    }
+  });
+
+  // Global keyboard handler: IME-safe Escape dismissal + Tab focus trap inside modal (P1-19, P2-02).
+  document.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Tab' && st.modal) {
+      const m = $('.modal');
+      if (m) {
+        const items = [...m.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]')];
+        if (items.length) {
+          const first = items[0], last = items[items.length - 1];
+          if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+          else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+        }
+      }
+      return;
+    }
+    if (e.key !== 'Escape') return;
+    if (st.modal) {
+      closeModal();
+    } else if (st.terminal) {
+      closeTerminal();
+    } else if (st.armedAct) {
+      disarm();
+      render();
+    }
+  });
+
   async function saveMemo() {
-    const nd = st.nodes.find((n) => n.id === st.selectedId);
-    if (!nd) return;
+    const nodeId = st.memoBaseNodeId || st.selectedId;
+    const baseEtag = st.memoBaseEtag;
+    if (!nodeId || !baseEtag) return;
     try {
-      await apiFetch('/api/v1/nodes/' + encodeURIComponent(nd.id) + '/memo', {
+      await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/memo', {
         method: 'PUT',
-        headers: { 'If-Match': nd.memo_etag, 'Idempotency-Key': 'memo-' + Date.now() },
+        headers: { 'If-Match': baseEtag, 'Idempotency-Key': 'memo-' + Date.now() },
         json: { text: st.memoDraft }
       });
       st.editingMemo = false;
-      toast('备注已更新');
-      await refreshAll();
+      st.memoConflict = null;
+      toast('备注已保存');
+      await refreshAll(true);
     } catch (err) {
+      if (err.status === 412) {
+        // P0-11: Preserve draft, fetch latest server memo for comparison, advance baseline ONLY for explicit overwrite.
+        try {
+          const latest = await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/memo');
+          st.memoConflict = { remoteText: latest.text || '', remoteEtag: latest.etag || '' };
+          if (latest.etag) st.memoBaseEtag = latest.etag;
+          render();
+        } catch (_) {}
+      }
       toast(err.message);
     }
   }
 
-  function openTerminal(nodeId) {
+  function openTerminal(nodeId, kind) {
+    const mode = kind === 'ssh' ? 'ssh' : 'shell';
     const nd = st.nodes.find((n) => n.id === nodeId);
     if (termWs) { termWs.close(); termWs = null; }
     st.terminal = {
       nodeId,
+      kind: mode,
+      awaitingSsh: mode === 'ssh',
+      sshAddr: '',
+      sshUser: '',
       nodeLabel: nd ? ('#' + nd.numeric_id + ' ' + (nd.hostname || nd.id)) : nodeId,
       connected: false,
       error: false,
-      statusMsg: '正在建立 WebSocket 目标锁定会话…',
+      statusMsg: mode === 'ssh' ? '请填写目标 SSH 登录信息' : '正在连接远端 Shell…',
       output: ''
     };
     render();
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/api/v1/nodes/${encodeURIComponent(nodeId)}/terminal?kind=shell`);
+    const ws = new WebSocket(`${proto}//${window.location.host}/api/v1/nodes/${encodeURIComponent(nodeId)}/terminal?kind=${mode}`);
     termWs = ws;
     ws.onmessage = (ev) => {
+      if (ws !== termWs || !st.terminal) return; // P1-19: ignore stale closed WS messages
       try {
         const msg = JSON.parse(ev.data);
-        if (!st.terminal) return;
-        if (msg.type === 'ready') {
+        if (msg.type === 'await_ssh_auth') {
+          if (!st.terminal.awaitingSsh) {
+            st.terminal.awaitingSsh = true;
+            render();
+          }
+        } else if (msg.type === 'ready') {
+          st.terminal.awaitingSsh = false;
           st.terminal.connected = true;
-          st.terminal.statusMsg = msg.note || '会话已连接';
+          st.terminal.statusMsg = msg.note || '会话已就绪';
           render();
         } else if (msg.type === 'output') {
           st.terminal.output += msg.data || '';
@@ -411,9 +883,10 @@
           if (out) { out.textContent = st.terminal.output; out.scrollTop = out.scrollHeight; }
         } else if (msg.type === 'exited') {
           st.terminal.connected = false;
-          st.terminal.statusMsg = '远端 Shell 会话已结束。';
+          st.terminal.statusMsg = '远端会话已结束。';
           render();
         } else if (msg.type === 'error') {
+          st.terminal.awaitingSsh = false;
           st.terminal.connected = false;
           st.terminal.error = true;
           st.terminal.statusMsg = msg.message || '终端异常';
@@ -422,12 +895,25 @@
       } catch (_) {}
     };
     ws.onclose = () => {
+      if (ws !== termWs) return;
       if (st.terminal && st.terminal.connected) {
         st.terminal.connected = false;
         st.terminal.statusMsg = '连接已断开';
         render();
       }
     };
+  }
+
+  function submitSshConnect() {
+    if (!termWs || termWs.readyState !== 1) { toast('终端通道尚未就绪'); return; }
+    const addr = ($('#ssh-addr') && $('#ssh-addr').value.trim()) || '';
+    const username = ($('#ssh-user') && $('#ssh-user').value.trim()) || '';
+    const password = ($('#ssh-pass') && $('#ssh-pass').value) || '';
+    if (!addr || !username) { toast('请填写目标 SSH 地址和用户名'); return; }
+    st.terminal.awaitingSsh = false;
+    st.terminal.statusMsg = '正在经节点建立 SSH 连接…';
+    render();
+    termWs.send(JSON.stringify({ type: 'ssh_start', addr, username, password }));
   }
 
   function sendTerminalInput() {
@@ -448,22 +934,32 @@
     }
     st.terminal = null;
     render();
+    flushPendingRender();
   }
 
   document.addEventListener('click', async (e) => {
+    const copyEl = e.target.closest('[data-copy]');
+    if (copyEl) {
+      await copyText(copyEl.dataset.copy, copyEl);
+      return;
+    }
+
     const el = e.target.closest('[data-act]');
     if (!el) return;
     const act = el.dataset.act;
     if (act === 'noop') return;
     if (act === 'backdrop' && e.target !== el) return;
-    if (act === 'backdrop' || act === 'close-modal') { st.modal = null; render(); return; }
+    if (act === 'backdrop' || act === 'close-modal') {
+      closeModal();
+      return;
+    }
 
     const parts = act.split(':');
     const k = parts[0], v = parts[1], v2 = parts[2];
 
     try {
-      if (k === 'tab') { st.tab = v; st.editingMemo = false; render(); }
-      else if (k === 'refresh') { await refreshAll(); }
+      if (k === 'tab') { disarm(); st.tab = v; st.editingMemo = false; st.memoConflict = null; render(); flushPendingRender(); }
+      else if (k === 'refresh') { await withBusy(el, () => refreshAll(true)); if (!st.refreshFailed) toast('状态已刷新'); }
       else if (k === 'logout') {
         if (st.session && st.session.mode !== 'monitor') {
           await apiFetch('/api/logout', { method: 'POST' });
@@ -475,175 +971,442 @@
       else if (k === 'topo-view') { st.topoView = v; render(); }
       else if (k === 'drawer') { st.drawerOpen = (v === 'open'); render(); }
       else if (k === 'select') {
-        if (st.editingMemo && st.selectedId !== v) { toast('请先保存或取消备注草稿'); return; }
+        if (st.editingMemo && st.selectedId !== v) { toast('请先保存或取消当前备注编辑'); return; }
         st.selectedId = v; st.drawerOpen = true; render();
       }
       else if (k === 'memo') {
         if (v === 'edit') {
           const nd = st.nodes.find((n) => n.id === st.selectedId);
-          st.editingMemo = true; st.memoDraft = (nd && nd.memo) || ''; render();
-        } else if (v === 'cancel') { st.editingMemo = false; render(); }
-        else if (v === 'save') { await saveMemo(); }
+          st.editingMemo = true;
+          st.memoDraft = (nd && nd.memo) || '';
+          st.memoBaseNodeId = (nd && nd.id) || '';
+          st.memoBaseEtag = (nd && nd.memo_etag) || '';
+          st.memoConflict = null;
+          render();
+        } else if (v === 'cancel') { st.editingMemo = false; st.memoConflict = null; render(); flushPendingRender(); }
+        else if (v === 'save') { await withBusy(el, saveMemo); }
       }
       else if (k === 'quick-socks') {
         const ex = st.tunnels.find((t) => t.node_id === v && t.kind === 'socks');
         if (ex) { st.tab = 'mappings'; st.mapFilterNode = v; st.mapFilterKind = 'socks'; render(); }
-        else { st.modal = { type: 'socks', nodeId: v }; render(); }
+        else { openModal({ type: 'socks', nodeId: v, genPw: true, ttl: 0, auto: true }); }
       }
       else if (k === 'open-socks-modal') {
-        const nid = st.nodes[0] ? st.nodes[0].id : '';
-        st.modal = { type: 'socks', nodeId: nid }; render();
+        const firstFree = st.nodes.find((n) => !st.tunnels.some((t) => t.node_id === n.id && t.kind === 'socks')) || st.nodes[0];
+        const nid = (st.selectedId && st.nodes.some((n) => n.id === st.selectedId)) ? st.selectedId : (firstFree ? firstFree.id : '');
+        openModal({ type: 'socks', nodeId: nid, genPw: true, ttl: 0, auto: true });
       }
       else if (k === 'sk-submit') {
-        const res = await apiFetch('/api/v1/nodes/' + encodeURIComponent(st.modal.nodeId) + '/socks', {
-          method: 'POST',
-          json: {
-            bind: ($('#sk-bind') && $('#sk-bind').value) || '127.0.0.1:0',
-            username: ($('#sk-user') && $('#sk-user').value) || '',
-            generate_password: !!($('#sk-gen') && $('#sk-gen').checked),
-            auto_restore: !!($('#sk-auto') && $('#sk-auto').checked)
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const nodeId = ($('#sk-node') && $('#sk-node').value) || st.modal.nodeId;
+          const ttl = Number(($('#sk-ttl') && $('#sk-ttl').value) || 0);
+          const genPw = !!($('#sk-gen') && $('#sk-gen').checked);
+          const res = await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/socks', {
+            method: 'POST',
+            json: {
+              bind: ($('#sk-bind') && $('#sk-bind').value) || '127.0.0.1:0',
+              username: ($('#sk-user') && $('#sk-user').value) || '',
+              password: genPw ? '' : (($('#sk-pass') && $('#sk-pass').value) || ''),
+              generate_password: genPw,
+              auto_restore: ttl > 0 ? false : !!($('#sk-auto') && $('#sk-auto').checked),
+              ttl_secs: ttl > 0 ? ttl : null
+            }
+          });
+          toast('SOCKS5 / HTTP 代理已开启：' + res.listen_addr);
+          if (seq === modalReqSeq) {
+            if (res.generated_password_once) {
+              // P1-07: Separate secret credential from command template (placeholders only in curl).
+              openModal({
+                type: 'info',
+                title: '代理已开启（密码仅展示本次）',
+                text: '入口地址：' + res.listen_addr + '（同端口同时支持 SOCKS5 与 HTTP 代理）。请立即单独保存下方密码，命令示例已脱敏以免写入终端历史。',
+                secretBlock: 'username: ' + (res.username || 'ut') + '\npassword: ' + res.generated_password_once,
+                code: '# SOCKS5（请将 <PASSWORD> 替换为上方密码）：\ncurl --socks5-hostname ' + (res.username || 'ut') + ':<PASSWORD>@' + res.listen_addr + ' https://internal.example/\n\n# HTTP CONNECT（同端口自动识别）：\ncurl -x http://' + (res.username || 'ut') + ':<PASSWORD>@' + res.listen_addr + ' https://internal.example/'
+              });
+            } else {
+              closeModal();
+            }
           }
+          await refreshAll(true);
         });
-        st.modal = res.generated_password_once ? {
-          type: 'info',
-          title: 'SOCKS5 已开启（一次性强口令仅显示本次）',
-          text: '监听地址：' + res.listen_addr + '。为防凭据泄漏，后续不再回显明文口令。',
-          code: 'username: ' + (res.username || 'ut') + '\npassword: ' + res.generated_password_once + '\ncurl --socks5-hostname ' + res.listen_addr + ' https://internal.example/'
-        } : null;
-        toast('SOCKS5 已开启：' + res.listen_addr);
-        await refreshAll();
       }
-      else if (k === 'open-map-modal') { st.modal = { type: 'map', nodeId: v, kind: 'forward' }; render(); }
-      else if (k === 'mm-kind') { st.modal.kind = v; render(); }
-      else if (k === 'mm-submit') {
-        const src = ($('#mm-src') && $('#mm-src').value.trim()) || '';
-        const dst = ($('#mm-dst') && $('#mm-dst').value.trim()) || '';
-        const auto = !!($('#mm-auto') && $('#mm-auto').checked);
+      else if (k === 'open-map-modal') { openModal({ type: 'map', nodeId: v, kind: 'forward', fwdSrc: '127.0.0.1:0', fwdDst: '', bwdSrc: '', bwdDst: '', ttl: 0, auto: true }); }
+      else if (k === 'mm-kind') {
         if (st.modal.kind === 'forward') {
-          await apiFetch('/api/v1/nodes/' + encodeURIComponent(st.modal.nodeId) + '/forwards', { method: 'POST', json: { local_bind: src, remote_addr: dst, auto_restore: auto } });
+          st.modal.fwdSrc = ($('#mm-src') && $('#mm-src').value) || '';
+          st.modal.fwdDst = ($('#mm-dst') && $('#mm-dst').value) || '';
         } else {
-          await apiFetch('/api/v1/nodes/' + encodeURIComponent(st.modal.nodeId) + '/backwards', { method: 'POST', json: { rport: src, lport: dst, auto_restore: auto } });
+          st.modal.bwdSrc = ($('#mm-src') && $('#mm-src').value) || '';
+          st.modal.bwdDst = ($('#mm-dst') && $('#mm-dst').value) || '';
         }
-        st.modal = null;
-        toast('端口映射已创建');
-        await refreshAll();
+        st.modal.kind = v;
+        render();
       }
-      else if (k === 'stop-socks') { await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/socks', { method: 'DELETE' }); toast('已停止 SOCKS5'); await refreshAll(); }
-      else if (k === 'stop-fwd') { await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/forwards/' + encodeURIComponent(v2), { method: 'DELETE' }); toast('已停止正向映射'); await refreshAll(); }
-      else if (k === 'stop-bwd') { await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/backwards/' + encodeURIComponent(v2), { method: 'DELETE' }); toast('已停止反向映射'); await refreshAll(); }
+      else if (k === 'mm-submit') {
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const nodeId = ($('#mm-node') && $('#mm-node').value) || st.modal.nodeId;
+          const src = ($('#mm-src') && $('#mm-src').value.trim()) || '';
+          const dst = ($('#mm-dst') && $('#mm-dst').value.trim()) || '';
+          const ttl = Number(($('#mm-ttl') && $('#mm-ttl').value) || 0);
+          const auto = ttl > 0 ? false : !!($('#mm-auto') && $('#mm-auto').checked);
+          if (st.modal.kind === 'forward') {
+            await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/forwards', { method: 'POST', json: { local_bind: src, remote_addr: dst, auto_restore: auto, ttl_secs: ttl > 0 ? ttl : null } });
+          } else {
+            await apiFetch('/api/v1/nodes/' + encodeURIComponent(nodeId) + '/backwards', { method: 'POST', json: { rport: src, lport: dst, auto_restore: auto, ttl_secs: ttl > 0 ? ttl : null } });
+          }
+          if (seq === modalReqSeq) closeModal();
+          toast('端口映射已创建');
+          await refreshAll(true);
+        });
+      }
+      else if (k === 'stop-socks') {
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/socks', { method: 'DELETE' });
+          toast('已停止 SOCKS5 / HTTP 代理');
+          await refreshAll(true);
+        });
+      }
+      else if (k === 'stop-fwd') {
+        const targetAddr = el.dataset.target || '';
+        const armKey = act + '|' + targetAddr;
+        if (!checkArmed(armKey)) return;
+        await withBusy(el, async () => {
+          const qs = targetAddr ? ('?addr=' + encodeURIComponent(targetAddr)) : '';
+          await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/forwards/' + encodeURIComponent(v2) + qs, { method: 'DELETE' });
+          toast('已停止正向映射');
+          await refreshAll(true);
+        });
+      }
+      else if (k === 'stop-bwd') {
+        const targetPort = el.dataset.target || '';
+        const armKey = act + '|' + targetPort;
+        if (!checkArmed(armKey)) return;
+        await withBusy(el, async () => {
+          const qs = targetPort ? ('?rport=' + encodeURIComponent(targetPort)) : '';
+          await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/backwards/' + encodeURIComponent(v2) + qs, { method: 'DELETE' });
+          toast('已停止反向映射');
+          await refreshAll(true);
+        });
+      }
       else if (k === 'toggle-auto') {
-        await apiFetch('/api/v1/desired-tunnels/' + encodeURIComponent(v), { method: 'PATCH', json: { auto_restore: v2 === '1' } });
-        toast('已更新重启恢复策略');
-        await refreshAll();
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/desired-tunnels/' + encodeURIComponent(v), { method: 'PATCH', json: { auto_restore: v2 === '1' } });
+          toast(v2 === '1' ? '已设为常驻（重启自动恢复）' : '已改为仅本次会话');
+          await refreshAll(true);
+        });
       }
       else if (k === 'snippet') {
         const src = parts.slice(2).join(':');
-        st.modal = { type: 'info', title: '脱敏用法说明（不含明文口令）', text: '入口：' + src, code: v === 'socks' ? ('curl --socks5-hostname ' + src.replace(/^控制服务器\s*/, '') + ' https://internal.example/') : ('# 入口: ' + src) };
+        const cleanAddr = src.replace(/^控制服务器\s*|^控制端\s*/, '');
+        openModal({
+          type: 'info',
+          title: '连接用法（不含明文口令）',
+          text: '入口：' + src,
+          code: v === 'socks'
+            ? ('# SOCKS5 用法：\ncurl --socks5-hostname ' + cleanAddr + ' https://internal.example/\n\n# HTTP CONNECT 用法（同端口自动识别）：\ncurl -x http://' + cleanAddr + ' https://internal.example/')
+            : ('# 直接访问入口地址：\n' + cleanAddr)
+        });
+      }
+      else if (k === 'open-cascade') { openModal({ type: 'cascade', nodeId: v, mode: 'listen', listenMethod: 0, listenAddr: '', connectAddr: '', sshAddr: '', sshPort: '', sshUser: '' }); }
+      else if (k === 'cas-mode') {
+        if (st.modal.mode === 'listen') {
+          st.modal.listenMethod = Number(($('#cas-method') && $('#cas-method').value) || 0);
+          st.modal.listenAddr = ($('#cas-addr') && $('#cas-addr').value) || '';
+        } else if (st.modal.mode === 'connect') {
+          st.modal.connectAddr = ($('#cas-addr') && $('#cas-addr').value) || '';
+        } else {
+          st.modal.sshAddr = ($('#cas-ssh') && $('#cas-ssh').value) || '';
+          st.modal.sshPort = ($('#cas-port') && $('#cas-port').value) || '';
+          st.modal.sshUser = ($('#cas-user') && $('#cas-user').value) || '';
+        }
+        st.modal.mode = v;
         render();
       }
-      else if (k === 'open-cascade') { st.modal = { type: 'cascade', nodeId: v, mode: 'listen' }; render(); }
-      else if (k === 'cas-mode') { st.modal.mode = v; render(); }
       else if (k === 'cas-submit') {
-        const nid = encodeURIComponent(st.modal.nodeId);
-        if (st.modal.mode === 'listen') {
-          await apiFetch('/api/v1/nodes/' + nid + '/listen', { method: 'POST', json: { method: 0, addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '' } });
-        } else if (st.modal.mode === 'connect') {
-          await apiFetch('/api/v1/nodes/' + nid + '/connect', { method: 'POST', json: { addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '' } });
-        } else {
-          await apiFetch('/api/v1/nodes/' + nid + '/sshtunnel', { method: 'POST', json: { ssh_addr: $('#cas-ssh').value.trim(), agent_port: $('#cas-port').value.trim(), username: $('#cas-user').value.trim(), password: $('#cas-pass').value } });
-        }
-        st.modal = null; toast('级联操作已执行'); await refreshAll();
-      }
-      else if (k === 'open-onboard') { st.modal = { type: 'onboard', result: null }; render(); }
-      else if (k === 'ob-issue') {
-        const res = await apiFetch('/api/v1/fleet/enroll-token', {
-          method: 'POST',
-          json: {
-            scene: ($('#ob-scene') && $('#ob-scene').value) || 'quic',
-            connect_addr: ($('#ob-addr') && $('#ob-addr').value.trim()) || '',
-            ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const nid = encodeURIComponent(st.modal.nodeId);
+          if (st.modal.mode === 'listen') {
+            const method = Number(($('#cas-method') && $('#cas-method').value) || 0);
+            await apiFetch('/api/v1/nodes/' + nid + '/listen', { method: 'POST', json: { method, addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '' } });
+          } else if (st.modal.mode === 'connect') {
+            await apiFetch('/api/v1/nodes/' + nid + '/connect', { method: 'POST', json: { addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '' } });
+          } else {
+            await apiFetch('/api/v1/nodes/' + nid + '/sshtunnel', { method: 'POST', json: { ssh_addr: $('#cas-ssh').value.trim(), agent_port: $('#cas-port').value.trim(), username: $('#cas-user').value.trim(), password: $('#cas-pass').value } });
           }
+          if (seq === modalReqSeq) closeModal();
+          toast('级联指令已执行');
+          await refreshAll(true);
         });
-        st.modal.result = res; render();
+      }
+      else if (k === 'open-add-listener') { openModal({ type: 'add_listener', proto: 'wss', bindDraft: '127.0.0.1:9443', bindUserEdited: false, auto: true }); }
+      else if (k === 'ls-submit') {
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const rawP = ($('#ls-proto') && $('#ls-proto').value) || 'raw';
+          const protocol = rawP === 'raw_tls' ? 'raw' : rawP;
+          const tls_enable = rawP === 'raw_tls' || rawP === 'wss' || rawP === 'quic';
+          const res = await apiFetch('/api/v1/listeners', {
+            method: 'POST',
+            json: {
+              name: ($('#ls-name') && $('#ls-name').value.trim()) || '',
+              bind_addr: ($('#ls-bind') && $('#ls-bind').value.trim()) || '',
+              protocol,
+              tls_enable,
+              ws_path: ($('#ls-wspath') && $('#ls-wspath').value.trim()) || null,
+              domain: ($('#ls-domain') && $('#ls-domain').value.trim()) || '',
+              auto_restore: !!($('#ls-auto') && $('#ls-auto').checked)
+            }
+          });
+          if (seq === modalReqSeq) closeModal();
+          toast('监听已开启：' + res.local_addr + ' (' + res.protocol.toUpperCase() + ')');
+          await refreshAll(true);
+        });
+      }
+      else if (k === 'del-listener') {
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/listeners/' + encodeURIComponent(v), { method: 'DELETE' });
+          toast('已停止该监听端口'); await refreshAll(true);
+        });
+      }
+      else if (k === 'open-add-dial') { openModal({ type: 'add_dial', proto: 'raw' }); }
+      else if (k === 'dl-submit') {
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const rawP = ($('#dl-proto') && $('#dl-proto').value) || 'raw';
+          const protocol = rawP === 'raw_tls' ? 'raw' : rawP;
+          const tls_enable = rawP === 'raw_tls' || rawP === 'wss' || rawP === 'quic';
+          await apiFetch('/api/v1/dials', {
+            method: 'POST',
+            json: {
+              target_addr: ($('#dl-target') && $('#dl-target').value.trim()) || '',
+              protocol,
+              tls_enable,
+              auto_restore: !!($('#dl-auto') && $('#dl-auto').checked)
+            }
+          });
+          if (seq === modalReqSeq) closeModal();
+          toast('已发起主动外连');
+          await refreshAll(true);
+        });
+      }
+      else if (k === 'del-dial') {
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/dials/' + encodeURIComponent(v), { method: 'DELETE' });
+          toast('已断开该主动外连'); await refreshAll(true);
+        });
+      }
+      else if (k === 'open-acl-modal') {
+        const acl = (st.snapshot && st.snapshot.proxy_acl) || {};
+        openModal({ type: 'acl', acl, aclVersion: acl.version || null });
+      }
+      else if (k === 'acl-submit') {
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const splitLines = (s) => (s || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+          await apiFetch('/api/v1/proxy-acl', {
+            method: 'PUT',
+            json: {
+              expected_version: st.modal.aclVersion || null,
+              enabled: !!($('#acl-en') && $('#acl-en').checked),
+              block_cloud_metadata: !!($('#acl-meta') && $('#acl-meta').checked),
+              block_loopback: !!($('#acl-loop') && $('#acl-loop').checked),
+              block_private_lan: !!($('#acl-lan') && $('#acl-lan').checked),
+              allow_rules: splitLines($('#acl-allow') && $('#acl-allow').value),
+              deny_rules: splitLines($('#acl-deny') && $('#acl-deny').value)
+            }
+          });
+          if (seq === modalReqSeq) closeModal();
+          toast('目标出口 ACL 已生效');
+          await refreshAll(true);
+        });
+      }
+      else if (k === 'open-issue-cert') { openModal({ type: 'issue_cert', result: null }); }
+      else if (k === 'ic-submit') {
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const ttlRaw = ($('#ic-ttl') && $('#ic-ttl').value.trim()) || '';
+          const res = await apiFetch('/api/v1/fleet/issue-cert', {
+            method: 'POST',
+            json: {
+              node_pubkey: ($('#ic-pub') && $('#ic-pub').value.trim()) || '',
+              ttl_secs: ttlRaw ? Number(ttlRaw) : null,
+              scopes: ['relay']
+            }
+          });
+          if (seq === modalReqSeq && st.modal) { st.modal.result = res; render(); }
+          toast('证书包已签发');
+        });
+      }
+      else if (k === 'export-snapshot') {
+        await withBusy(el, async () => {
+          const seq = ++modalReqSeq;
+          const res = await apiFetch('/api/v1/fleet/snapshot/export', { method: 'POST' });
+          if (seq === modalReqSeq) openModal({ type: 'export_snapshot', result: res });
+        });
+      }
+      else if (k === 'open-onboard') {
+        const listeners = (st.snapshot && st.snapshot.listeners) || [];
+        openModal({ type: 'onboard', result: null, listenerId: listeners[0] ? listeners[0].id : '__manual__', scene: 'raw' });
+      }
+      else if (k === 'ob-issue') {
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const lidRaw = ($('#ob-listener') && $('#ob-listener').value) || '';
+          const lid = lidRaw && lidRaw !== '__manual__' ? lidRaw : null;
+          const res = await apiFetch('/api/v1/fleet/enroll-token', {
+            method: 'POST',
+            json: {
+              listener_id: lid,
+              scene: ($('#ob-scene') && $('#ob-scene').value) || 'raw',
+              connect_addr: ($('#ob-addr') && $('#ob-addr').value.trim()) || '',
+              ttl_secs: Number(($('#ob-ttl') && $('#ob-ttl').value) || 600)
+            }
+          });
+          if (seq === modalReqSeq && st.modal) { st.modal.result = res; render(); }
+        });
       }
       else if (k === 'open-revoke') {
-        const preview = await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/revocation');
-        st.modal = { type: 'revoke', nodeId: v, preview, report: null }; render();
+        await withBusy(el, async () => {
+          const seq = ++modalReqSeq;
+          const preview = await apiFetch('/api/v1/nodes/' + encodeURIComponent(v) + '/revocation');
+          if (seq === modalReqSeq) openModal({ type: 'revoke', nodeId: v, preview, report: null, acked: false });
+        });
       }
       else if (k === 'rev-confirm') {
-        const rep = await apiFetch('/api/v1/nodes/' + encodeURIComponent(st.modal.nodeId) + '/revocation', {
-          method: 'PUT',
-          headers: { 'If-Match': st.modal.preview.etag, 'Idempotency-Key': 'rev-' + Date.now() },
-          json: { confirmed: true, reason: 'admin_web_revoke' }
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const rep = await apiFetch('/api/v1/nodes/' + encodeURIComponent(st.modal.nodeId) + '/revocation', {
+            method: 'PUT',
+            headers: { 'If-Match': st.modal.preview.etag, 'Idempotency-Key': 'rev-' + Date.now() },
+            json: { confirmed: true, reason: 'admin_web_revoke' }
+          });
+          if (seq === modalReqSeq && st.modal) { st.modal.report = rep; render(); }
+          await refreshAll(false);
         });
-        st.modal.report = rep; render(); await refreshAll();
       }
-      else if (k === 'open-shutdown') { st.modal = { type: 'shutdown', nodeId: v }; render(); }
+      else if (k === 'open-shutdown') { openModal({ type: 'shutdown', nodeId: v }); }
       else if (k === 'shutdown-confirm') {
-        const res = await apiFetch('/api/v1/nodes/' + encodeURIComponent(st.modal.nodeId) + '/shutdown', { method: 'POST', json: { confirmed: true } });
-        st.modal = null; toast(res.message); await refreshAll();
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const res = await apiFetch('/api/v1/nodes/' + encodeURIComponent(st.modal.nodeId) + '/shutdown', { method: 'POST', json: { confirmed: true } });
+          if (seq === modalReqSeq) closeModal();
+          toast(res.message);
+          await refreshAll(true);
+        });
       }
-      else if (k === 'open-term') { openTerminal(v); }
+      else if (k === 'open-term') { openTerminal(v, v2 || 'shell'); }
       else if (k === 'term') {
         if (v === 'send') sendTerminalInput();
+        else if (v === 'ssh-connect') submitSshConnect();
         else if (v === 'close') closeTerminal();
       }
       else if (k === 'jump-maps') { st.tab = 'mappings'; st.mapFilterNode = v; st.mapFilterKind = 'all'; render(); }
       else if (k === 'jump-files') { st.tab = 'files'; st.fileFilterNode = v; render(); }
       else if (k === 'map-kind') { st.mapFilterKind = v; render(); }
+      else if (k === 'map-kind-toggle') { st.mapFilterKind = st.mapFilterKind === v ? 'all' : v; render(); }
       else if (k === 'map-node') { st.mapFilterNode = v; render(); }
+      else if (k === 'toggle-allow-guide') { st.showAllowGuide = !st.showAllowGuide; render(); }
       else if (k === 'file-tab') { st.fileTab = v; render(); }
       else if (k === 'file-node') { st.fileFilterNode = v; render(); }
       else if (k === 'do-upload') {
-        const nid = $('#ft-node').value;
-        const fileIn = $('#ft-file');
-        const remote = $('#ft-remote').value.trim();
-        if (!fileIn.files.length || !remote) { toast('请选择文件并填写远端目标路径'); return; }
-        const fd = new FormData();
-        fd.append('remote_path', remote);
-        fd.append('file', fileIn.files[0]);
-        await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/files/upload', { method: 'POST', body: fd });
-        toast('上传任务已提交至暂存队列');
-        await refreshAll();
+        await withBusy(el, async () => {
+          const nid = $('#ft-node').value;
+          const fileIn = $('#ft-file');
+          const remote = $('#ft-remote').value.trim();
+          if (!nid) { toast('请先选择在线目标节点'); return; }
+          if (!fileIn.files.length || !remote) { toast('请先选择文件并填写目标路径'); return; }
+          const fd = new FormData();
+          fd.append('remote_path', remote);
+          fd.append('file', fileIn.files[0]);
+          await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/files/upload', { method: 'POST', body: fd });
+          fileIn.value = '';
+          st.fileUploadRemote = '';
+          st.fileUploadAuto = false;
+          toast('已加入上传队列');
+          await refreshAll(true);
+        });
       }
       else if (k === 'do-download') {
-        const nid = $('#ft-node').value;
-        const remote = $('#ft-dl-remote').value.trim();
-        if (!remote) { toast('请填写节点远端源路径'); return; }
-        await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/files/download', { method: 'POST', json: { remote_path: remote } });
-        toast('拉取任务已启动');
-        await refreshAll();
+        await withBusy(el, async () => {
+          const nid = $('#ft-node').value;
+          const remote = $('#ft-dl-remote').value.trim();
+          if (!nid) { toast('请先选择在线目标节点'); return; }
+          if (!remote) { toast('请填写节点上的文件完整路径'); return; }
+          await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/files/download', { method: 'POST', json: { remote_path: remote } });
+          toast('开始从节点拉取文件');
+          await refreshAll(true);
+        });
       }
       else if (k === 'cancel-job') {
-        await apiFetch('/api/v1/jobs/' + encodeURIComponent(v) + '/cancel', { method: 'POST' });
-        toast('已发出取消请求');
-        await refreshAll();
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/jobs/' + encodeURIComponent(v) + '/cancel', { method: 'POST' });
+          toast('已发送取消指令');
+          await refreshAll(true);
+        });
       }
       else if (k === 'allowlist-policy') {
-        await apiFetch('/api/v1/allowlist/policy', { method: 'PUT', json: { enforced: v === '1' } });
-        toast(v === '1' ? '已开启入口动态 IP 白名单拦截' : '已关闭入口强制加白');
-        await refreshAll();
+        if (v === '0' && !checkArmed(act)) return; // P1-06: require 2-step confirmation to disable protection
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/allowlist/policy', { method: 'PUT', json: { enforced: v === '1' } });
+          toast(v === '1' ? '已开启入口动态 IP 加白拦截' : '已关闭入口强制加白');
+          await refreshAll(true);
+        });
       }
       else if (k === 'allowlist-revoke') {
-        await apiFetch('/api/v1/allowlist/' + encodeURIComponent(parts.slice(1).join(':')), { method: 'DELETE' });
-        toast('已撤销白名单 IP');
-        await refreshAll();
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/allowlist/' + encodeURIComponent(parts.slice(1).join(':')), { method: 'DELETE' });
+          toast('已撤销该白名单 IP');
+          await refreshAll(true);
+        });
       }
-      else if (k === 'open-restore-grant') { st.modal = { type: 'restore_grant', deliveryId: null }; render(); }
+      else if (k === 'open-restore-grant') { openModal({ type: 'restore_grant', deliveryId: null }); }
       else if (k === 'rg-submit') {
-        const res = await apiFetch('/api/v1/fleet/restore-grant', { method: 'POST', json: { node_uuid: $('#rg-uuid').value.trim(), listen_addr: $('#rg-listen').value.trim(), ttl_secs: Number($('#rg-ttl').value || 3600) } });
-        st.modal.deliveryId = res.grant_delivery_id; toast('恢复授权已签发'); render();
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const res = await apiFetch('/api/v1/fleet/restore-grant', { method: 'POST', json: { node_uuid: $('#rg-uuid').value.trim(), listen_addr: $('#rg-listen').value.trim(), ttl_secs: Number($('#rg-ttl').value || 3600) } });
+          if (seq === modalReqSeq && st.modal) { st.modal.deliveryId = res.grant_delivery_id; render(); }
+          toast('恢复授权已签发');
+        });
       }
-      else if (k === 'open-snapshot-modal') { st.modal = { type: 'snapshot', hex: '', preview: null }; render(); }
+      else if (k === 'open-snapshot-modal') { openModal({ type: 'snapshot', hex: '', preview: null, previewSha256: '', previewLocalRev: '' }); }
       else if (k === 'sn-preview') {
-        const hex = $('#sn-hex').value.trim();
-        const res = await apiFetch('/api/v1/fleet/snapshot/preview', { method: 'POST', json: { snapshot_hex: hex } });
-        st.modal.hex = hex; st.modal.preview = res.preview; render();
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const hex = $('#sn-hex').value.trim();
+          const res = await apiFetch('/api/v1/fleet/snapshot/preview', { method: 'POST', json: { snapshot_hex: hex } });
+          if (seq === modalReqSeq && st.modal) {
+            st.modal.hex = hex;
+            st.modal.preview = res.preview;
+            st.modal.previewSha256 = res.snapshot_sha256 || '';
+            st.modal.previewLocalRev = (res.preview && res.preview.local_revision) || '';
+            render();
+          }
+        });
       }
       else if (k === 'sn-import') {
-        const hex = $('#sn-hex').value.trim();
-        const res = await apiFetch('/api/v1/fleet/snapshot/import', { method: 'POST', json: { snapshot_hex: hex, confirmed: true } });
-        st.modal = null; toast(res.message); await refreshAll();
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const hex = $('#sn-hex').value.trim();
+          const res = await apiFetch('/api/v1/fleet/snapshot/import', {
+            method: 'POST',
+            json: {
+              snapshot_hex: hex,
+              confirmed: true,
+              expected_sha256: st.modal.previewSha256 || '',
+              expected_local_revision: st.modal.previewLocalRev || ''
+            }
+          });
+          if (seq === modalReqSeq) closeModal();
+          toast(res.message);
+          await refreshAll(true);
+        });
       }
       else if (k === 'audit-view') { st.auditView = v; render(); }
       else if (k === 'audit-pause') { st.auditPaused = !st.auditPaused; render(); }
@@ -653,5 +1416,5 @@
   });
 
   window.addEventListener('resize', () => requestAnimationFrame(drawWires));
-  refreshAll().then(connectSse);
+  refreshAll(true).then(connectSse);
 })();

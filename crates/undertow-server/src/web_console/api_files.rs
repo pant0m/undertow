@@ -91,7 +91,7 @@ impl FileJobStore {
             return Err(ApiError::new(
                 StatusCode::INSUFFICIENT_STORAGE,
                 "staging_quota_exceeded",
-                "控制服务器暂存空间配额不足，任务未启动，请先清理旧任务。",
+                "控制端暂存空间配额不足，任务未启动，请先清理旧任务。",
             ));
         }
         if g.jobs.len() >= MAX_JOBS_HISTORY {
@@ -187,7 +187,7 @@ impl FileJobStore {
                 e.reserved_bytes = actual;
                 e.view.done_bytes = bytes.to_string();
                 e.view.total_bytes = bytes.to_string();
-                e.view.stage = "控制服务器已备妥".to_string();
+                e.view.stage = "控制端已备妥".to_string();
                 e.view.commit_state = "已提交至私有暂存区".to_string();
                 e.view.browser_receipt = "待下载到此浏览器电脑".to_string();
                 e.view.ready_for_browser_download = true;
@@ -317,7 +317,7 @@ pub async fn post_upload_to_node(
                     return Err(ApiError::new(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "staging_quota_exceeded",
-                        "上传文件超过控制服务器暂存配额限制。",
+                        "上传文件超过控制端暂存配额限制。",
                     ));
                 }
                 file.write_all(&chunk)
@@ -349,7 +349,7 @@ pub async fn post_upload_to_node(
         prefix_check: "待节点回复",
         whole_check: "未提供",
         commit_state: "尚未确认".to_string(),
-        browser_receipt: "浏览器已上传至控制服务器暂存区".to_string(),
+        browser_receipt: "浏览器已上传至控制端暂存区".to_string(),
         ready_for_browser_download: false,
         cancel_requested: false,
         created_at_ms: now,
@@ -420,7 +420,7 @@ pub async fn post_download_from_node(
         owner: p.actor.clone(),
         display_name,
         direction: "download",
-        stage: "正在从节点拉取至控制服务器暂存区".to_string(),
+        stage: "正在从节点拉取至控制端暂存区".to_string(),
         total_bytes: "0".to_string(),
         done_bytes: "0".to_string(),
         verified_prefix_bytes: "0".to_string(),
