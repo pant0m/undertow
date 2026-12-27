@@ -172,6 +172,14 @@ pub struct CliArgs {
     #[arg(long = "no-root-reconnect", default_value_t = false)]
     pub no_root_reconnect: bool,
 
+    /// Persistent desired tunnels state file (`0600`, defaults next to --id-file)
+    #[arg(long = "tunnels-state")]
+    pub tunnels_state: Option<PathBuf>,
+
+    /// Disable automatic replay of persisted SOCKS5/Forward/Backward rules when nodes reconnect
+    #[arg(long = "no-auto-restore-tunnels", default_value_t = false)]
+    pub no_auto_restore_tunnels: bool,
+
     /// Active root reconnect interval in seconds
     #[arg(long = "reconnect-interval", default_value_t = 2)]
     pub reconnect_interval: u64,

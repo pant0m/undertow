@@ -32,10 +32,10 @@ pub use preauth::{
     HandshakeAuth, HandshakeOutcome, RevocationSource, RevocationView,
 };
 pub use undertow_crypto::{
-    constant_time_eq, derive_psk, fill_random, parse_ed25519_pubkey_hex, read_private_secret,
-    validate_private_file, verify_ed25519_signature, write_private_file, DirectionalOpener,
-    DirectionalSealer, E2eSessionCipher, EphemeralX25519, IdentityKeyPair, ED25519_PUBLIC_KEY_LEN,
-    ED25519_SIGNATURE_LEN,
+    chacha_open_random_nonce, chacha_seal_random_nonce, constant_time_eq, derive_psk, fill_random,
+    parse_ed25519_pubkey_hex, read_private_secret, validate_private_file, verify_ed25519_signature,
+    write_private_file, DirectionalOpener, DirectionalSealer, E2eSessionCipher, EphemeralX25519,
+    IdentityKeyPair, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN,
 };
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}

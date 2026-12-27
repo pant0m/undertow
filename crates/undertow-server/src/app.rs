@@ -16,6 +16,7 @@ use crate::roots::RootLinkRegistry;
 use crate::security::NodeSecurityRegistry;
 use crate::services::backward::BackwardRegistry;
 use crate::services::common::{AckKind, AckRegistry, FinTracker};
+use crate::services::desired_tunnels::DesiredTunnelRegistry;
 use crate::services::file::{self, ServerFileRegistry};
 use crate::services::forward::ForwardRegistry;
 use crate::services::session::SessionRegistry;
@@ -50,6 +51,7 @@ pub(crate) struct ControllerInner {
     pub(crate) socks: SocksRegistry,
     pub(crate) forwards: ForwardRegistry,
     pub(crate) backwards: BackwardRegistry,
+    pub(crate) desired_tunnels: DesiredTunnelRegistry,
 
     pub(crate) socks_tcp_mux: Arc<StreamMux>,
     pub(crate) forward_mux: Arc<StreamMux>,
@@ -393,6 +395,23 @@ impl Controller {
             Some(p) => Some(crate::audit::AuditSink::open(p)?),
             None => None,
         };
+        let tunnels_state_path = config.tunnels_state_file.clone().or_else(|| {
+            config.identity_file.as_deref().and_then(|id| {
+                id.parent().filter(|p| !p.as_os_str().is_empty()).map(|d| {
+                    let stem = id
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "server".to_string());
+                    d.join(format!("{stem}.tunnels_state.json"))
+                })
+            })
+        });
+        let desired_tunnels = DesiredTunnelRegistry::open(
+            security.server_identity(),
+            tunnels_state_path,
+            config.auto_restore_tunnels,
+        )?;
         let inner = Arc::new(ControllerInner {
             config,
             audit,
@@ -416,6 +435,7 @@ impl Controller {
             socks: SocksRegistry::default(),
             forwards: ForwardRegistry::default(),
             backwards: BackwardRegistry::default(),
+            desired_tunnels,
             socks_tcp_mux: Arc::new(StreamMux::new()),
             forward_mux: Arc::new(StreamMux::new()),
             backward_mux: Arc::new(StreamMux::new()),

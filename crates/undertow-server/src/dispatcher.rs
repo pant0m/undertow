@@ -105,6 +105,7 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
                     uuid: sender.clone(),
                 });
             }
+            crate::services::desired_tunnels::maybe_restore_for_node(inner.clone(), sender);
         }
         Message::ChildUuidReq { parent_uuid, ip } => {
             if inner.config.require_cert || !inner.config.allow_legacy_psk {

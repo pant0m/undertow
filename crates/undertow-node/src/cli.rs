@@ -36,8 +36,8 @@ pub struct NodeArgs {
     #[arg(long = "staging-suffix")]
     pub staging_suffix: Option<String>,
 
-    /// Reconnect interval in seconds when actively connecting (0 disables reconnect)
-    #[arg(long = "reconnect", default_value_t = 0)]
+    /// Reconnect interval in seconds when actively connecting (default 3; 0 disables reconnect)
+    #[arg(long = "reconnect", default_value_t = 3)]
     pub reconnect: u64,
 
     /// Enable TLS 1.3 transport on TCP/WS/HTTP links (`quic` always uses TLS 1.3)

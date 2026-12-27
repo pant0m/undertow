@@ -221,12 +221,19 @@ async fn binary_server_exec_and_stdin_pipes_with_single_dash_node_flags() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn binary_nodes_ws_tls_and_rehost_flags_work_end_to_end() {
-    // Active node targeting an unreachable port without --reconnect must exit non-zero cleanly.
+    // Active node targeting an unreachable port with --reconnect 0 must exit non-zero cleanly.
     let dead_port = free_port();
     let dead_out = timeout(
         Duration::from_secs(10),
         Command::new(node_bin())
-            .args(["-c", &format!("127.0.0.1:{dead_port}"), "-s", "wsbin-secret"])
+            .args([
+                "-c",
+                &format!("127.0.0.1:{dead_port}"),
+                "-s",
+                "wsbin-secret",
+                "--reconnect",
+                "0",
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output(),
@@ -236,7 +243,7 @@ async fn binary_nodes_ws_tls_and_rehost_flags_work_end_to_end() {
     .unwrap();
     assert!(
         !dead_out.status.success(),
-        "active node without --reconnect must exit non-zero on connect refusal"
+        "active node with --reconnect 0 must exit non-zero on connect refusal"
     );
 
     let lport = free_port();

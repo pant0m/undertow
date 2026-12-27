@@ -5,6 +5,7 @@ use crate::app::ControllerInner;
 
 pub mod backward;
 pub mod common;
+pub mod desired_tunnels;
 pub mod file;
 pub mod forward;
 pub mod session;
@@ -19,6 +20,7 @@ pub(crate) async fn cleanup_node_services_ref(inner: &ControllerInner, node_uuid
     let _ = socks::stop_socks_inner(inner, node_uuid).await;
     let _ = forward::stop_forward_inner(inner, node_uuid, 0).await;
     backward::cleanup_node_backward(inner, node_uuid);
+    inner.desired_tunnels.mark_node_offline(node_uuid);
     file::cleanup_files_for_node(inner, node_uuid);
     session::cleanup_sessions_for_node(inner, node_uuid);
     inner.acks.cancel_node(node_uuid);

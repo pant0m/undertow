@@ -28,6 +28,8 @@ pub struct ControlSection {
     pub web_bind: Option<String>,
     pub web_token_file: Option<PathBuf>,
     pub web_allow_nonloopback: Option<bool>,
+    pub tunnels_state_file: Option<PathBuf>,
+    pub auto_restore_tunnels: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -190,6 +192,16 @@ impl ServerFileConfig {
             if let Some(v) = ctl.web_allow_nonloopback {
                 if !has("web-allow-nonloopback") {
                     args.web_allow_nonloopback = v;
+                }
+            }
+            if let Some(p) = &ctl.tunnels_state_file {
+                if !has("tunnels-state") {
+                    args.tunnels_state = Some(p.clone());
+                }
+            }
+            if let Some(v) = ctl.auto_restore_tunnels {
+                if !has("no-auto-restore-tunnels") {
+                    args.no_auto_restore_tunnels = !v;
                 }
             }
         }

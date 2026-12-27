@@ -22,6 +22,7 @@ pub use config::{
     BackwardServiceInfo, ControllerConfig, ControllerEvent, ControllerMode, ForwardServiceInfo,
     NodeStatusReport, SocksServiceInfo,
 };
+pub use services::desired_tunnels::{DesiredTunnelKind, DesiredTunnelView, TunnelRestoreStatus};
 pub use services::session::{InteractiveSessionHandle, SessionEvent, SessionKind};
 
 pub use undertow_core::{FileProgress, ProgressCallback};

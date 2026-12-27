@@ -47,6 +47,8 @@ pub struct ControllerConfig {
     pub fleet_enroll_enabled: bool,
     pub fleet_registry: Option<std::sync::Arc<crate::fleet::FleetRegistry>>,
     pub rotation_files: Vec<PathBuf>,
+    pub tunnels_state_file: Option<PathBuf>,
+    pub auto_restore_tunnels: bool,
 }
 
 impl std::fmt::Debug for ControllerConfig {
@@ -94,6 +96,8 @@ impl ControllerConfig {
             fleet_enroll_enabled: true,
             fleet_registry: None,
             rotation_files: Vec::new(),
+            tunnels_state_file: None,
+            auto_restore_tunnels: true,
         }
     }
 

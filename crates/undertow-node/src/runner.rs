@@ -206,8 +206,15 @@ pub async fn build_node_config(
             }
         }
     }
+    if let NodeMode::Active { reconnect_secs, .. } = &mode {
+        if *reconnect_secs > 0 && upstream.reconnect_backoff_max_secs == 0 {
+            upstream.reconnect_backoff_max_secs = 30;
+        }
+    }
     if let Some(lc) = toml_cfg.as_ref().and_then(|t| t.lifecycle.as_ref()) {
-        upstream.reconnect_backoff_max_secs = lc.reconnect_max_secs.unwrap_or(0);
+        if let Some(max_s) = lc.reconnect_max_secs {
+            upstream.reconnect_backoff_max_secs = max_s;
+        }
         upstream.reconnect_max_retries = lc.max_retries.unwrap_or(0);
         let rmode = lc
             .restore_listeners

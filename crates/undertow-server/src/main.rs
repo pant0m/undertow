@@ -179,6 +179,8 @@ async fn main() -> Result<()> {
     config.proxy = proxy;
     config.heartbeat = args.heartbeat;
     config.root_reconnect = !args.no_root_reconnect;
+    config.tunnels_state_file = args.tunnels_state.clone();
+    config.auto_restore_tunnels = !args.no_auto_restore_tunnels;
     config.reconnect_interval_secs = args.reconnect_interval.max(1);
     config.identity_file = args.id_file.clone();
     config.audit_log = args.audit_log.clone();

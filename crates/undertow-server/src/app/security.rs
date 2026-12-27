@@ -32,6 +32,7 @@ impl Controller {
         let fleet_serial = fleet_cert.as_ref().map(|c| c.serial);
         let fleet_pk = fleet_cert.as_ref().map(|c| c.ed25519_pub);
         let label = self.inner.security.revoke_node(node_uuid)?;
+        self.inner.desired_tunnels.purge_node(node_uuid);
         if let Some(s) = fleet_serial {
             self.inner.security.revoke_serial(s)?;
         }
