@@ -23,11 +23,11 @@ use crate::web_console::origin::apply_security_headers;
 use crate::web_console::state::SharedWebState;
 use crate::web_console::{
     api_allowlist, api_cascade, api_files, api_fleet, api_memo, api_read, api_revocations,
-    api_tunnels, assets, auth, events, legacy,
+    api_terminal, api_tunnels, assets, auth, events, legacy,
 };
 
 pub fn build_router(state: SharedWebState) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/", get(auth::get_root))
         .route("/login", get(assets::get_login).post(auth::post_login))
         .route("/style.css", get(assets::get_style_css))
@@ -151,7 +151,15 @@ pub fn build_router(state: SharedWebState) -> Router {
         .route(
             "/api/v1/allowlist/{ip}",
             delete(api_allowlist::delete_allowlist_ip),
-        )
+        );
+    // Independent exec switch: WebSocket terminal route is ONLY mounted when `--web-allow-exec` is active.
+    if state.mode.allows_exec() {
+        router = router.route(
+            "/api/v1/nodes/{id}/terminal",
+            get(api_terminal::ws_node_terminal),
+        );
+    }
+    router
         .fallback(fallback_handler)
         .layer(middleware::from_fn_with_state(
             state.clone(),

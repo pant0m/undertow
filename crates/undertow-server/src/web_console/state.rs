@@ -213,7 +213,6 @@ impl WebState {
         Ok(principal)
     }
 
-    #[allow(dead_code)]
     pub fn authenticate_exec(&self, headers: &HeaderMap) -> Result<Principal, ApiError> {
         if !self.mode.allows_manage() {
             return Err(ApiError::read_only());

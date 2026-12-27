@@ -15,6 +15,7 @@ mod api_fleet;
 mod api_memo;
 mod api_read;
 mod api_revocations;
+mod api_terminal;
 mod api_tunnels;
 mod assets;
 mod auth;
