@@ -42,6 +42,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rand = { version = "0.10", features = ["thread_rng"] }
 rcgen = "0.13"
 ring = "0.17"
+rustls-native-certs = "0.8"
 russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-cbc", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustyline = "14.0"

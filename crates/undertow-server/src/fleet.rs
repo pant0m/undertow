@@ -364,6 +364,25 @@ impl FleetRegistry {
             .map(|r| r.envelope_key)
     }
 
+    /// Checks that a public key belongs to a non-revoked, unexpired enrolled node cert
+    /// with `relay` scope (used to authorize covert profile tickets before upgrade).
+    pub fn pubkey_authorized_for_ticket(&self, pubkey: &[u8; 32]) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let Some(uuid) = inner.by_pubkey.get(pubkey) else {
+            return false;
+        };
+        let Some(rec) = inner.nodes.get(uuid) else {
+            return false;
+        };
+        if self.revocation.is_cert_revoked(&rec.cert) || !rec.cert.has_scope(SCOPE_RELAY) {
+            return false;
+        }
+        let cert = rec.cert.clone();
+        drop(inner);
+        let trust = self.trust_roots();
+        cert.verify(&trust, now_unix_secs()).is_ok()
+    }
+
     pub fn uuid_for_pubkey(&self, pubkey: &[u8; 32]) -> Option<String> {
         self.inner.lock().unwrap().by_pubkey.get(pubkey).cloned()
     }

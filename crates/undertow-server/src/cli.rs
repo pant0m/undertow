@@ -52,6 +52,14 @@ pub struct CliArgs {
     #[arg(long = "tls-enable", default_value_t = false)]
     pub tls_enable: bool,
 
+    /// Require standard WebPKI TLS certificate + hostname verification on active TLS connections
+    #[arg(long = "tls-webpki", default_value_t = false)]
+    pub tls_webpki: bool,
+
+    /// Covert WireProfile (`preset` name or TOML file path, e.g. default-api or profile.toml)
+    #[arg(long = "profile")]
+    pub profile: Option<String>,
+
     /// TLS certificate chain PEM file for downstream listener
     #[arg(long = "tls-cert")]
     pub tls_cert: Option<PathBuf>,

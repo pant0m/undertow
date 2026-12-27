@@ -23,6 +23,8 @@ pub struct ControllerConfig {
     pub tls_enable: bool,
     pub domain: String,
     pub ws_path: Option<String>,
+    pub tls_webpki: bool,
+    pub wire_profile: Option<undertow_transport::profile::WireProfile>,
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
     pub tls_pin_sha256: Option<String>,
@@ -68,6 +70,8 @@ impl ControllerConfig {
             tls_enable: false,
             domain: "localhost".to_string(),
             ws_path: None,
+            tls_webpki: false,
+            wire_profile: None,
             tls_cert_path: None,
             tls_key_path: None,
             tls_pin_sha256: None,
@@ -134,13 +138,34 @@ impl ControllerConfig {
             }
             None => EndpointEnvelopeMode::LegacyPsk,
         };
+        let ticket_verifier = if self.wire_profile.is_some() {
+            fleet.as_ref().map(|f| {
+                let weak = std::sync::Arc::downgrade(f);
+                std::sync::Arc::new(
+                    move |payload: &undertow_transport::ticket::TicketV3Payload| {
+                        weak.upgrade().is_some_and(|reg| {
+                            reg.pubkey_authorized_for_ticket(&payload.signer_pub)
+                        })
+                    },
+                ) as undertow_transport::ticket::TicketVerifier
+            })
+        } else {
+            None
+        };
         EndpointConfig {
-            wire_mode: self.wire_mode,
+            wire_mode: if self.wire_profile.is_some() {
+                WireMode::Ws
+            } else {
+                self.wire_mode
+            },
             tls_enable: self.tls_enable,
             domain,
             secret: self.secret.clone(),
             proxy: self.proxy.clone(),
             ws_path: self.ws_path.clone(),
+            tls_webpki: self.tls_webpki,
+            wire_profile: self.wire_profile.clone(),
+            ticket_verifier,
             tls_cert_path: self.tls_cert_path.clone(),
             tls_key_path: self.tls_key_path.clone(),
             tls_pin_sha256: self.tls_pin_sha256.clone(),

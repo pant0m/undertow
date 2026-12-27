@@ -9,7 +9,9 @@ use anyhow::{bail, Context, Result};
 use undertow_protocol::fleet::{
     now_unix_secs, EnrollTokenV1, NodeIdentityBundle, ServerRotationRecord,
 };
-use undertow_transport::endpoint::{EndpointConfig, EndpointEnvelopeMode};
+use undertow_transport::endpoint::{
+    EndpointConfig, EndpointEnvelopeMode, WireMode as EndpointWireMode,
+};
 use undertow_transport::{
     parse_ed25519_pubkey_hex, validate_private_file, write_private_file, IdentityKeyPair,
     RevocationSource,
@@ -224,6 +226,34 @@ pub fn merge_rotation_file(path: &Path, trust_roots: &mut Vec<[u8; 32]>) -> Resu
         .map_err(|e| anyhow::anyhow!("rotation record {} invalid: {e}", path.display()))?;
     if !trust_roots.contains(&rec.new_root_pub) {
         trust_roots.push(rec.new_root_pub);
+    }
+    Ok(())
+}
+
+/// Applies a `WireProfile` onto node upstream/downstream endpoints for covert WS transport.
+pub fn apply_profile_to_endpoints(
+    upstream: &mut EndpointConfig,
+    downstream: &mut EndpointConfig,
+    profile: undertow_transport::profile::WireProfile,
+    allow_legacy_psk: bool,
+) -> anyhow::Result<()> {
+    profile
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid wire profile: {e}"))?;
+    for ep in [upstream, downstream] {
+        ep.wire_mode = EndpointWireMode::Ws;
+        ep.wire_profile = Some(profile.clone());
+        ep.ws_path = Some(profile.path.clone());
+        ep.domain = profile
+            .host
+            .split(':')
+            .next()
+            .unwrap_or(&profile.host)
+            .to_string();
+        if ep.handshake_auth.local_cert.is_none() {
+            ep.handshake_auth.allow_legacy_psk = allow_legacy_psk;
+            ep.handshake_auth.require_cert = !allow_legacy_psk;
+        }
     }
     Ok(())
 }

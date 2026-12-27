@@ -33,6 +33,7 @@ pub struct NetworkSection {
     pub down: Option<String>,
     pub domain: Option<String>,
     pub tls_enable: Option<bool>,
+    pub tls_webpki: Option<bool>,
     pub ws_path: Option<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -71,6 +72,7 @@ pub struct ServerFileConfig {
     pub network: Option<NetworkSection>,
     pub audit: Option<AuditSection>,
     pub fleet: Option<FleetSection>,
+    pub profile: Option<undertow_transport::profile::WireProfile>,
 }
 
 pub fn load_server_config_file(path: &Path) -> anyhow::Result<ServerFileConfig> {
@@ -97,6 +99,9 @@ pub fn load_server_config_file(path: &Path) -> anyhow::Result<ServerFileConfig> 
                     "unsupported network.down {down:?} in --config (expected raw, ws, wss, quic, http, or https)"
                 );
             }
+        }
+        if let Some(p) = &cfg.profile {
+            p.validate().map_err(anyhow::Error::msg)?;
         }
         if net.tls_key.is_some() != net.tls_cert.is_some() {
             bail!("network.tls_cert and network.tls_key must be provided together in --config");
@@ -170,6 +175,11 @@ impl ServerFileConfig {
             if let Some(t) = net.tls_enable {
                 if !has("tls-enable") {
                     args.tls_enable = t;
+                }
+            }
+            if let Some(t) = net.tls_webpki {
+                if !has("tls-webpki") {
+                    args.tls_webpki = t;
                 }
             }
             if let Some(w) = &net.ws_path {

@@ -27,6 +27,7 @@ pub struct NodeNetworkSection {
     pub ws_path: Option<String>,
     pub domain: Option<String>,
     pub tls_enable: Option<bool>,
+    pub tls_webpki: Option<bool>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub tls_pin_sha256: Option<String>,
@@ -72,6 +73,7 @@ pub struct NodeFileConfig {
     pub sandbox: Option<NodeSandboxSection>,
     pub heartbeat: Option<NodeHeartbeatSection>,
     pub fleet: Option<NodeFleetSection>,
+    pub profile: Option<undertow_transport::profile::WireProfile>,
 }
 
 pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
@@ -95,6 +97,10 @@ pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
                 .map_err(anyhow::Error::new)
                 .context("invalid security.server_pubkey in --config (expected 64 hex chars)")?;
         }
+    }
+    if let Some(p) = &cfg.profile {
+        p.validate()
+            .map_err(|e| anyhow::anyhow!("invalid profile in node config: {e}"))?;
     }
     if let Some(net) = &cfg.network {
         for mode in [&net.up, &net.down].into_iter().flatten() {

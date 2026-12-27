@@ -314,7 +314,8 @@ impl Controller {
             || config.require_cert
             || config.fleet_state_file.is_some()
             || config.fleet_snapshot_file.is_some()
-            || !config.rotation_files.is_empty();
+            || !config.rotation_files.is_empty()
+            || config.wire_profile.is_some();
         if want_fleet {
             // Never write a shared `fleet_state.json` into cwd for ephemeral identities:
             // persist beside an explicit `identity_file`, or when `fleet_state_file` is set.

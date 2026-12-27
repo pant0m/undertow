@@ -9,8 +9,7 @@ use tokio::task::JoinHandle;
 use undertow_protocol::E2eKeyring;
 
 use crate::channel::{
-    spawn_frame_channel_with_security, ChannelSecurity, FrameObserver,
-    FrameReader, FrameSender,
+    spawn_frame_channel_with_security, ChannelSecurity, FrameObserver, FrameReader, FrameSender,
 };
 use crate::envelope::{EnvelopeKeyLookup, EnvelopeKeyResolver};
 use crate::listener::{
@@ -27,7 +26,8 @@ use crate::quic::{quic_connect_bi, QuicBiStream, QuicListener};
 use crate::quic_mux::spawn_quic_multistream_channel;
 use crate::ratelimit::{IpRateLimiter, NonceReplayCache};
 use crate::tls::{
-    build_client_tls_config, build_server_tls_config, wrap_tls_client, wrap_tls_server,
+    build_client_tls_config, build_client_tls_config_webpki, build_server_tls_config,
+    wrap_tls_client, wrap_tls_client_strict, wrap_tls_server,
 };
 #[cfg(feature = "ws")]
 use crate::ws::{ws_client_upgrade, ws_server_upgrade};
@@ -135,6 +135,9 @@ pub struct EndpointConfig {
     pub secret: String,
     pub proxy: UpstreamProxy,
     pub ws_path: Option<String>,
+    pub tls_webpki: bool,
+    pub wire_profile: Option<crate::profile::WireProfile>,
+    pub ticket_verifier: Option<crate::ticket::TicketVerifier>,
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
     pub tls_pin_sha256: Option<String>,
@@ -169,6 +172,9 @@ impl Default for EndpointConfig {
             secret: String::new(),
             proxy: UpstreamProxy::Direct,
             ws_path: None,
+            tls_webpki: false,
+            wire_profile: None,
+            ticket_verifier: None,
             tls_cert_path: None,
             tls_key_path: None,
             tls_pin_sha256: None,
@@ -358,15 +364,48 @@ impl EndpointConfig {
         client_tls: Option<Arc<ClientConfig>>,
     ) -> Result<BoxStream, TransportError> {
         configure_tcp_stream(&tcp);
+        let use_webpki =
+            self.tls_webpki || self.wire_profile.as_ref().is_some_and(|p| p.tls_webpki);
+        let tls_target_domain = match &self.wire_profile {
+            Some(p) if self.domain.trim().is_empty() || self.domain == "localhost" => {
+                p.host.as_str()
+            }
+            _ => self.domain.as_str(),
+        };
         let stream: BoxStream = if self.tls_enable {
             let cfg = match client_tls {
                 Some(c) => c,
+                None if use_webpki => build_client_tls_config_webpki(&[b"http/1.1"])?,
                 None => build_client_tls_config(self.tls_pin_sha256.as_deref(), &[b"http/1.1"])?,
             };
-            wrap_tls_client(tcp, cfg, &self.domain).await?
+            if use_webpki {
+                wrap_tls_client_strict(tcp, cfg, tls_target_domain).await?
+            } else {
+                wrap_tls_client(tcp, cfg, &self.domain).await?
+            }
         } else {
             Box::new(tcp)
         };
+
+        if let Some(profile) = &self.wire_profile {
+            if self.wire_mode != WireMode::Ws {
+                return Err(TransportError::UnsupportedFeature(
+                    "wire profile requires ws transport mode",
+                ));
+            }
+            let identity = self
+                .handshake_auth
+                .local_identity
+                .as_ref()
+                .ok_or(TransportError::CoverAuthFailed)?;
+            return crate::cover::client_cover_upgrade(
+                stream,
+                identity,
+                profile,
+                Some(&profile.host),
+            )
+            .await;
+        }
 
         if self.wire_mode == WireMode::Ws {
             #[cfg(feature = "ws")]
@@ -408,6 +447,21 @@ impl EndpointConfig {
         } else {
             Box::new(tcp)
         };
+
+        if let Some(profile) = &self.wire_profile {
+            if self.wire_mode != WireMode::Ws {
+                return Err(TransportError::UnsupportedFeature(
+                    "wire profile requires ws transport mode",
+                ));
+            }
+            return crate::cover::server_cover_upgrade(
+                stream,
+                profile,
+                &self.ws_replay_cache,
+                self.ticket_verifier.as_ref(),
+            )
+            .await;
+        }
 
         if self.wire_mode == WireMode::Ws {
             #[cfg(feature = "ws")]

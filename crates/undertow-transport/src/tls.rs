@@ -150,6 +150,55 @@ pub fn build_client_tls_config(
     Ok(Arc::new(config))
 }
 
+/// Builds a standard WebPKI TLS 1.3 client config using OS native root certificates and
+/// enforcing server hostname verification (for CDN / reverse-proxy / public domain fronting).
+pub fn build_client_tls_config_webpki(
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ClientConfig>, TransportError> {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        roots.add(cert).map_err(|e| {
+            TransportError::TlsConfig(format!("failed to add native root cert: {e}"))
+        })?;
+    }
+    if roots.is_empty() {
+        return Err(TransportError::TlsConfig(
+            "no native WebPKI root certificates available".to_string(),
+        ));
+    }
+    let provider = Arc::new(ring_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TransportError::TlsConfig(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+    Ok(Arc::new(config))
+}
+
+/// Wraps TCP into TLS with strict SNI/hostname (no fallback to localhost on invalid domain).
+pub async fn wrap_tls_client_strict<S>(
+    stream: S,
+    config: Arc<ClientConfig>,
+    domain: &str,
+) -> Result<BoxStream, TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let trimmed = domain.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty() {
+        return Err(TransportError::TlsConfig(
+            "WebPKI TLS requires a non-empty domain/SNI".to_string(),
+        ));
+    }
+    let server_name = ServerName::try_from(trimmed.to_string())
+        .map_err(|e| TransportError::TlsConfig(format!("invalid TLS domain {trimmed:?}: {e}")))?;
+    let connector = TlsConnector::from(config);
+    let tls_stream = connector.connect(server_name, stream).await?;
+    Ok(Box::new(tls_stream))
+}
+
 pub fn build_self_signed_client_config() -> Result<Arc<ClientConfig>, TransportError> {
     build_client_tls_config(None, &[])
 }

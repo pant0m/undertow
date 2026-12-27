@@ -1,16 +1,20 @@
 pub mod cert_hs;
 pub mod channel;
+pub mod cover;
 pub mod endpoint;
 pub mod envelope;
 pub mod http;
 pub mod listener;
+pub mod padding;
 pub mod preauth;
+pub mod profile;
 pub mod proxy;
 #[cfg(feature = "quic")]
 pub mod quic;
 #[cfg(feature = "quic")]
 pub mod quic_mux;
 pub mod ratelimit;
+pub mod ticket;
 pub mod tls;
 pub(crate) mod wire_io;
 #[cfg(feature = "ws")]
@@ -69,4 +73,6 @@ pub enum TransportError {
     EnrollCompleted,
     #[error("cover/wire profile authentication failed")]
     CoverAuthFailed,
+    #[error("unauthenticated cover traffic handled by decoy")]
+    DecoyHandled,
 }

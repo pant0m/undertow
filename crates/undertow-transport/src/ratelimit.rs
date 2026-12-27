@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -79,10 +79,14 @@ pub struct NonceReplayCache {
     inner: Arc<Mutex<NonceCacheInner>>,
 }
 
+struct NonceEntry {
+    nonce: [u8; 16],
+    expires_at: Instant,
+}
+
 #[derive(Default)]
 struct NonceCacheInner {
-    set: HashSet<[u8; 16]>,
-    order: VecDeque<[u8; 16]>,
+    order: VecDeque<NonceEntry>,
 }
 
 impl NonceReplayCache {
@@ -90,17 +94,35 @@ impl NonceReplayCache {
         Self::default()
     }
 
-    /// Returns `true` if `nonce` is fresh and records it; returns `false` if replayed.
+    /// Returns `true` if `nonce` is fresh and records it with default 10-minute TTL.
     pub fn check_and_record(&self, nonce: [u8; 16]) -> bool {
+        self.check_and_record_with_ttl(nonce, Duration::from_secs(600))
+    }
+
+    /// Records `nonce` with bounded TTL. Expired entries are pruned on lookup so a short-lived
+    /// token cannot be replayed later after its TTL elapsed, and stale entries never crowd out
+    /// fresh nonces.
+    pub fn check_and_record_with_ttl(&self, nonce: [u8; 16], ttl: Duration) -> bool {
+        let now = Instant::now();
         let mut guard = self.inner.lock().unwrap();
-        if !guard.set.insert(nonce) {
-            return false;
+        while guard
+            .order
+            .front()
+            .is_some_and(|e| now >= e.expires_at || guard.order.len() > MAX_CACHED_NONCES)
+        {
+            guard.order.pop_front();
         }
-        guard.order.push_back(nonce);
-        while guard.order.len() > MAX_CACHED_NONCES {
-            if let Some(oldest) = guard.order.pop_front() {
-                guard.set.remove(&oldest);
+        for e in &guard.order {
+            if e.nonce == nonce {
+                return false;
             }
+        }
+        guard.order.push_back(NonceEntry {
+            nonce,
+            expires_at: now + ttl,
+        });
+        while guard.order.len() > MAX_CACHED_NONCES {
+            guard.order.pop_front();
         }
         true
     }

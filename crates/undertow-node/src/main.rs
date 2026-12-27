@@ -38,6 +38,14 @@ struct NodeArgs {
     #[arg(long = "tls-enable", default_value_t = false)]
     tls_enable: bool,
 
+    /// Require standard WebPKI TLS verification + hostname check on active TLS connections
+    #[arg(long = "tls-webpki", default_value_t = false)]
+    tls_webpki: bool,
+
+    /// Covert WireProfile (`preset` name or TOML file path)
+    #[arg(long = "profile")]
+    profile: Option<String>,
+
     /// Upstream transport mode: raw, ws, quic or http
     #[arg(long = "up", default_value = "raw")]
     up: String,
@@ -280,6 +288,11 @@ async fn main() -> Result<()> {
             if let Some(v) = net.tls_enable {
                 if !has("tls-enable") {
                     args.tls_enable = v;
+                }
+            }
+            if let Some(v) = net.tls_webpki {
+                if !has("tls-webpki") {
+                    args.tls_webpki = v;
                 }
             }
             if let Some(v) = &net.tls_cert {
@@ -526,6 +539,33 @@ async fn main() -> Result<()> {
             );
             node_bundle = Some(bundle);
         }
+    }
+
+    if args.tls_webpki {
+        args.tls_enable = true;
+    }
+    upstream.tls_webpki = args.tls_webpki;
+    downstream.tls_webpki = args.tls_webpki;
+    let profile_opt = match args.profile.as_deref() {
+        Some(spec) => Some(
+            undertow_transport::profile::WireProfile::resolve(spec)
+                .map_err(|e| anyhow::anyhow!("invalid --profile: {e}"))?,
+        ),
+        None => toml_cfg.as_ref().and_then(|tc| tc.profile.clone()),
+    };
+    if let Some(prof) = profile_opt {
+        let legacy_ok = args.allow_legacy_psk && node_bundle.is_none();
+        undertow_node::fleet::apply_profile_to_endpoints(
+            &mut upstream,
+            &mut downstream,
+            prof.clone(),
+            legacy_ok,
+        )?;
+        let use_webpki = args.tls_webpki || prof.tls_webpki;
+        upstream.tls_webpki = use_webpki;
+        downstream.tls_webpki = use_webpki;
+        upstream.tls_enable = args.tls_enable || use_webpki;
+        downstream.tls_enable = args.tls_enable || use_webpki;
     }
 
     let mut config = NodeConfig::basic(mode, upstream, downstream);

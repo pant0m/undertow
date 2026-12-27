@@ -194,6 +194,23 @@ async fn main() -> Result<()> {
     }
 
     undertow_server::fleet_cli::apply_server_fleet_config(&mut config, &args);
+    let profile = match args.profile.as_deref() {
+        Some(spec) => Some(
+            undertow_transport::profile::WireProfile::resolve(spec)
+                .map_err(|e| anyhow::anyhow!("invalid --profile: {e}"))?,
+        ),
+        None => file_cfg.as_ref().and_then(|fc| fc.profile.clone()),
+    };
+    if let Some(p) = profile {
+        p.validate()
+            .map_err(|e| anyhow::anyhow!("invalid profile: {e}"))?;
+        config.wire_mode = WireMode::Ws;
+        config.wire_profile = Some(p);
+    }
+    config.tls_webpki = args.tls_webpki;
+    if config.tls_webpki {
+        config.tls_enable = true;
+    }
     let controller = Controller::start(config).await?;
     if let Some(addr) = controller.local_addr() {
         println!("[*] undertow-server listening on {addr}");
