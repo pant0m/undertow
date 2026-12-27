@@ -448,6 +448,7 @@ impl Controller {
             .filter(|p| !p.as_os_str().is_empty())
             .map(std::path::Path::to_path_buf);
         let bootstrap_dl = Arc::new(BootstrapDownloadStore::new(state_dir));
+        bootstrap_dl.start_expiry_reaper(std::time::Duration::from_secs(30));
         if let Some(addr) = bound_addr {
             listeners.register_primary(
                 addr,

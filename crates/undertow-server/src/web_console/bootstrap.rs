@@ -9,6 +9,7 @@
 //!    credential directly (works even on pure-`raw`/`quic`/`icmp` servers or custom release URLs).
 
 mod scripts;
+mod scripts_win;
 
 use std::collections::HashMap;
 
@@ -20,9 +21,11 @@ use crate::web_console::error::ApiError;
 use crate::web_console::state::SharedWebState;
 
 use scripts::{
-    build_hosted_unix_script, build_hosted_windows_script, build_unix_setup, build_windows_script,
-    format_ps_oneliner, format_unix_curl_oneliner, linux_systemd_tail, macos_launchd_tail,
-    uninstall_linux_cmd, uninstall_macos_cmd, uninstall_windows_cmd, ServerHttpTarget,
+    build_hosted_unix_script, build_unix_setup, format_unix_curl_oneliner, linux_systemd_tail,
+    macos_launchd_tail, uninstall_linux_cmd, uninstall_macos_cmd, ServerHttpTarget,
+};
+use scripts_win::{
+    build_hosted_windows_script, build_windows_script, format_ps_oneliner, uninstall_windows_cmd,
 };
 
 const MAX_BIN_URL_LEN: usize = 256;
@@ -610,14 +613,29 @@ mod tests {
             ("linux_service", &b.linux_service),
             ("macos_daemon", &b.macos_daemon),
             ("macos_service", &b.macos_service),
+            ("uninstall_linux", &b.uninstall_linux),
+            ("uninstall_macos", &b.uninstall_macos),
         ] {
             assert_eq!(cmd.chars().filter(|&c| c == '\'').count(), 2, "{label}: {cmd}");
-            assert!(cmd.contains("umask 077"));
-            assert!(cmd.contains("chmod 600"));
-            assert!(!cmd.contains('\n'));
+            assert!(cmd.contains(".undertow-managed"), "{label} missing ownership marker");
+            assert!(!cmd.contains('\n'), "{label} must be single-line");
         }
+        assert!(b.linux_daemon.contains("umask 077"));
+        assert!(b.linux_daemon.contains("chmod 600"));
         assert!(b.macos_daemon.contains("com.apple.quarantine"));
-        assert!(b.windows_daemon.contains("icacls $D /inheritance:r"));
+        // Uninstall must NEVER recursively wipe `$D`
+        assert!(!b.uninstall_linux.contains("rm -rf"));
+        assert!(!b.uninstall_macos.contains("rm -rf"));
+        assert!(!b.uninstall_windows.contains("-Recurse"));
+        assert!(!b.uninstall_windows.contains("SilentlyContinue'; Stop-ScheduledTask"));
+        assert!(b.uninstall_windows.contains("-LiteralPath"));
+        assert!(b.uninstall_windows.contains(".undertow-managed"));
+        assert!(b.uninstall_windows.contains("ReparsePoint"));
+        // Windows install verifies ACL inheritance & explicit SIDs on both dir and secret files
+        assert!(b.windows_daemon.contains("icacls $p /inheritance:r"));
+        assert!(b.windows_daemon.contains("Get-Acl -LiteralPath $p"));
+        assert!(b.windows_daemon.contains("AreAccessRulesProtected"));
+        assert!(b.windows_daemon.contains(".undertow-managed"));
         assert!(b.windows_service.contains("Register-ScheduledTask"));
     }
 

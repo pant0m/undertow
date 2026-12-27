@@ -1,4 +1,13 @@
-//! Hardened POSIX `sh` (Linux / macOS) and Windows PowerShell (5.1 + 7+) bootstrap script builders.
+//! Hardened POSIX `sh` (Linux / macOS) bootstrap script builders & shared HTTP target helper.
+//!
+//! Security invariants enforced on every invocation:
+//! - Rejects empty, relative-traversal (`..`), root, system, home, and symlinked directories
+//!   BEFORE any `chmod` or file write.
+//! - Refuses to modify any pre-existing non-empty directory that lacks `.undertow-managed`
+//!   (or, for offline bundles, solely a regular `node.id`).
+//! - Uninstall resolves canonical paths (`cd -P && pwd -P`), verifies `.undertow-managed`,
+//!   never runs `rm -rf`, deletes only known manifest files, preserves unknown user files,
+//!   removes `$CD` only if empty (`rmdir`), and exits non-zero on residual errors.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -61,7 +70,7 @@ impl ServerHttpTarget {
         (curl_args, Some(wget_args), url)
     }
 
-    fn ps_url_and_sni(&self, token: &str) -> (String, Option<String>, Option<String>) {
+    pub(super) fn ps_url_and_sni(&self, token: &str) -> (String, Option<String>, Option<String>) {
         let host_port = format!("{}:{}", self.connect_host, self.port);
         if let Some(dom) = &self.host_header {
             if self.scheme == "https" && self.is_ip_host() {
@@ -98,6 +107,55 @@ fn unix_download_stmt(
     }
 }
 
+/// Shared POSIX pre-flight guard (NO single quotes so it embeds safely inside `sh -c '...'`).
+/// Validates `$D` ownership/emptiness BEFORE any `chmod` or write, sets `$D` to canonical path,
+/// locks mode `0700`, and writes `.undertow-managed` (`0600`).
+fn unix_prepare_managed_dir(is_macos: bool, is_bundle: bool, cred_file: &str) -> String {
+    // Never default to `pwd`, even for offline cert bundles: always use a dedicated directory.
+    let dir_expr = if is_macos {
+        "D=\"${UNDERTOW_DIR:-$HOME/.undertow-node}\""
+    } else {
+        "D=\"${UNDERTOW_DIR:-$([ \"$(id -u)\" -eq 0 ] && echo /etc/undertow-node || echo \"$HOME/.undertow-node\")}\""
+    };
+    let bundle_existing_check = if is_bundle {
+        "elif [ \"$(ls -A -- \"$CD\")\" = \"node.id\" ] && [ -f \"$CD/node.id\" ] && [ ! -L \"$CD/node.id\" ]; then :; "
+    } else {
+        ""
+    };
+
+    format!(
+        "{dir_expr}; \
+         if [ -z \"$D\" ] || [ -L \"$D\" ]; then echo \"[!] Refusing unsafe or symlinked UNDERTOW_DIR=$D\" >&2; exit 1; fi; \
+         case \"/$D/\" in */../*|*/./*) echo \"[!] Refusing relative path segment in UNDERTOW_DIR=$D\" >&2; exit 1;; esac; \
+         HD=\"$(cd -P -- \"${{HOME:-/nonexistent}}\" 2>/dev/null && pwd -P || printf \"%s\" \"${{HOME:-}}\")\"; \
+         case \"$D\" in /|\"$HOME\"|\"$HOME/\"|\"$HD\"|\"$HD/\"|/tmp|/tmp/|/private/tmp|/private/tmp/|/var|/var/|/private/var|/private/var/|/etc|/etc/|/private/etc|/private/etc/|/usr|/usr/|/opt|/opt/|/root|/root/|/home|/home/|/Users|/Users/) echo \"[!] Refusing unsafe UNDERTOW_DIR=$D\" >&2; exit 1;; esac; \
+         if [ -e \"$D\" ]; then \
+           if [ ! -d \"$D\" ] || [ -L \"$D\" ]; then echo \"[!] Refusing non-directory UNDERTOW_DIR=$D\" >&2; exit 1; fi; \
+           CD=\"$(cd -P -- \"$D\" && pwd -P)\"; \
+           case \"$CD\" in \"\"|/|\"$HD\"|/tmp|/private/tmp|/var|/private/var|/etc|/private/etc|/usr|/opt|/root|/home|/Users) echo \"[!] Refusing unsafe canonical UNDERTOW_DIR=$CD\" >&2; exit 1;; esac; \
+           if [ -L \"$CD/.undertow-managed\" ]; then echo \"[!] Refusing symlinked marker in $CD\" >&2; exit 1; \
+           elif [ -f \"$CD/.undertow-managed\" ]; then :; \
+           elif [ -z \"$(ls -A -- \"$CD\")\" ]; then :; \
+           {bundle_existing_check}\
+           else echo \"[!] Refusing to modify non-empty unmanaged directory: $CD\" >&2; exit 1; fi; \
+           for mf in node.toml {cred_file} undertow-node .undertow-managed .undertow-node.dl .ut-extract; do \
+             if [ -L \"$CD/$mf\" ]; then echo \"[!] Refusing symlink target: $CD/$mf\" >&2; exit 1; fi; \
+           done; \
+           D=\"$CD\"; \
+           chmod 700 \"$D\"; \
+         else \
+           P=\"$(dirname -- \"$D\")\"; \
+           if [ ! -d \"$P\" ]; then mkdir -p -- \"$P\"; fi; \
+           mkdir -m 700 -- \"$D\"; \
+           CD=\"$(cd -P -- \"$D\" && pwd -P)\"; \
+           case \"$CD\" in \"\"|/|\"$HD\"|/tmp|/private/tmp|/var|/private/var|/etc|/private/etc|/usr|/opt|/root|/home|/Users) rmdir -- \"$D\" 2>/dev/null || true; echo \"[!] Refusing unsafe canonical UNDERTOW_DIR=$CD\" >&2; exit 1;; esac; \
+           D=\"$CD\"; \
+         fi; \
+         printf \"undertow-node-install-v1\\n\" > \"$D/.undertow-managed\"; \
+         chmod 600 \"$D/.undertow-managed\""
+    )
+}
+
 /// Compact 1-line POSIX `sh` installer: fetches script from our proxy server, verifies exact
 /// SHA-256 before executing, traps `EXIT INT TERM HUP`, and leaves zero single quotes inside.
 pub(super) fn format_unix_curl_oneliner(
@@ -115,65 +173,6 @@ pub(super) fn format_unix_curl_oneliner(
     )
 }
 
-/// Compact 1-line Windows PowerShell (5.1 + 7+) installer with version-aware TLS handling,
-/// `curl.exe --resolve` SNI support on HTTPS CDN IP edges, and exact raw-byte SHA-256 check.
-pub(super) fn format_ps_oneliner(
-    target: &ServerHttpTarget,
-    token: &str,
-    script_kind: &str,
-    script_sha: &str,
-) -> String {
-    let (base_url, host_hdr, resolve_arg) = target.ps_url_and_sni(token);
-    let full_url = format!("{base_url}&t={script_kind}");
-    if let Some(res) = resolve_arg {
-        let k = if target.allow_insecure_tls { " -k" } else { "" };
-        return format!(
-            "& {{ $ErrorActionPreference='Stop'; \
-             $t=[IO.Path]::GetTempFileName(); \
-             try {{ \
-               & curl.exe -fsSL{k} --resolve '{res}' '{full_url}' -o $t; \
-               if ($LASTEXITCODE -ne 0) {{ throw \"curl.exe failed: $LASTEXITCODE\" }}; \
-               $b=[IO.File]::ReadAllBytes($t); \
-               $h=([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b))).Replace('-','').ToLower(); \
-               if ($h -ne '{script_sha}') {{ throw 'Bootstrap script SHA-256 mismatch' }}; \
-               iex ([Text.Encoding]::UTF8.GetString($b)) \
-             }} finally {{ Remove-Item $t -Force -EA SilentlyContinue }} }}"
-        );
-    }
-
-    let hdr_assign = match host_hdr {
-        Some(dom) => format!("$w.Headers=@{{Host='{dom}'}}; "),
-        None => String::new(),
-    };
-    let tls_start = if target.scheme == "https" {
-        if target.allow_insecure_tls {
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; \
-             $oldCb = [Net.ServicePointManager]::ServerCertificateValidationCallback; \
-             if ($PSVersionTable.PSVersion.Major -ge 7) { $w.SkipCertificateCheck = $true } else { [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true } }; "
-        } else {
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; "
-        }
-    } else {
-        ""
-    };
-    let tls_finally = if target.scheme == "https" && target.allow_insecure_tls {
-        " finally { if ($PSVersionTable.PSVersion.Major -lt 7) { [Net.ServicePointManager]::ServerCertificateValidationCallback = $oldCb } }"
-    } else {
-        " finally {}"
-    };
-
-    format!(
-        "& {{ $ErrorActionPreference='Stop'; $w=@{{UseBasicParsing=$true; Uri='{full_url}'}}; {hdr_assign}{tls_start}\
-         try {{ \
-           $r=Invoke-WebRequest @w; \
-           $b=$r.RawContentStream.ToArray(); \
-           $h=([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b))).Replace('-','').ToLower(); \
-           if ($h -ne '{script_sha}') {{ throw 'Bootstrap script SHA-256 mismatch' }}; \
-           iex ([Text.Encoding]::UTF8.GetString($b)) \
-         }}{tls_finally} }}"
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_hosted_unix_script(
     is_macos: bool,
@@ -186,13 +185,7 @@ pub(super) fn build_hosted_unix_script(
     token: &str,
     catalog: &HashMap<&'static str, NodeBinEntry>,
 ) -> String {
-    let dir_expr = if is_bundle {
-        "D=\"${UNDERTOW_DIR:-$([ -f ./node.id ] && pwd || echo \"$HOME/.undertow-node\")}\""
-    } else if is_macos {
-        "D=\"${UNDERTOW_DIR:-$HOME/.undertow-node}\""
-    } else {
-        "D=\"${UNDERTOW_DIR:-$([ \"$(id -u)\" -eq 0 ] && echo /etc/undertow-node || echo \"$HOME/.undertow-node\")}\""
-    };
+    let prep_dir = unix_prepare_managed_dir(is_macos, is_bundle, cred_file);
     let os_prefix = if is_macos { "darwin" } else { "linux" };
     let dl_bin = unix_download_stmt(target, token, "$PLAT", "$TMP");
 
@@ -213,7 +206,7 @@ pub(super) fn build_hosted_unix_script(
         ""
     };
     let bundle_guard = if is_bundle {
-        "if [ ! -f \"$D/node.id\" ]; then echo \"[!] Offline cert bundle requires existing node.id in $D\" >&2; exit 1; fi\n"
+        "if [ ! -f \"$D/node.id\" ] || [ -L \"$D/node.id\" ]; then echo \"[!] Offline cert bundle requires existing regular node.id in $D\" >&2; exit 1; fi\n"
     } else {
         ""
     };
@@ -228,10 +221,10 @@ pub(super) fn build_hosted_unix_script(
     };
 
     format!(
-        "#!/bin/sh\nset -eu\numask 077\n{dir_expr}\nmkdir -p \"$D\"\nchmod 700 \"$D\"\n\
+        "#!/bin/sh\nset -eu\numask 077\n{prep_dir}\n\
          trap 'rm -rf \"$D/.undertow-node.dl\" \"$D/.ut-extract\"' EXIT INT TERM HUP\n\
          b64d(){{ if echo YQ== | base64 -d >/dev/null 2>&1; then base64 -d; else base64 -D; fi; }}\n\
-         rm -f \"$D/node.toml\" \"$D/{cred_file}\"\n\
+         rm -f -- \"$D/node.toml\" \"$D/{cred_file}\"\n\
          printf \"%s\" \"{cfg_b64}\" | b64d > \"$D/node.toml\"\n\
          printf \"%s\" \"{cred_b64}\" | b64d > \"$D/{cred_file}\"\n\
          chmod 600 \"$D/node.toml\" \"$D/{cred_file}\"\n\
@@ -243,29 +236,29 @@ pub(super) fn build_hosted_unix_script(
          case \"$PLAT\" in\n{case_arms}  *) ;;\nesac\n\
          B=\"\"\n\
          if [ -n \"$EXP_SHA\" ]; then\n\
-           if [ \"$IS_ARC\" = \"0\" ] && [ -x \"$D/undertow-node\" ] && (echo \"$EXP_SHA  $D/undertow-node\" | sha256sum -c - >/dev/null 2>&1 || echo \"$EXP_SHA  $D/undertow-node\" | shasum -a 256 -c - >/dev/null 2>&1); then\n\
+           if [ \"$IS_ARC\" = \"0\" ] && [ -x \"$D/undertow-node\" ] && [ ! -L \"$D/undertow-node\" ] && (echo \"$EXP_SHA  $D/undertow-node\" | sha256sum -c - >/dev/null 2>&1 || echo \"$EXP_SHA  $D/undertow-node\" | shasum -a 256 -c - >/dev/null 2>&1); then\n\
              B=\"$D/undertow-node\"\n\
            else\n\
              TMP=\"$D/.undertow-node.dl\"\n\
              {dl_bin}\n\
              if ! (echo \"$EXP_SHA  $TMP\" | sha256sum -c - >/dev/null 2>&1 || echo \"$EXP_SHA  $TMP\" | shasum -a 256 -c - >/dev/null 2>&1); then\n\
-               rm -f \"$TMP\"; echo \"[!] Binary SHA-256 verification failed for $PLAT\" >&2; exit 1;\n\
+               rm -f -- \"$TMP\"; echo \"[!] Binary SHA-256 verification failed for $PLAT\" >&2; exit 1;\n\
              fi\n\
              if [ -f \"$D/node.pid\" ] && [ -x \"$D/undertow-node\" ]; then \"$D/undertow-node\" --config \"$D/node.toml\" --stop >/dev/null 2>&1 || true; fi\n\
              if [ \"$IS_ARC\" = \"1\" ]; then\n\
-               rm -rf \"$D/.ut-extract\" && mkdir -p \"$D/.ut-extract\"\n\
+               rm -rf -- \"$D/.ut-extract\" && mkdir -m 700 -- \"$D/.ut-extract\"\n\
                tar -xzf \"$TMP\" -C \"$D/.ut-extract\" undertow-node\n\
                chmod 700 \"$D/.ut-extract/undertow-node\"\n\
-               mv -f \"$D/.ut-extract/undertow-node\" \"$D/undertow-node\"\n\
-               rm -rf \"$D/.ut-extract\" \"$TMP\"\n\
+               mv -f -- \"$D/.ut-extract/undertow-node\" \"$D/undertow-node\"\n\
+               rm -rf -- \"$D/.ut-extract\" \"$TMP\"\n\
              else\n\
                chmod 700 \"$TMP\"\n\
-               mv -f \"$TMP\" \"$D/undertow-node\"\n\
+               mv -f -- \"$TMP\" \"$D/undertow-node\"\n\
              fi\n\
              B=\"$D/undertow-node\"\n\
            fi\n\
          else\n\
-           if [ -x \"$D/undertow-node\" ]; then B=\"$D/undertow-node\";\n\
+           if [ -x \"$D/undertow-node\" ] && [ ! -L \"$D/undertow-node\" ]; then B=\"$D/undertow-node\";\n\
            elif command -v undertow-node >/dev/null 2>&1; then B=\"$(command -v undertow-node)\";\n\
            elif [ -x /usr/local/bin/undertow-node ]; then B=\"/usr/local/bin/undertow-node\";\n\
            else echo \"[!] Server has no hosted binary for $PLAT yet; place undertow-node-$PLAT in /etc/undertow/node-bins/ on server.\" >&2; exit 1; fi\n\
@@ -276,153 +269,67 @@ pub(super) fn build_hosted_unix_script(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_hosted_windows_script(
-    as_service: bool,
-    is_bundle: bool,
-    cred_file: &str,
-    cfg_b64: &str,
-    cred_b64: &str,
-    target: &ServerHttpTarget,
-    token: &str,
-    catalog: &HashMap<&'static str, NodeBinEntry>,
-) -> String {
-    let (base_url, host_hdr, resolve_arg) = target.ps_url_and_sni(token);
-    let dir_init = if is_bundle {
-        "$D = if ($env:UNDERTOW_DIR) { $env:UNDERTOW_DIR } elseif (Test-Path '.\\node.id') { (Get-Location).Path } else { Join-Path $env:LOCALAPPDATA 'Undertow' }"
-    } else if as_service {
-        "$D = if ($env:UNDERTOW_DIR) { $env:UNDERTOW_DIR } elseif ($adm) { 'C:\\ProgramData\\Undertow' } else { Join-Path $env:LOCALAPPDATA 'Undertow' }"
+/// Safe POSIX manifest-only uninstall body (NO single quotes; embeds inside `sh -c '...'`).
+fn unix_safe_uninstall_body(is_macos: bool) -> String {
+    let dir_expr = if is_macos {
+        "D=\"${UNDERTOW_DIR:-$HOME/.undertow-node}\""
     } else {
-        "$D = if ($env:UNDERTOW_DIR) { $env:UNDERTOW_DIR } else { Join-Path $env:LOCALAPPDATA 'Undertow' }"
+        "D=\"${UNDERTOW_DIR:-$([ \"$(id -u)\" -eq 0 ] && echo /etc/undertow-node || echo \"$HOME/.undertow-node\")}\""
     };
-    let acl_line = windows_acl_block(as_service);
-    let bundle_guard = if is_bundle {
-        "if (-not (Test-Path (Join-Path $D 'node.id'))) { throw \"Offline cert bundle requires existing node.id in $D\" }\n"
+    let svc_stop = if is_macos {
+        "P=\"$HOME/Library/LaunchAgents/io.undertow.node.plist\"; \
+         if [ -f \"$P\" ] && grep -Fq \"$CD/node.toml\" \"$P\" 2>/dev/null; then \
+           launchctl bootout \"gui/$(id -u)/io.undertow.node\" 2>/dev/null || launchctl unload \"$P\" 2>/dev/null || true; \
+           rm -f -- \"$P\"; \
+         fi"
     } else {
-        ""
+        "if [ \"$(id -u)\" -eq 0 ] && [ -f /etc/systemd/system/undertow-node.service ] && grep -Fq \"$CD/node.toml\" /etc/systemd/system/undertow-node.service 2>/dev/null; then \
+           command -v systemctl >/dev/null 2>&1 && systemctl disable --now undertow-node 2>/dev/null || true; \
+           rm -f -- /etc/systemd/system/undertow-node.service; \
+           command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload 2>/dev/null || true; \
+         elif [ -f \"$HOME/.config/systemd/user/undertow-node.service\" ] && grep -Fq \"$CD/node.toml\" \"$HOME/.config/systemd/user/undertow-node.service\" 2>/dev/null; then \
+           command -v systemctl >/dev/null 2>&1 && systemctl --user disable --now undertow-node 2>/dev/null || true; \
+           rm -f -- \"$HOME/.config/systemd/user/undertow-node.service\"; \
+           command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload 2>/dev/null || true; \
+         fi"
     };
-    let bin_block = if let Some(entry) = catalog.get("windows-amd64") {
-        let tmp_name = if entry.is_archive {
-            ".undertow-node.dl.zip"
-        } else {
-            ".undertow-node.dl"
-        };
-        let skip_check = if entry.is_archive {
-            "$false"
-        } else {
-            "((Test-Path $B) -and ((Get-FileHash -Algorithm SHA256 $B).Hash.ToLower() -eq $exp))"
-        };
-        let dl_stmt = if let Some(res) = resolve_arg {
-            let k = if target.allow_insecure_tls { " -k" } else { "" };
-            format!(
-                "& curl.exe -fsSL{k} --resolve '{res}' '{base_url}&t=windows-amd64' -o $tmp; \
-                 if ($LASTEXITCODE -ne 0) {{ throw \"curl.exe failed: $LASTEXITCODE\" }}"
-            )
-        } else {
-            let hdr_set = match host_hdr {
-                Some(dom) => format!("$dw.Headers = @{{Host='{dom}'}}; "),
-                None => String::new(),
-            };
-            let tls_prep = if target.scheme == "https" && target.allow_insecure_tls {
-                "if ($PSVersionTable.PSVersion.Major -ge 7) { $dw.SkipCertificateCheck = $true }; "
-            } else {
-                ""
-            };
-            format!(
-                "$dw = @{{ UseBasicParsing=$true; Uri='{base_url}&t=windows-amd64'; OutFile=$tmp }}; {hdr_set}{tls_prep}Invoke-WebRequest @dw"
-            )
-        };
-        let install_stmt = if entry.is_archive {
-            "Expand-Archive -Path $tmp -DestinationPath $D -Force"
-        } else {
-            "Move-Item -Path $tmp -Destination $B -Force"
-        };
-        format!(
-            "$exp = '{}'\n\
-             $B = Join-Path $D 'undertow-node.exe'\n\
-             if (-not {skip_check}) {{\n\
-               $tmp = Join-Path $D '{tmp_name}'\n\
-               try {{\n\
-                 {dl_stmt}\n\
-                 if ((Get-FileHash -Algorithm SHA256 $tmp).Hash.ToLower() -ne $exp) {{ throw 'Binary SHA-256 verification failed' }}\n\
-                 try {{ Stop-ScheduledTask -TaskName 'UndertowNode' -EA SilentlyContinue }} catch {{}}\n\
-                 if ((Test-Path $B) -and (Test-Path (Join-Path $D 'node.pid'))) {{ try {{ & $B --config (Join-Path $D 'node.toml') --stop | Out-Null }} catch {{}}; Start-Sleep -Milliseconds 400 }}\n\
-                 {install_stmt}\n\
-               }} finally {{ Remove-Item $tmp -Force -EA SilentlyContinue }}\n\
-             }}\n",
-            entry.sha256_hex
-        )
-    } else {
-        "$B = if (Test-Path (Join-Path $D 'undertow-node.exe')) { Join-Path $D 'undertow-node.exe' } elseif (Get-Command undertow-node.exe -EA SilentlyContinue) { (Get-Command undertow-node.exe).Source } else { throw 'Server has no hosted windows-amd64 binary yet; place undertow-node-windows-amd64.exe in /etc/undertow/node-bins/ on server.' }\n".to_string()
-    };
-    let run_tail = windows_run_tail(as_service);
 
     format!(
-        "$ErrorActionPreference='Stop'\n\
-         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072\n\
-         $oldCb = [Net.ServicePointManager]::ServerCertificateValidationCallback\n\
-         try {{\n\
-         {}\
-         $adm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n\
-         {dir_init}\n\
-         New-Item -ItemType Directory -Force -Path $D | Out-Null\n\
-         {acl_line}\n\
-         [IO.File]::WriteAllBytes((Join-Path $D 'node.toml'), [Convert]::FromBase64String('{cfg_b64}'))\n\
-         [IO.File]::WriteAllBytes((Join-Path $D '{cred_file}'), [Convert]::FromBase64String('{cred_b64}'))\n\
-         {bundle_guard}\
-         {bin_block}\
-         try {{ Stop-ScheduledTask -TaskName 'UndertowNode' -EA SilentlyContinue }} catch {{}}\n\
-         if (Test-Path (Join-Path $D 'node.pid')) {{ try {{ & $B --config (Join-Path $D 'node.toml') --stop | Out-Null }} catch {{}}; Start-Sleep -Milliseconds 300 }}\n\
-         {run_tail}\
-         }} finally {{ if ($PSVersionTable.PSVersion.Major -lt 7) {{ [Net.ServicePointManager]::ServerCertificateValidationCallback = $oldCb }} }}\n",
-        if target.scheme == "https" && target.allow_insecure_tls {
-            "if ($PSVersionTable.PSVersion.Major -lt 7) { [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true } }\n"
-        } else {
-            ""
-        }
+        "set -eu; {dir_expr}; \
+         if [ -z \"$D\" ] || [ -L \"$D\" ]; then echo \"[!] Refusing unsafe or symlinked UNDERTOW_DIR=$D\" >&2; exit 1; fi; \
+         case \"/$D/\" in */../*|*/./*) echo \"[!] Refusing relative path segment in UNDERTOW_DIR=$D\" >&2; exit 1;; esac; \
+         if [ ! -d \"$D\" ]; then echo \"[!] Undertow directory not found: $D\" >&2; exit 1; fi; \
+         CD=\"$(cd -P -- \"$D\" && pwd -P)\"; \
+         HD=\"$(cd -P -- \"${{HOME:-/nonexistent}}\" 2>/dev/null && pwd -P || printf \"%s\" \"${{HOME:-}}\")\"; \
+         case \"$CD\" in \"\"|/|\"$HD\"|/tmp|/private/tmp|/var|/private/var|/etc|/private/etc|/usr|/opt|/root|/home|/Users) echo \"[!] Refusing unsafe canonical UNDERTOW_DIR=$CD\" >&2; exit 1;; esac; \
+         if [ -L \"$CD/.undertow-managed\" ] || [ ! -f \"$CD/.undertow-managed\" ]; then echo \"[!] Refusing uninstall: $CD is not a managed Undertow directory (.undertow-managed missing)\" >&2; exit 1; fi; \
+         {svc_stop}; \
+         if [ -f \"$CD/node.pid\" ] && [ ! -L \"$CD/node.pid\" ]; then \
+           B=\"$([ -x \"$CD/undertow-node\" ] && [ ! -L \"$CD/undertow-node\" ] && echo \"$CD/undertow-node\" || command -v undertow-node 2>/dev/null || echo /usr/local/bin/undertow-node)\"; \
+           if [ -x \"$B\" ]; then \"$B\" --config \"$CD/node.toml\" --stop || true; fi; \
+         fi; \
+         FAIL=0; \
+         for mf in node.toml enroll.token node.cert.bundle node.id node.key node.cert node.pid node.log undertow-node .undertow-node.dl .undertow-managed; do \
+           FP=\"$CD/$mf\"; \
+           if [ -L \"$FP\" ]; then echo \"[!] Skipping symlink in $CD: $mf\" >&2; FAIL=1; \
+           elif [ -f \"$FP\" ]; then rm -f -- \"$FP\" || {{ echo \"[!] Failed to remove $FP\" >&2; FAIL=1; }}; fi; \
+         done; \
+         if [ -d \"$CD/.ut-extract\" ] && [ ! -L \"$CD/.ut-extract\" ]; then \
+           rm -f -- \"$CD/.ut-extract/undertow-node\" 2>/dev/null || true; \
+           rmdir -- \"$CD/.ut-extract\" 2>/dev/null || {{ echo \"[!] Residual items in $CD/.ut-extract\" >&2; FAIL=1; }}; \
+         fi; \
+         if [ \"$FAIL\" -ne 0 ]; then echo \"[!] Uninstall incomplete with residuals in $CD\" >&2; exit 1; fi; \
+         if [ -z \"$(ls -A -- \"$CD\")\" ]; then rmdir -- \"$CD\"; echo \"[OK] undertow-node stopped and removed ($CD)\"; \
+         else echo \"[OK] undertow-node manifest removed; kept non-empty directory with unknown files ($CD)\"; fi"
     )
 }
 
-fn windows_acl_block(as_service: bool) -> &'static str {
-    // Locale- and domain-independent SIDs: S-1-5-18 (SYSTEM), S-1-5-32-544 (Administrators), current user SID.
-    if as_service {
-        "if ($adm) { & icacls $D /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null } else { $sid = '*' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value + ':(OI)(CI)F'; & icacls $D /inheritance:r /grant:r $sid | Out-Null }; if ($LASTEXITCODE -ne 0) { throw \"icacls failed: $LASTEXITCODE\" }"
-    } else {
-        "$sid = '*' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value + ':(OI)(CI)F'; & icacls $D /inheritance:r /grant:r $sid | Out-Null; if ($LASTEXITCODE -ne 0) { throw \"icacls failed: $LASTEXITCODE\" }"
-    }
-}
-
-fn windows_run_tail(as_service: bool) -> &'static str {
-    if as_service {
-        "$cfg = Join-Path $D 'node.toml'; \
-         $act = New-ScheduledTaskAction -Execute $B -Argument ('--config \"' + $cfg + '\"') -WorkingDirectory $D; \
-         $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero); \
-         if ($adm) { \
-           $trg = New-ScheduledTaskTrigger -AtStartup; \
-           $prn = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest; \
-           Register-ScheduledTask -TaskName 'UndertowNode' -Action $act -Trigger $trg -Settings $set -Principal $prn -Force | Out-Null; \
-         } else { \
-           $curUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name; \
-           $trg = New-ScheduledTaskTrigger -AtLogOn -User $curUser; \
-           Register-ScheduledTask -TaskName 'UndertowNode' -Action $act -Trigger $trg -Settings $set -Force | Out-Null; \
-         }; \
-         Start-ScheduledTask -TaskName 'UndertowNode'; \
-         Write-Host \"[OK] ScheduledTask UndertowNode started (dir=$D)\""
-    } else {
-        "Push-Location $D; try { & $B --config (Join-Path $D 'node.toml') --daemon; Write-Host \"[OK] undertow-node running (dir=$D)\"; & $B --config (Join-Path $D 'node.toml') --status } finally { Pop-Location }"
-    }
-}
-
 pub(super) fn uninstall_linux_cmd() -> String {
-    "sh -c 'set -eu; D=\"${UNDERTOW_DIR:-$([ \"$(id -u)\" -eq 0 ] && echo /etc/undertow-node || echo \"$HOME/.undertow-node\")}\"; case \"$D\" in \"\"|\"/\"|\"$HOME\") echo \"[!] Refusing unsafe UNDERTOW_DIR=$D\" >&2; exit 1;; esac; if [ \"$(id -u)\" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then systemctl disable --now undertow-node 2>/dev/null || true; rm -f /etc/systemd/system/undertow-node.service; systemctl daemon-reload 2>/dev/null || true; elif command -v systemctl >/dev/null 2>&1; then systemctl --user disable --now undertow-node 2>/dev/null || true; rm -f \"$HOME/.config/systemd/user/undertow-node.service\"; systemctl --user daemon-reload 2>/dev/null || true; fi; if [ -f \"$D/node.pid\" ]; then B=\"$([ -x \"$D/undertow-node\" ] && echo \"$D/undertow-node\" || command -v undertow-node 2>/dev/null || echo /usr/local/bin/undertow-node)\"; [ -x \"$B\" ] && \"$B\" --config \"$D/node.toml\" --stop 2>/dev/null || true; fi; rm -rf \"$D\"; echo \"[OK] undertow-node stopped and removed ($D)\"'".to_string()
+    format!("sh -c '{}'", unix_safe_uninstall_body(false))
 }
 
 pub(super) fn uninstall_macos_cmd() -> String {
-    "sh -c 'set -eu; D=\"${UNDERTOW_DIR:-$HOME/.undertow-node}\"; case \"$D\" in \"\"|\"/\"|\"$HOME\") echo \"[!] Refusing unsafe UNDERTOW_DIR=$D\" >&2; exit 1;; esac; P=\"$HOME/Library/LaunchAgents/io.undertow.node.plist\"; launchctl bootout \"gui/$(id -u)/io.undertow.node\" 2>/dev/null || launchctl unload \"$P\" 2>/dev/null || true; rm -f \"$P\"; if [ -f \"$D/node.pid\" ]; then B=\"$([ -x \"$D/undertow-node\" ] && echo \"$D/undertow-node\" || command -v undertow-node 2>/dev/null || echo /usr/local/bin/undertow-node)\"; [ -x \"$B\" ] && \"$B\" --config \"$D/node.toml\" --stop 2>/dev/null || true; fi; rm -rf \"$D\"; echo \"[OK] undertow-node stopped and removed ($D)\"'".to_string()
-}
-
-pub(super) fn uninstall_windows_cmd() -> String {
-    "& { $ErrorActionPreference='SilentlyContinue'; Stop-ScheduledTask -TaskName 'UndertowNode'; Unregister-ScheduledTask -TaskName 'UndertowNode' -Confirm:$false; Start-Sleep -Milliseconds 500; foreach ($D in @($env:UNDERTOW_DIR, (Join-Path $env:LOCALAPPDATA 'Undertow'), 'C:\\ProgramData\\Undertow')) { if ($D -and (Test-Path $D)) { $B = Join-Path $D 'undertow-node.exe'; if (-not (Test-Path $B)) { $cmd = Get-Command undertow-node.exe -EA SilentlyContinue; if ($cmd) { $B = $cmd.Source } }; if ($B -and (Test-Path (Join-Path $D 'node.pid'))) { & $B --config (Join-Path $D 'node.toml') --stop | Out-Null; Start-Sleep -Milliseconds 400 }; Remove-Item -Recurse -Force $D } }; Write-Host '[OK] undertow-node stopped and removed' }".to_string()
+    format!("sh -c '{}'", unix_safe_uninstall_body(true))
 }
 
 pub(super) fn build_unix_setup(
@@ -433,13 +340,7 @@ pub(super) fn build_unix_setup(
     cred_b64: &str,
     bin_url: &str,
 ) -> String {
-    let dir_expr = if is_bundle {
-        "D=\"${UNDERTOW_DIR:-$([ -f ./node.id ] && pwd || echo \"$HOME/.undertow-node\")}\""
-    } else if is_macos {
-        "D=\"${UNDERTOW_DIR:-$HOME/.undertow-node}\""
-    } else {
-        "D=\"${UNDERTOW_DIR:-$([ \"$(id -u)\" -eq 0 ] && echo /etc/undertow-node || echo \"$HOME/.undertow-node\")}\""
-    };
+    let prep_dir = unix_prepare_managed_dir(is_macos, is_bundle, cred_file);
     let archive_suffix = if is_macos {
         "apple-darwin.tar.gz"
     } else {
@@ -451,22 +352,22 @@ pub(super) fn build_unix_setup(
         ""
     };
     let bundle_guard = if is_bundle {
-        "if [ ! -f \"$D/node.id\" ]; then echo \"[!] Offline cert bundle requires existing node.id in $D\" >&2; exit 1; fi; "
+        "if [ ! -f \"$D/node.id\" ] || [ -L \"$D/node.id\" ]; then echo \"[!] Offline cert bundle requires existing regular node.id in $D\" >&2; exit 1; fi; "
     } else {
         ""
     };
 
     format!(
-        "set -eu; umask 077; {dir_expr}; mkdir -p \"$D\"; chmod 700 \"$D\"; \
-         trap \"rm -rf \\\"$D/.undertow-node.dl\\\" \\\"$D/.ut-extract\\\"\" EXIT INT TERM HUP; \
+        "set -eu; umask 077; {prep_dir}; \
+         trap \"rm -rf -- \\\"$D/.undertow-node.dl\\\" \\\"$D/.ut-extract\\\"\" EXIT INT TERM HUP; \
          b64d(){{ if echo YQ== | base64 -d >/dev/null 2>&1; then base64 -d; else base64 -D; fi; }}; \
-         rm -f \"$D/node.toml\" \"$D/{cred_file}\"; \
+         rm -f -- \"$D/node.toml\" \"$D/{cred_file}\"; \
          printf \"%s\" \"{cfg_b64}\" | b64d > \"$D/node.toml\"; \
          printf \"%s\" \"{cred_b64}\" | b64d > \"$D/{cred_file}\"; \
          chmod 600 \"$D/node.toml\" \"$D/{cred_file}\"; \
          {bundle_guard}\
          B=\"\"; \
-         if [ -x \"$D/undertow-node\" ]; then B=\"$D/undertow-node\"; \
+         if [ -x \"$D/undertow-node\" ] && [ ! -L \"$D/undertow-node\" ]; then B=\"$D/undertow-node\"; \
          elif command -v undertow-node >/dev/null 2>&1; then B=\"$(command -v undertow-node)\"; \
          elif [ -x /usr/local/bin/undertow-node ]; then B=\"/usr/local/bin/undertow-node\"; \
          elif [ -x ./undertow-node ]; then B=\"$(pwd)/undertow-node\"; fi; \
@@ -479,7 +380,7 @@ pub(super) fn build_unix_setup(
            if command -v curl >/dev/null 2>&1; then curl -fsSL \"$DL\" -o \"$TMP\"; \
            elif command -v wget >/dev/null 2>&1; then wget -qO \"$TMP\" \"$DL\"; \
            else echo \"[!] Need curl or wget to download $DL\" >&2; exit 1; fi; \
-           case \"$DL\" in *.tar.gz|*.tgz) rm -rf \"$D/.ut-extract\" && mkdir -p \"$D/.ut-extract\" && tar -xzf \"$TMP\" -C \"$D/.ut-extract\" undertow-node && chmod 700 \"$D/.ut-extract/undertow-node\" && mv -f \"$D/.ut-extract/undertow-node\" \"$D/undertow-node\" && rm -rf \"$D/.ut-extract\" \"$TMP\";; *) chmod 700 \"$TMP\" && mv -f \"$TMP\" \"$D/undertow-node\";; esac; \
+           case \"$DL\" in *.tar.gz|*.tgz) rm -rf -- \"$D/.ut-extract\" && mkdir -m 700 -- \"$D/.ut-extract\" && tar -xzf \"$TMP\" -C \"$D/.ut-extract\" undertow-node && chmod 700 \"$D/.ut-extract/undertow-node\" && mv -f -- \"$D/.ut-extract/undertow-node\" \"$D/undertow-node\" && rm -rf -- \"$D/.ut-extract\" \"$TMP\";; *) chmod 700 \"$TMP\" && mv -f -- \"$TMP\" \"$D/undertow-node\";; esac; \
            B=\"$D/undertow-node\"; \
          fi; \
          {mac_xattr}\
@@ -508,59 +409,4 @@ pub(super) fn macos_launchd_tail() -> &'static str {
      launchctl bootout \"gui/$(id -u)/io.undertow.node\" >/dev/null 2>&1 || launchctl unload \"$P\" >/dev/null 2>&1 || true; \
      launchctl bootstrap \"gui/$(id -u)\" \"$P\" >/dev/null 2>&1 || launchctl load -w \"$P\"; \
      echo \"[OK] macOS LaunchAgent io.undertow.node active (dir=$D)\""
-}
-
-pub(super) fn build_windows_script(
-    as_service: bool,
-    is_bundle: bool,
-    cred_file: &str,
-    cfg_b64: &str,
-    cred_b64: &str,
-    bin_url: &str,
-) -> String {
-    let dir_init = if is_bundle {
-        "$D = if ($env:UNDERTOW_DIR) { $env:UNDERTOW_DIR } elseif (Test-Path '.\\node.id') { (Get-Location).Path } else { Join-Path $env:LOCALAPPDATA 'Undertow' };"
-    } else if as_service {
-        "$D = if ($env:UNDERTOW_DIR) { $env:UNDERTOW_DIR } elseif ($adm) { 'C:\\ProgramData\\Undertow' } else { Join-Path $env:LOCALAPPDATA 'Undertow' };"
-    } else {
-        "$D = if ($env:UNDERTOW_DIR) { $env:UNDERTOW_DIR } else { Join-Path $env:LOCALAPPDATA 'Undertow' };"
-    };
-    let acl_line = windows_acl_block(as_service);
-    let bundle_guard = if is_bundle {
-        "if (-not (Test-Path (Join-Path $D 'node.id'))) { throw \"Offline cert bundle requires existing node.id in $D\" }; "
-    } else {
-        ""
-    };
-    let run_tail = windows_run_tail(as_service);
-
-    format!(
-        "& {{ $ErrorActionPreference='Stop'; \
-         $adm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
-         {dir_init} \
-         New-Item -ItemType Directory -Force -Path $D | Out-Null; \
-         {acl_line}; \
-         [IO.File]::WriteAllBytes((Join-Path $D 'node.toml'), [Convert]::FromBase64String('{cfg_b64}')); \
-         [IO.File]::WriteAllBytes((Join-Path $D '{cred_file}'), [Convert]::FromBase64String('{cred_b64}')); \
-         {bundle_guard}\
-         $B = $null; \
-         if (Test-Path (Join-Path $D 'undertow-node.exe')) {{ $B = Join-Path $D 'undertow-node.exe' }} \
-         elseif (Get-Command undertow-node.exe -EA SilentlyContinue) {{ $B = (Get-Command undertow-node.exe).Source }} \
-         elseif (Test-Path '.\\undertow-node.exe') {{ $B = (Resolve-Path '.\\undertow-node.exe').Path }}; \
-         if (-not $B) {{ \
-           $U = if ($env:UNDERTOW_BIN_URL) {{ $env:UNDERTOW_BIN_URL }} else {{ '{bin_url}' }}; \
-           if (-not $U) {{ throw \"Config written to $D. Place undertow-node.exe there or set `$env:UNDERTOW_BIN_URL='https://...' and re-run.\" }}; \
-           $dl = if ($U -match '\\.(zip|exe)$') {{ $U }} else {{ $U.TrimEnd('/') + '/undertow-client-x86_64-pc-windows-msvc.zip' }}; \
-           [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; \
-           $tmp = Join-Path $D $(if ($dl -match '\\.zip$') {{ '.undertow-node.dl.zip' }} else {{ '.undertow-node.dl' }}); \
-           try {{ \
-             Invoke-WebRequest -UseBasicParsing -Uri $dl -OutFile $tmp; \
-             if ($dl -match '\\.zip$') {{ Expand-Archive -Path $tmp -DestinationPath $D -Force }} \
-             else {{ Move-Item $tmp (Join-Path $D 'undertow-node.exe') -Force }}; \
-           }} finally {{ Remove-Item $tmp -Force -EA SilentlyContinue }}; \
-           $B = Join-Path $D 'undertow-node.exe'; \
-         }}; \
-         try {{ Stop-ScheduledTask -TaskName 'UndertowNode' -EA SilentlyContinue }} catch {{}}; \
-         if (Test-Path (Join-Path $D 'node.pid')) {{ try {{ & $B --config (Join-Path $D 'node.toml') --stop | Out-Null }} catch {{}}; Start-Sleep -Milliseconds 300 }}; \
-         {run_tail} }}"
-    )
 }

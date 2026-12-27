@@ -16,7 +16,8 @@ jobs:
   build-client-musl:
     name: Build Static Linux Release (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    container: rust:1.94-alpine
+    # Pinned rust:1.94-alpine multi-arch OCI manifest digest
+    container: rust:1.94-alpine@sha256:77237dd363a0b127bb5ef532c2d64c0deb380b738e43a9c4bdac73398d6d0a08
     strategy:
       fail-fast: false
       matrix:
@@ -26,17 +27,19 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install native musl build tools & python3
         run: apk add --no-cache musl-dev gcc python3 bash tar
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build fully static non-PIE undertow-node & undertow-server
         env:
           RUSTFLAGS: "-C target-feature=+crt-static -C relocation-model=static"
         run: |
           cargo build --locked --release --target ${{ matrix.target }} -p undertow-node -p undertow-server
       - name: Package single-file client and server archives
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist/release
           python3 scripts/package_client.py \
             --binary "target/${{ matrix.target }}/release/undertow-node" \
@@ -46,10 +49,14 @@ jobs:
             --out-dir dist/release
           tar -czf "dist/release/undertow-server-${{ matrix.target }}.tar.gz" \
             -C "target/${{ matrix.target }}/release" undertow-server
-      - uses: actions/upload-artifact@v4
+          test -s "dist/release/undertow-client-${{ matrix.target }}.tar.gz"
+          test -s "dist/release/undertow-server-${{ matrix.target }}.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/release/*
+          path: |
+            dist/release/undertow-client-${{ matrix.target }}.tar.gz
+            dist/release/undertow-server-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
   build-native:
@@ -72,12 +79,12 @@ jobs:
             fmt: zip
             ext: '.exe'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Build release binaries
@@ -85,6 +92,7 @@ jobs:
       - name: Package single-file client and server archives
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist/release
           PY="$(command -v python3 || command -v python)"
           "$PY" scripts/package_client.py \
@@ -98,10 +106,14 @@ jobs:
             tar -czf "dist/release/undertow-server-${{ matrix.target }}.tar.gz" \
               -C "target/${{ matrix.target }}/release" undertow-server
           fi
-      - uses: actions/upload-artifact@v4
+          test -s "dist/release/undertow-client-${{ matrix.target }}.${{ matrix.fmt }}"
+          test -s "dist/release/undertow-server-${{ matrix.target }}.${{ matrix.fmt }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/release/*
+          path: |
+            dist/release/undertow-client-${{ matrix.target }}.${{ matrix.fmt }}
+            dist/release/undertow-server-${{ matrix.target }}.${{ matrix.fmt }}
           if-no-files-found: error
 
   publish:
@@ -112,18 +124,54 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist/all
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
+      - name: Verify exact 10-file release manifest & generate SHA256SUMS.txt
+        shell: bash
         working-directory: dist/all
         run: |
-          sha256sum undertow-* | sort -k2 > SHA256SUMS.txt
+          set -euo pipefail
+          EXPECTED=(
+            "undertow-client-aarch64-apple-darwin.tar.gz"
+            "undertow-client-aarch64-unknown-linux-musl.tar.gz"
+            "undertow-client-x86_64-apple-darwin.tar.gz"
+            "undertow-client-x86_64-pc-windows-msvc.zip"
+            "undertow-client-x86_64-unknown-linux-musl.tar.gz"
+            "undertow-server-aarch64-apple-darwin.tar.gz"
+            "undertow-server-aarch64-unknown-linux-musl.tar.gz"
+            "undertow-server-x86_64-apple-darwin.tar.gz"
+            "undertow-server-x86_64-pc-windows-msvc.zip"
+            "undertow-server-x86_64-unknown-linux-musl.tar.gz"
+          )
+          ACTUAL_COUNT="$(find . -maxdepth 1 -mindepth 1 | wc -l)"
+          if [ "$ACTUAL_COUNT" -ne "${#EXPECTED[@]}" ]; then
+            echo "Unexpected release artifact count: got $ACTUAL_COUNT, expected ${#EXPECTED[@]}" >&2
+            ls -la >&2
+            exit 1
+          fi
+          for f in "${EXPECTED[@]}"; do
+            if [ ! -f "$f" ] || [ -L "$f" ] || [ ! -s "$f" ]; then
+              echo "Missing, symlinked, or empty release archive: $f" >&2
+              exit 1
+            fi
+          done
+          sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |
-            dist/all/undertow-*
+            dist/all/undertow-client-aarch64-apple-darwin.tar.gz
+            dist/all/undertow-client-aarch64-unknown-linux-musl.tar.gz
+            dist/all/undertow-client-x86_64-apple-darwin.tar.gz
+            dist/all/undertow-client-x86_64-pc-windows-msvc.zip
+            dist/all/undertow-client-x86_64-unknown-linux-musl.tar.gz
+            dist/all/undertow-server-aarch64-apple-darwin.tar.gz
+            dist/all/undertow-server-aarch64-unknown-linux-musl.tar.gz
+            dist/all/undertow-server-x86_64-apple-darwin.tar.gz
+            dist/all/undertow-server-x86_64-pc-windows-msvc.zip
+            dist/all/undertow-server-x86_64-unknown-linux-musl.tar.gz
             dist/all/SHA256SUMS.txt

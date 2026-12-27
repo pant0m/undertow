@@ -226,9 +226,54 @@ impl BootstrapDownloadStore {
         Ok((token, hashes))
     }
 
-    /// Removes an active grant (used to roll back if a subsequent delivery step fails).
+    /// Removes an active grant (used to roll back if a subsequent delivery step fails),
+    /// zeroing its sensitive script buffers in memory before drop.
     pub fn revoke_grant(&self, token: &str) {
-        self.grants.lock().unwrap().remove(token);
+        if let Some(mut grant) = self.grants.lock().unwrap().remove(token) {
+            zeroize_grant(&mut grant);
+        }
+    }
+
+    /// Reclaims all expired grants immediately and zeroes their script buffers in memory.
+    pub fn purge_expired(&self) -> usize {
+        self.purge_expired_at(Instant::now())
+    }
+
+    pub(crate) fn purge_expired_at(&self, now: Instant) -> usize {
+        let mut g = self.grants.lock().unwrap();
+        let expired_keys: Vec<String> = g
+            .iter()
+            .filter(|(_, v)| v.expires_at <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = expired_keys.len();
+        for k in expired_keys {
+            if let Some(mut grant) = g.remove(&k) {
+                zeroize_grant(&mut grant);
+            }
+        }
+        count
+    }
+
+    /// Spawns a periodic background sweeper holding a `Weak` reference so expired bootstrap
+    /// scripts are wiped and reclaimed during idle periods without requiring new requests.
+    pub fn start_expiry_reaper(self: &Arc<Self>, interval: Duration) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        handle.spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(store) = weak.upgrade() else {
+                    break;
+                };
+                store.purge_expired();
+            }
+        });
     }
 
     fn insert_grant(
@@ -254,14 +299,25 @@ impl BootstrapDownloadStore {
             .collect();
 
         let mut g = self.grants.lock().unwrap();
-        g.retain(|_, v| v.expires_at > now);
+        let expired_keys: Vec<String> = g
+            .iter()
+            .filter(|(_, v)| v.expires_at <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired_keys {
+            if let Some(mut grant) = g.remove(&k) {
+                zeroize_grant(&mut grant);
+            }
+        }
         while g.len() >= MAX_ACTIVE_GRANTS {
             if let Some(oldest_key) = g
                 .iter()
                 .min_by_key(|(_, v)| v.expires_at)
                 .map(|(k, _)| k.clone())
             {
-                g.remove(&oldest_key);
+                if let Some(mut grant) = g.remove(&oldest_key) {
+                    zeroize_grant(&mut grant);
+                }
             } else {
                 break;
             }
@@ -313,7 +369,9 @@ impl BootstrapDownloadStore {
         let mut g = self.grants.lock().unwrap();
         let expired = g.get(tok).is_some_and(|e| e.expires_at <= now);
         if expired {
-            g.remove(tok);
+            if let Some(mut grant) = g.remove(tok) {
+                zeroize_grant(&mut grant);
+            }
             return None;
         }
         let grant = g.get_mut(tok)?;
@@ -323,10 +381,15 @@ impl BootstrapDownloadStore {
                 return None;
             }
             *rem -= 1;
+            let payload = bytes.clone();
+            if *rem == 0 {
+                bytes.fill(0);
+                grant.scripts.remove(target);
+            }
             return Some(HttpHookResponse {
                 status_line: "200 OK",
                 content_type: "application/octet-stream",
-                body: HttpHookBody::Bytes(bytes.clone()),
+                body: HttpHookBody::Bytes(payload),
             });
         }
         if let Some((path, rem)) = grant.bins.get_mut(target) {
@@ -334,14 +397,26 @@ impl BootstrapDownloadStore {
                 return None;
             }
             *rem -= 1;
+            let file_path = path.clone();
+            if *rem == 0 {
+                grant.bins.remove(target);
+            }
             return Some(HttpHookResponse {
                 status_line: "200 OK",
                 content_type: "application/octet-stream",
-                body: HttpHookBody::FilePath(path.clone()),
+                body: HttpHookBody::FilePath(file_path),
             });
         }
         None
     }
+}
+
+fn zeroize_grant(grant: &mut DownloadGrant) {
+    for (bytes, _) in grant.scripts.values_mut() {
+        bytes.fill(0);
+    }
+    grant.scripts.clear();
+    grant.bins.clear();
 }
 
 fn candidate_filenames(platform: &str) -> &'static [&'static str] {
@@ -397,4 +472,41 @@ fn hash_file_sha256(path: &Path) -> std::io::Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finish()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purge_expired_at_reclaims_idle_grants_and_exhausted_scripts_are_removed() {
+        let store = BootstrapDownloadStore::new(None);
+        let mut scripts = HashMap::new();
+        scripts.insert("sh".to_string(), b"#!/bin/sh\necho secret-token\n".to_vec());
+        let catalog = HashMap::new();
+
+        let (tok, _) = store
+            .issue_grant_with(60, false, &catalog, |_| scripts)
+            .expect("issue grant");
+        assert_eq!(store.grants.lock().unwrap().len(), 1);
+
+        // Before expiry: purge removes nothing.
+        assert_eq!(store.purge_expired_at(Instant::now()), 0);
+        assert_eq!(store.grants.lock().unwrap().len(), 1);
+
+        // Exhaust SCRIPT_MAX_READS (2 reads) -> script entry removed immediately.
+        let uri = format!("/api/v1/stream?_utb={tok}&t=sh");
+        assert!(store.resolve_request(&uri).is_some());
+        assert!(store.resolve_request(&uri).is_some());
+        assert!(store.resolve_request(&uri).is_none());
+        assert!(
+            store.grants.lock().unwrap().get(&tok).unwrap().scripts.is_empty(),
+            "exhausted script buffer must be wiped and removed"
+        );
+
+        // Advance simulated clock past TTL -> idle purge reclaims grant without any request.
+        let future = Instant::now() + Duration::from_secs(120);
+        assert_eq!(store.purge_expired_at(future), 1);
+        assert!(store.grants.lock().unwrap().is_empty());
+    }
 }
