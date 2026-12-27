@@ -1,6 +1,7 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::config::{BackwardServiceInfo, ForwardServiceInfo, NodeStatusReport, SocksServiceInfo};
+use crate::services::allowlist::AllowlistEntryView;
 use crate::services::desired_tunnels::DesiredTunnelView;
 use crate::services::session::InteractiveSessionHandle;
 use crate::services::{backward, forward, session, socks};
@@ -223,6 +224,37 @@ impl Controller {
             self.inner.bump_epoch();
         }
         res
+    }
+
+    pub fn allowlist_enforced(&self) -> bool {
+        self.inner.allowlist.is_enforced()
+    }
+
+    pub fn set_allowlist_enforced(&self, enabled: bool) {
+        self.inner.allowlist.set_enforced(enabled);
+        self.inner.bump_epoch();
+    }
+
+    pub fn allowlist_grant(&self, ip: IpAddr, owner: &str, ttl_secs: u64) -> AllowlistEntryView {
+        let entry = self.inner.allowlist.grant(ip, owner, ttl_secs);
+        self.inner.bump_epoch();
+        entry
+    }
+
+    pub fn allowlist_revoke(&self, ip: IpAddr) -> Option<String> {
+        let prev = self.inner.allowlist.revoke_ip(ip);
+        if prev.is_some() {
+            self.inner.bump_epoch();
+        }
+        prev
+    }
+
+    pub fn allowlist_check(&self, ip: IpAddr) -> Option<AllowlistEntryView> {
+        self.inner.allowlist.check_ip(ip)
+    }
+
+    pub fn allowlist_list(&self) -> Vec<AllowlistEntryView> {
+        self.inner.allowlist.list()
     }
 
     pub fn backward_info(&self, node_uuid: &str) -> Vec<BackwardServiceInfo> {

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Undertow 控制台登录</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="login-page">
+  <main class="login-shell">
+    <section class="login-card">
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true">U</div>
+        <div>
+          <h1>登录 Undertow 控制台</h1>
+          <p class="sub">独立短期会话 · CSRF 保护 · 令牌绝不经 URL 传递</p>
+        </div>
+      </div>
+      <div class="notice">
+        未配置 <code>operators.toml</code> 时，共享 <code>web.token</code> 仅授予只读 <b>viewer</b>；管理与终端操作需使用具名操作员令牌。
+      </div>
+      <form method="post" action="/login" class="stack">
+        <div class="field">
+          <label for="token">操作员令牌（0600 文件内容）</label>
+          <input id="token" class="input mono" type="password" name="token" placeholder="粘贴操作员令牌或 web.token" autocomplete="off" required autofocus>
+        </div>
+        <button type="submit" class="btn primary full">安全登录</button>
+      </form>
+      <p class="xs">失败限流：每分钟 5 次 · 会话空闲 15 分钟自动失效</p>
+    </section>
+  </main>
+</body>
+</html>

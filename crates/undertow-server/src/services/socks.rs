@@ -216,6 +216,19 @@ pub(crate) async fn start_socks(
             let seqs = seqs_for_cb.clone();
             let metrics = metrics_for_cb.clone();
             tokio::spawn(async move {
+                if let Ok(peer) = conn.peer_addr() {
+                    if !inner.allowlist.is_allowed(peer.ip()) {
+                        inner.audit_event(
+                            crate::audit::AuditEvent::new(
+                                crate::audit::AuditAction::PolicyDenied,
+                                crate::audit::AuditOutcome::Denied,
+                            )
+                            .with_subject(peer.ip().to_string())
+                            .with_detail("socks_allowlist_denied"),
+                        );
+                        return;
+                    }
+                }
                 let local_ip = local_ip_of(&conn);
                 let seq = inner.next_global_seq();
                 let rx = inner.socks_tcp_mux.register_stream(seq, &node_uuid, 1024);

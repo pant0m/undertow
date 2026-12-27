@@ -26,6 +26,7 @@ pub use config::{
     NodeStatusReport, SocksServiceInfo,
 };
 pub use security::StoreDurability;
+pub use services::allowlist::AllowlistEntryView;
 pub use services::desired_tunnels::{DesiredTunnelKind, DesiredTunnelView, TunnelRestoreStatus};
 pub use services::session::{InteractiveSessionHandle, SessionEvent, SessionKind};
 

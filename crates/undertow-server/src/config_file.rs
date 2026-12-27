@@ -25,11 +25,19 @@ pub struct ControlSection {
     pub admin_token_file: Option<PathBuf>,
     pub operators_file: Option<PathBuf>,
     pub web_console: Option<bool>,
+    pub web_manage: Option<bool>,
+    pub web_allow_exec: Option<bool>,
     pub web_bind: Option<String>,
     pub web_token_file: Option<PathBuf>,
     pub web_allow_nonloopback: Option<bool>,
+    pub web_tls_cert: Option<PathBuf>,
+    pub web_tls_key: Option<PathBuf>,
+    pub web_trusted_proxy: Option<bool>,
+    pub web_public_origin: Option<String>,
+    pub web_file_root: Option<PathBuf>,
     pub tunnels_state_file: Option<PathBuf>,
     pub auto_restore_tunnels: Option<bool>,
+    pub proxy_require_allowlist: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -174,14 +182,26 @@ impl ServerFileConfig {
                 }
             }
             if let Some(v) = ctl.web_console {
-                if !has("web-console") {
+                if !has("web-console") && !has("web-manage") {
                     args.web_console = v;
+                }
+            }
+            if let Some(v) = ctl.web_manage {
+                if !has("web-manage") && !has("web-console") {
+                    args.web_manage = v;
+                }
+            }
+            if let Some(v) = ctl.web_allow_exec {
+                if !has("web-allow-exec") {
+                    args.web_allow_exec = v;
                 }
             }
             if let Some(b) = &ctl.web_bind {
                 if !has("web-bind") {
                     args.web_bind = b.clone();
-                    args.web_console = true;
+                    if !args.web_manage {
+                        args.web_console = true;
+                    }
                 }
             }
             if let Some(p) = &ctl.web_token_file {
@@ -194,6 +214,31 @@ impl ServerFileConfig {
                     args.web_allow_nonloopback = v;
                 }
             }
+            if let Some(p) = &ctl.web_tls_cert {
+                if !has("web-tls-cert") {
+                    args.web_tls_cert = Some(p.clone());
+                }
+            }
+            if let Some(p) = &ctl.web_tls_key {
+                if !has("web-tls-key") {
+                    args.web_tls_key = Some(p.clone());
+                }
+            }
+            if let Some(v) = ctl.web_trusted_proxy {
+                if !has("web-trusted-proxy") {
+                    args.web_trusted_proxy = v;
+                }
+            }
+            if let Some(o) = &ctl.web_public_origin {
+                if !has("web-public-origin") {
+                    args.web_public_origin = Some(o.clone());
+                }
+            }
+            if let Some(p) = &ctl.web_file_root {
+                if !has("web-file-root") {
+                    args.web_file_root = Some(p.clone());
+                }
+            }
             if let Some(p) = &ctl.tunnels_state_file {
                 if !has("tunnels-state") {
                     args.tunnels_state = Some(p.clone());
@@ -202,6 +247,11 @@ impl ServerFileConfig {
             if let Some(v) = ctl.auto_restore_tunnels {
                 if !has("no-auto-restore-tunnels") {
                     args.no_auto_restore_tunnels = !v;
+                }
+            }
+            if let Some(v) = ctl.proxy_require_allowlist {
+                if !has("proxy-require-allowlist") {
+                    args.proxy_require_allowlist = v;
                 }
             }
         }

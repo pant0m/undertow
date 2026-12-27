@@ -181,6 +181,7 @@ async fn main() -> Result<()> {
     config.root_reconnect = !args.no_root_reconnect;
     config.tunnels_state_file = args.tunnels_state.clone();
     config.auto_restore_tunnels = !args.no_auto_restore_tunnels;
+    config.proxy_require_allowlist = args.proxy_require_allowlist;
     config.reconnect_interval_secs = args.reconnect_interval.max(1);
     config.identity_file = args.id_file.clone();
     config.audit_log = args.audit_log.clone();
@@ -236,17 +237,11 @@ async fn main() -> Result<()> {
         None => None,
     };
 
-    let web_token_file = undertow_server::web_console::default_web_token_file(
-        args.web_token_file.as_deref(),
-        args.id_file.as_deref(),
-        args.control_socket.as_deref(),
-    );
-    let _web_console_handle = undertow_server::web_console::spawn_web_console_from_options(
+    let _web_console_handle = undertow_server::web_console::spawn_web_console_from_cli(
         controller.clone(),
-        args.web_console || explicit_flags.contains("web-bind"),
-        &args.web_bind,
-        web_token_file,
-        args.web_allow_nonloopback,
+        &args,
+        &explicit_flags,
+        operator_registry.clone(),
     )
     .await?;
 

@@ -57,6 +57,8 @@ struct OperatorTomlEntry {
     name: String,
     role: String,
     token_sha256: String,
+    #[serde(default)]
+    api_key_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -72,6 +74,7 @@ struct HashEntry {
     name: String,
     role: OperatorRole,
     hash: [u8; 32],
+    api_key_hash: Option<[u8; 32]>,
 }
 
 struct LoadedOperators {
@@ -133,6 +136,7 @@ impl OperatorRegistry {
                 name: name.clone(),
                 role: *role,
                 hash: digest,
+                api_key_hash: None,
             });
         }
         Ok(Self {
@@ -228,6 +232,31 @@ impl OperatorRegistry {
         None
     }
 
+    /// Authenticates an isolated proxy-knock API key strictly against `api_key_sha256`.
+    /// Login tokens (`token_sha256`) are NEVER accepted here, enforcing strict credential separation.
+    pub fn authenticate_api_key(&self, api_key: &str) -> Option<OperatorIdentity> {
+        if api_key.is_empty() {
+            return None;
+        }
+        self.refresh_if_changed();
+        let digest = hash_bytes(api_key.as_bytes());
+        let guard = self.inner.lock().unwrap();
+        if !guard.healthy {
+            return None;
+        }
+        for e in &guard.entries {
+            if let Some(ak) = &e.api_key_hash {
+                if constant_time_eq(ak, &digest) {
+                    return Some(OperatorIdentity {
+                        name: e.name.clone(),
+                        role: e.role,
+                    });
+                }
+            }
+        }
+        None
+    }
+
     pub fn list_summary(&self) -> Vec<(String, OperatorRole)> {
         self.inner
             .lock()
@@ -278,6 +307,7 @@ fn load_entries_from_file(path: &Path) -> anyhow::Result<LoadedOperators> {
     let mut entries = Vec::new();
     let mut names = std::collections::HashSet::new();
     let mut seen_hashes = std::collections::HashSet::new();
+    let mut seen_api_hashes = std::collections::HashSet::new();
     for item in doc.operators {
         validate_name(&item.name)?;
         if !names.insert(item.name.clone()) {
@@ -295,10 +325,32 @@ fn load_entries_from_file(path: &Path) -> anyhow::Result<LoadedOperators> {
         if !seen_hashes.insert(hash) {
             anyhow::bail!("duplicate token_sha256 across operators ({})", item.name);
         }
+        let api_key_hash = match item.api_key_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ak_hex) => {
+                let ab = hex::decode(ak_hex)?;
+                if ab.len() != 32 {
+                    anyhow::bail!("api_key_sha256 must be 32-byte hex for {}", item.name);
+                }
+                let mut ak = [0u8; 32];
+                ak.copy_from_slice(&ab);
+                if constant_time_eq(&ak, &hash) {
+                    anyhow::bail!(
+                        "operator {} api_key_sha256 must be strictly distinct from token_sha256",
+                        item.name
+                    );
+                }
+                if !seen_api_hashes.insert(ak) {
+                    anyhow::bail!("duplicate api_key_sha256 across operators ({})", item.name);
+                }
+                Some(ak)
+            }
+            None => None,
+        };
         entries.push(HashEntry {
             name: item.name,
             role,
             hash,
+            api_key_hash,
         });
     }
     Ok(LoadedOperators {
@@ -344,6 +396,16 @@ pub fn attach_exec_with_login(
 
 /// Offline `operator-token` subcommand: generates a random token file (0600) and prints TOML hash entry.
 pub fn generate_operator_token_cli(name: &str, role: &str, out_file: &Path) -> anyhow::Result<()> {
+    generate_operator_token_with_api_key_cli(name, role, out_file, None)
+}
+
+/// Offline `operator-token` subcommand with optional isolated proxy-knock API key file (`0600`).
+pub fn generate_operator_token_with_api_key_cli(
+    name: &str,
+    role: &str,
+    out_file: &Path,
+    api_key_out: Option<&Path>,
+) -> anyhow::Result<()> {
     validate_name(name)?;
     let parsed_role = OperatorRole::parse(role)
         .ok_or_else(|| anyhow::anyhow!("role must be viewer, operator, or admin"))?;
@@ -355,8 +417,23 @@ pub fn generate_operator_token_cli(name: &str, role: &str, out_file: &Path) -> a
     println!("name = {name:?}");
     println!("role = {:?}", parsed_role.as_str());
     println!("token_sha256 = {:?}", OperatorRegistry::hash_token(&token));
+    if let Some(ak_file) = api_key_out {
+        let mut ak_raw = [0u8; 32];
+        undertow_transport::fill_random(&mut ak_raw)?;
+        let api_key = hex::encode(ak_raw);
+        undertow_transport::write_private_file(ak_file, format!("{api_key}\n").as_bytes())?;
+        println!(
+            "api_key_sha256 = {:?}",
+            OperatorRegistry::hash_token(&api_key)
+        );
+        println!(
+            "# isolated proxy knock API key written to {} (0600); knock via: curl -X POST <url>/api/v1/allowlist/knock -H \"Authorization: Bearer $(cat {})\"",
+            ak_file.display(),
+            ak_file.display()
+        );
+    }
     println!(
-        "# token written to {} (0600); login via: login token=$(cat {})",
+        "# login token written to {} (0600); login via: login token=$(cat {})",
         out_file.display(),
         out_file.display()
     );

@@ -154,7 +154,12 @@ pub async fn run_offline(sub: &ServerSubcommand, args: &CliArgs) -> Result<()> {
             Ok(())
         }
         ServerSubcommand::OperatorToken(a) => {
-            crate::operators::generate_operator_token_cli(&a.name, &a.role, &a.out)?;
+            crate::operators::generate_operator_token_with_api_key_cli(
+                &a.name,
+                &a.role,
+                &a.out,
+                a.api_key_out.as_deref(),
+            )?;
             Ok(())
         }
         ServerSubcommand::RestoreGrant(a) => {

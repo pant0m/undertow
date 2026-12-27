@@ -159,6 +159,19 @@ pub(crate) async fn start_forward(
             let seqs = seqs_for_cb.clone();
             let metrics = metrics_for_cb.clone();
             tokio::spawn(async move {
+                if let Ok(peer) = conn.peer_addr() {
+                    if !inner.allowlist.is_allowed(peer.ip()) {
+                        inner.audit_event(
+                            crate::audit::AuditEvent::new(
+                                crate::audit::AuditAction::PolicyDenied,
+                                crate::audit::AuditOutcome::Denied,
+                            )
+                            .with_subject(peer.ip().to_string())
+                            .with_detail("forward_allowlist_denied"),
+                        );
+                        return;
+                    }
+                }
                 let seq = inner.next_global_seq();
                 let rx = inner.forward_mux.register_stream(seq, &node_uuid, 1024);
                 let close_rx = inner.forward_mux.close_watch(seq);

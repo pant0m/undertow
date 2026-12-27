@@ -14,6 +14,7 @@ use undertow_transport::endpoint::EndpointConfig;
 use crate::config::{ControllerConfig, ControllerEvent, ControllerMode};
 use crate::roots::RootLinkRegistry;
 use crate::security::NodeSecurityRegistry;
+use crate::services::allowlist::ProxyAllowlistRegistry;
 use crate::services::backward::BackwardRegistry;
 use crate::services::common::{AckKind, AckRegistry, FinTracker};
 use crate::services::desired_tunnels::DesiredTunnelRegistry;
@@ -53,6 +54,7 @@ pub(crate) struct ControllerInner {
     pub(crate) forwards: ForwardRegistry,
     pub(crate) backwards: BackwardRegistry,
     pub(crate) desired_tunnels: DesiredTunnelRegistry,
+    pub(crate) allowlist: ProxyAllowlistRegistry,
 
     pub(crate) socks_tcp_mux: Arc<StreamMux>,
     pub(crate) forward_mux: Arc<StreamMux>,
@@ -414,6 +416,7 @@ impl Controller {
             tunnels_state_path,
             config.auto_restore_tunnels,
         )?;
+        let allowlist = ProxyAllowlistRegistry::new(config.proxy_require_allowlist);
         let inner = Arc::new(ControllerInner {
             config,
             audit,
@@ -439,6 +442,7 @@ impl Controller {
             forwards: ForwardRegistry::default(),
             backwards: BackwardRegistry::default(),
             desired_tunnels,
+            allowlist,
             socks_tcp_mux: Arc::new(StreamMux::new()),
             forward_mux: Arc::new(StreamMux::new()),
             backward_mux: Arc::new(StreamMux::new()),

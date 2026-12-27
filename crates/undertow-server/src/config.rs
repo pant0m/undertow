@@ -49,6 +49,7 @@ pub struct ControllerConfig {
     pub rotation_files: Vec<PathBuf>,
     pub tunnels_state_file: Option<PathBuf>,
     pub auto_restore_tunnels: bool,
+    pub proxy_require_allowlist: bool,
 }
 
 impl std::fmt::Debug for ControllerConfig {
@@ -98,6 +99,7 @@ impl ControllerConfig {
             rotation_files: Vec::new(),
             tunnels_state_file: None,
             auto_restore_tunnels: true,
+            proxy_require_allowlist: false,
         }
     }
 

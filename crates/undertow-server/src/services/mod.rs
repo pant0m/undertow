@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::app::ControllerInner;
 
+pub mod allowlist;
 pub mod backward;
 pub mod common;
 pub mod desired_tunnels;

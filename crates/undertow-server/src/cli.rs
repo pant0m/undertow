@@ -104,17 +104,45 @@ pub struct CliArgs {
     #[arg(long = "web-console", default_value_t = false)]
     pub web_console: bool,
 
-    /// Bind address for read-only web console (enables it when explicitly passed)
+    /// Enable read/write web management console (requires named operators.toml for write access)
+    #[arg(long = "web-manage", default_value_t = false)]
+    pub web_manage: bool,
+
+    /// Enable Web interactive Shell/SSH terminal (requires --web-manage and named admin)
+    #[arg(long = "web-allow-exec", default_value_t = false)]
+    pub web_allow_exec: bool,
+
+    /// Bind address for web console (enables monitor console when explicitly passed)
     #[arg(long = "web-bind", default_value = "127.0.0.1:7070")]
     pub web_bind: String,
 
-    /// `0600` file for web console session token (auto-generated if missing)
+    /// `0600` file for web console fallback viewer token (auto-generated if missing)
     #[arg(long = "web-token-file")]
     pub web_token_file: Option<PathBuf>,
 
-    /// Allow non-loopback --web-bind (dangerous unless on trusted isolated management network)
+    /// Legacy flag retained for compatibility; non-loopback binds now require HTTPS or trusted proxy
     #[arg(long = "web-allow-nonloopback", default_value_t = false)]
     pub web_allow_nonloopback: bool,
+
+    /// PEM certificate chain for native HTTPS web console (required for direct non-loopback bind)
+    #[arg(long = "web-tls-cert")]
+    pub web_tls_cert: Option<PathBuf>,
+
+    /// PEM private key for native HTTPS web console
+    #[arg(long = "web-tls-key")]
+    pub web_tls_key: Option<PathBuf>,
+
+    /// Trust a co-located HTTPS reverse proxy (requires --web-public-origin https://...)
+    #[arg(long = "web-trusted-proxy", default_value_t = false)]
+    pub web_trusted_proxy: bool,
+
+    /// Exact external HTTPS origin when behind a trusted reverse proxy (e.g. https://panel.example.com)
+    #[arg(long = "web-public-origin")]
+    pub web_public_origin: Option<String>,
+
+    /// Optional allowlisted server directory for server-local file browser/transfer
+    #[arg(long = "web-file-root")]
+    pub web_file_root: Option<PathBuf>,
 
     /// Staging partial-file suffix override on downloads/uploads received by server
     #[arg(long = "staging-suffix")]
@@ -179,6 +207,10 @@ pub struct CliArgs {
     /// Disable automatic replay of persisted SOCKS5/Forward/Backward rules when nodes reconnect
     #[arg(long = "no-auto-restore-tunnels", default_value_t = false)]
     pub no_auto_restore_tunnels: bool,
+
+    /// Require per-user API-Key dynamic IP allowlist (`curl /api/v1/allowlist/knock`) for SOCKS5/Forward (default off)
+    #[arg(long = "proxy-require-allowlist", default_value_t = false)]
+    pub proxy_require_allowlist: bool,
 
     /// Active root reconnect interval in seconds
     #[arg(long = "reconnect-interval", default_value_t = 2)]
@@ -316,6 +348,9 @@ pub struct OperatorTokenCliArgs {
     pub role: String,
     #[arg(long = "out")]
     pub out: PathBuf,
+    /// Optional separate `0600` file for isolated proxy-allowlist knock API key (`api_key_sha256`)
+    #[arg(long = "api-key-out")]
+    pub api_key_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
