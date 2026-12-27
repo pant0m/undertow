@@ -386,4 +386,3 @@ pub(crate) async fn connect_over_channel(
         on_close,
     }))
 }
-

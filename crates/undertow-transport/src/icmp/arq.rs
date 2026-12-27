@@ -676,4 +676,3 @@ async fn run_arq_session(
         cb();
     }
 }
-
