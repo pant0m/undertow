@@ -4,6 +4,7 @@ pub mod cover;
 pub mod endpoint;
 pub mod envelope;
 pub mod http;
+pub mod lifecycle;
 pub mod listener;
 pub mod padding;
 pub mod preauth;

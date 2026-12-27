@@ -22,25 +22,27 @@ pub async fn handle_listen_req(ctx: Arc<NodeContext>, method: u16, addr: String)
     }
 }
 
-async fn normal_listen(ctx: Arc<NodeContext>, addr: String) {
-    let bind_addr = match parse_listen_addr(&addr) {
+pub async fn spawn_passive_listener(ctx: &Arc<NodeContext>, addr: &str, record: bool) -> bool {
+    let bind_addr = match parse_listen_addr(addr) {
         Ok((normal, _)) => normal,
-        Err(_) => {
-            let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
-            return;
-        }
+        Err(_) => return false,
     };
-
     let listener = match ctx.config.downstream.bind_listener(&bind_addr, false).await {
         Ok(l) => l,
-        Err(_) => {
-            let _ = ctx.send_to_controller(&Message::ListenRes { ok: 0 }).await;
-            return;
-        }
+        Err(_) => return false,
     };
+    if record {
+        crate::lifecycle_state::record_listener_opened(ctx, &bind_addr);
+    }
+    spawn_child_accept_loop(ctx.clone(), listener, None);
+    true
+}
 
-    let _ = ctx.send_to_controller(&Message::ListenRes { ok: 1 }).await;
-    spawn_child_accept_loop(ctx, listener, None);
+async fn normal_listen(ctx: Arc<NodeContext>, addr: String) {
+    let ok = spawn_passive_listener(&ctx, &addr, true).await;
+    let _ = ctx
+        .send_to_controller(&Message::ListenRes { ok: u16::from(ok) })
+        .await;
 }
 
 async fn iptables_reuse_listen(ctx: Arc<NodeContext>) {

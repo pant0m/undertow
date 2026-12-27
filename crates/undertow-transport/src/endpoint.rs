@@ -147,6 +147,15 @@ pub struct EndpointConfig {
     pub ws_replay_cache: NonceReplayCache,
     pub frame_observer: Option<FrameObserver>,
     pub envelope_mode: EndpointEnvelopeMode,
+    /// When >0, active reconnects use jittered exponential backoff capped at this many seconds.
+    pub reconnect_backoff_max_secs: u64,
+    /// Maximum failed reconnect attempts before giving up (0 = unlimited).
+    pub reconnect_max_retries: u64,
+    /// Optional `0600` listener state file path for `restore_listeners` templates.
+    pub state_file: Option<PathBuf>,
+    pub restore_listeners: crate::lifecycle::RestoreMode,
+    /// Optional JSON file containing server-signed `ListenerRestoreGrant` entries.
+    pub restore_grants_file: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for EndpointConfig {
@@ -184,6 +193,11 @@ impl Default for EndpointConfig {
             ws_replay_cache: NonceReplayCache::new(),
             frame_observer: None,
             envelope_mode: EndpointEnvelopeMode::default(),
+            reconnect_backoff_max_secs: 0,
+            reconnect_max_retries: 0,
+            state_file: None,
+            restore_listeners: crate::lifecycle::RestoreMode::default(),
+            restore_grants_file: None,
         }
     }
 }

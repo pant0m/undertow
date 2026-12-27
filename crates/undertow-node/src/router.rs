@@ -72,12 +72,34 @@ fn existing_uuid_opt(ctx: &NodeContext) -> Option<String> {
     }
 }
 
+fn active_retry_delay(
+    ep: &undertow_transport::endpoint::EndpointConfig,
+    base_secs: u64,
+    attempt: u64,
+) -> Duration {
+    let base = base_secs.max(1);
+    if ep.reconnect_backoff_max_secs == 0 {
+        return Duration::from_secs(base);
+    }
+    let cap = ep.reconnect_backoff_max_secs.max(base);
+    let raw = base.saturating_mul(1u64 << attempt.min(20)).min(cap);
+    let mut rnd = [0u8; 2];
+    let _ = undertow_transport::fill_random(&mut rnd);
+    // Jitter factor 50%..=150%, then cap at configured ceiling.
+    let factor_pct = 50u64 + (u16::from_le_bytes(rnd) as u64 % 101);
+    let jittered_ms = (raw.saturating_mul(1000) * factor_pct / 100)
+        .min(cap * 1000)
+        .max(100);
+    Duration::from_millis(jittered_ms)
+}
+
 async fn open_initial_upstream(
     ctx: &Arc<NodeContext>,
     passive: Option<&TransportListener>,
     reuse_rx: &mut Option<tokio::sync::mpsc::Receiver<(Session, String)>>,
 ) -> Result<(Session, String), TransportError> {
     let mut shutdown_rx = ctx.subscribe_shutdown();
+    let mut retry_count: u64 = 0;
     loop {
         if ctx.is_shutting_down() {
             return Err(TransportError::ChannelClosed);
@@ -99,12 +121,26 @@ async fn open_initial_upstream(
                     }
                     Err(e) if *reconnect_secs == 0 => return Err(e),
                     Err(e) => {
+                        retry_count += 1;
+                        if ctx.config.upstream.reconnect_max_retries > 0
+                            && retry_count >= ctx.config.upstream.reconnect_max_retries
+                        {
+                            warn!(
+                                retries = retry_count,
+                                "max reconnect retries reached; giving up"
+                            );
+                            return Err(e);
+                        }
                         debug!(error = %e, "initial active connect failed; retrying");
                     }
                 }
-                let secs = (*reconnect_secs).max(1);
+                let delay = active_retry_delay(
+                    &ctx.config.upstream,
+                    *reconnect_secs,
+                    retry_count.saturating_sub(1),
+                );
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                    _ = tokio::time::sleep(delay) => {}
                     _ = shutdown_rx.changed() => return Err(TransportError::ChannelClosed),
                 }
             }
@@ -172,6 +208,14 @@ async fn accept_plain_root_once(
         .map(|(ch, uuid, _)| (ch, uuid))
 }
 
+async fn shutdown_sleep_tick(ctx: &Arc<NodeContext>) {
+    let mut rx = ctx.subscribe_shutdown();
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.changed().await;
+}
+
 async fn reconnect_upstream(
     ctx: &Arc<NodeContext>,
     passive: Option<&TransportListener>,
@@ -186,11 +230,16 @@ async fn reconnect_upstream(
                 return None;
             }
             let current = ctx.uuid();
+            let mut attempts: u64 = 0;
             loop {
                 if ctx.is_shutting_down() {
                     return None;
                 }
-                tokio::time::sleep(Duration::from_secs((*reconnect_secs).max(1))).await;
+                let delay = active_retry_delay(&ctx.config.upstream, *reconnect_secs, attempts);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown_sleep_tick(ctx) => return None,
+                }
                 if ctx.is_shutting_down() {
                     return None;
                 }
@@ -198,7 +247,19 @@ async fn reconnect_upstream(
                     .await
                 {
                     Ok(v) => return Some(v),
-                    Err(e) => debug!(error = %e, "active reconnect attempt failed"),
+                    Err(e) => {
+                        attempts += 1;
+                        if ctx.config.upstream.reconnect_max_retries > 0
+                            && attempts >= ctx.config.upstream.reconnect_max_retries
+                        {
+                            warn!(
+                                retries = attempts,
+                                "max reconnect retries reached; terminating node"
+                            );
+                            return None;
+                        }
+                        debug!(error = %e, "active reconnect attempt failed");
+                    }
                 }
             }
         }
@@ -275,6 +336,13 @@ async fn run_node(
             };
         }
     };
+    {
+        let restore_ctx = ctx.clone();
+        tokio::spawn(async move {
+            crate::lifecycle_state::restore_listeners_on_boot(&restore_ctx).await;
+        });
+    }
+
     let mut is_first_session = true;
 
     loop {

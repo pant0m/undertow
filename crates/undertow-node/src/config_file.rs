@@ -66,6 +66,29 @@ pub struct NodeFleetSection {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct NodeDaemonSection {
+    pub enabled: Option<bool>,
+    pub pid_file: Option<PathBuf>,
+    pub log_file: Option<PathBuf>,
+    pub log_level: Option<String>,
+    pub log_max_size_mb: Option<u64>,
+    pub log_rotate_keep: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeLifecycleSection {
+    pub restore_listeners: Option<String>,
+    pub reconnect_base_secs: Option<u64>,
+    pub reconnect_max_secs: Option<u64>,
+    pub max_retries: Option<u64>,
+    pub ttl_secs: Option<u64>,
+    pub state_file: Option<PathBuf>,
+    pub restore_grants_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeFileConfig {
     pub version: u32,
     pub security: Option<NodeSecuritySection>,
@@ -74,6 +97,8 @@ pub struct NodeFileConfig {
     pub heartbeat: Option<NodeHeartbeatSection>,
     pub fleet: Option<NodeFleetSection>,
     pub profile: Option<undertow_transport::profile::WireProfile>,
+    pub daemon: Option<NodeDaemonSection>,
+    pub lifecycle: Option<NodeLifecycleSection>,
 }
 
 pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
@@ -96,6 +121,26 @@ pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
             parse_ed25519_pubkey_hex(pk.trim())
                 .map_err(anyhow::Error::new)
                 .context("invalid security.server_pubkey in --config (expected 64 hex chars)")?;
+        }
+    }
+    if let Some(d) = &cfg.daemon {
+        if let Some(l) = &d.log_level {
+            let ok = l
+                .split(',')
+                .all(|part| !part.trim().is_empty() && !part.chars().any(char::is_whitespace));
+            if !ok {
+                bail!("invalid daemon.log_level {l:?}");
+            }
+        }
+        if d.log_max_size_mb == Some(0) {
+            bail!("daemon.log_max_size_mb must be > 0 when set");
+        }
+    }
+    if let Some(lc) = &cfg.lifecycle {
+        if let Some(r) = &lc.restore_listeners {
+            if undertow_transport::lifecycle::RestoreMode::parse(r).is_none() {
+                bail!("lifecycle.restore_listeners must be off, saved, or auto (got {r:?})");
+            }
         }
     }
     if let Some(p) = &cfg.profile {
