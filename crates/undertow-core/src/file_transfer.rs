@@ -14,6 +14,59 @@ const DISK_IO_BUF_SIZE: usize = 256 * 1024;
 const HASH_CHUNK_SIZE: usize = 64 * 1024;
 pub const STAGING_PART_SUFFIX: &str = ".undertow.part";
 
+static STAGING_SUFFIX_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Validates a staging filename suffix (must start with '.', contain only safe characters,
+/// and never contain path separators or parent-directory segments).
+pub fn validate_staging_suffix(suffix: &str) -> Result<(), String> {
+    let s = suffix.trim();
+    if !s.starts_with('.') || s.len() < 2 || s.len() > 64 {
+        return Err("staging suffix must start with '.' and be 2..=64 characters".into());
+    }
+    if s.contains("..") {
+        return Err("staging suffix must not contain '..'".into());
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(
+            "staging suffix may only contain '.', '_', '-', and ASCII alphanumerics".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Process-level staging suffix override (call once at process startup from config).
+/// Local-only on the receiving side; never sent on the wire.
+pub fn set_staging_suffix_override(suffix: &str) -> Result<(), String> {
+    validate_staging_suffix(suffix)?;
+    if STAGING_SUFFIX_OVERRIDE.get().is_some() {
+        // Idempotent when setting identical value; ignore if already configured by process.
+        return Ok(());
+    }
+    let _ = STAGING_SUFFIX_OVERRIDE.set(suffix.trim().to_string());
+    Ok(())
+}
+
+fn active_staging_suffix() -> String {
+    if let Some(s) = STAGING_SUFFIX_OVERRIDE.get() {
+        return s.clone();
+    }
+    if let Ok(env_s) = std::env::var("UNDERTOW_STAGING_SUFFIX") {
+        if validate_staging_suffix(&env_s).is_ok() {
+            return env_s.trim().to_string();
+        }
+    }
+    STAGING_PART_SUFFIX.to_string()
+}
+
+pub fn staging_part_path_with(dest: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = dest.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileProgress {
     Started { total_bytes: u64 },
@@ -31,9 +84,19 @@ pub struct SourceFile {
 }
 
 pub fn staging_part_path(dest: &Path) -> PathBuf {
-    let mut os: OsString = dest.as_os_str().to_os_string();
-    os.push(STAGING_PART_SUFFIX);
-    PathBuf::from(os)
+    staging_part_path_with(dest, &active_staging_suffix())
+}
+
+async fn set_owner_only_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 fn ensure_not_symlink(path: &Path) -> io::Result<()> {
@@ -152,6 +215,7 @@ pub async fn open_staging_destination(
             .write(true)
             .open(&part_path)
             .await?;
+        set_owner_only_permissions(&part_path).await;
         file.set_len(resume_offset).await?;
         file.seek(SeekFrom::Start(resume_offset)).await?;
         Ok((file, part_path))
@@ -162,6 +226,7 @@ pub async fn open_staging_destination(
             .truncate(true)
             .open(&part_path)
             .await?;
+        set_owner_only_permissions(&part_path).await;
         Ok((file, part_path))
     }
 }
@@ -277,5 +342,27 @@ impl SliceWriter {
 pub fn report(cb: &Option<ProgressCallback>, ev: FileProgress) {
     if let Some(cb) = cb {
         cb(ev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn staging_destination_created_with_owner_only_permissions() {
+        let dir = std::env::temp_dir().join(format!("ut3-stg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("target.bin");
+        let (file, part) = open_staging_destination(&dest, 0).await.unwrap();
+        drop(file);
+        assert_eq!(part, staging_part_path_with(&dest, STAGING_PART_SUFFIX));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&part).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "staging file must be 0600, got {:o}", mode);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

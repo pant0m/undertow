@@ -471,3 +471,63 @@ async fn operator_token_cli_outputs_only_hash_not_secret() {
         "stdout must never print raw token"
     );
 }
+
+#[tokio::test]
+async fn restore_grant_cli_writes_verifiable_signed_grants() {
+    let bin = ensure_server_bin_built();
+    let dir = TestDir::new("grant-cli");
+    let root_id = dir.join("root.id");
+    let out_file = dir.join("grants.list");
+    let out = tokio::process::Command::new(&bin)
+        .args(["restore-grant", "--id-file"])
+        .arg(&root_id)
+        .args([
+            "--uuid",
+            "abcdef0123",
+            "--listen",
+            "127.0.0.1:19555",
+            "--out",
+        ])
+        .arg(&out_file)
+        .args(["--ttl-secs", "120"])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "restore-grant failed: {:?}", out);
+    assert_0600(&out_file);
+
+    let loaded = undertow_protocol::fleet::ListenerRestoreGrantV1::load_lines(&out_file).unwrap();
+    assert_eq!(loaded.len(), 1);
+    let root = undertow_transport::IdentityKeyPair::load_or_generate_file(&root_id).unwrap();
+    assert!(loaded[0].verify(
+        "abcdef0123",
+        "127.0.0.1:19555",
+        &[root.public_key_bytes()],
+        undertow_protocol::fleet::now_unix_secs()
+    ));
+    assert!(!loaded[0].verify(
+        "abcdef0123",
+        "127.0.0.1:19555",
+        &[root.public_key_bytes()],
+        undertow_protocol::fleet::now_unix_secs() + 200
+    ));
+
+    // Second grant for a different listen port merges without dropping first.
+    let out2 = tokio::process::Command::new(&bin)
+        .args(["restore-grant", "--id-file"])
+        .arg(&root_id)
+        .args([
+            "--uuid",
+            "abcdef0123",
+            "--listen",
+            "127.0.0.1:19556",
+            "--out",
+        ])
+        .arg(&out_file)
+        .output()
+        .await
+        .unwrap();
+    assert!(out2.status.success());
+    let loaded2 = undertow_protocol::fleet::ListenerRestoreGrantV1::load_lines(&out_file).unwrap();
+    assert_eq!(loaded2.len(), 2);
+}

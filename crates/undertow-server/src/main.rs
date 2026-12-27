@@ -217,6 +217,9 @@ async fn main() -> Result<()> {
     if config.tls_webpki {
         config.tls_enable = true;
     }
+    if let Some(ss) = args.staging_suffix.as_deref() {
+        undertow_core::set_staging_suffix_override(ss).map_err(anyhow::Error::msg)?;
+    }
     let controller = Controller::start(config).await?;
     if let Some(addr) = controller.local_addr() {
         println!("[*] undertow-server listening on {addr}");

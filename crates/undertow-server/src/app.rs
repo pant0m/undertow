@@ -321,9 +321,14 @@ impl Controller {
             // persist beside an explicit `identity_file`, or when `fleet_state_file` is set.
             let state_file = config.fleet_state_file.clone().or_else(|| {
                 config.identity_file.as_deref().and_then(|id| {
-                    id.parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map(|d| d.join("fleet_state.json"))
+                    id.parent().filter(|p| !p.as_os_str().is_empty()).map(|d| {
+                        let stem = id
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "server".to_string());
+                        d.join(format!("{stem}.fleet_state.json"))
+                    })
                 })
             });
             let fleet = std::sync::Arc::new(crate::fleet::FleetRegistry::open(

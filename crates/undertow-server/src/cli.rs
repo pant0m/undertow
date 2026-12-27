@@ -116,6 +116,10 @@ pub struct CliArgs {
     #[arg(long = "web-allow-nonloopback", default_value_t = false)]
     pub web_allow_nonloopback: bool,
 
+    /// Staging partial-file suffix override on downloads/uploads received by server
+    #[arg(long = "staging-suffix")]
+    pub staging_suffix: Option<String>,
+
     /// TOML configuration file (version = 1 or 2; owner-only permissions required on Unix)
     #[arg(long = "config", global = true)]
     pub config: Option<PathBuf>,
@@ -216,6 +220,9 @@ pub enum ServerSubcommand {
     /// Generate an operator token file (0600) and print TOML hashed entry for operators.toml
     OperatorToken(OperatorTokenCliArgs),
 
+    /// Issue a server-signed TTL listener restore grant JSON for `restore_listeners = "auto"`
+    RestoreGrant(RestoreGrantCliArgs),
+
     /// Mint a one-time enrollment token file (0600)
     EnrollToken(EnrollTokenCliArgs),
 
@@ -277,6 +284,20 @@ pub struct FleetImportCliArgs {
     pub snapshot: PathBuf,
     #[arg(long = "fleet-state")]
     pub fleet_state: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct RestoreGrantCliArgs {
+    #[arg(long = "id-file")]
+    pub id_file: Option<PathBuf>,
+    #[arg(long = "uuid")]
+    pub uuid: String,
+    #[arg(long = "listen")]
+    pub listen: String,
+    #[arg(long = "out")]
+    pub out: PathBuf,
+    #[arg(long = "ttl-secs", default_value_t = 3600)]
+    pub ttl_secs: u64,
 }
 
 #[derive(Debug, Args)]

@@ -1,5 +1,7 @@
 # Undertow Zero-Trust V2：安全模型、运维加固与单应用打包
 
+> **V3 延伸文档**：每节点证书身份、WireProfile 隐蔽接入、节点后台 daemon、RBAC 与只读 Web 控制台见 [`OPS_RUNBOOK_V3.md`](./OPS_RUNBOOK_V3.md)，架构设计见 [`REDTEAM_INFRA_V3.md`](./REDTEAM_INFRA_V3.md)。
+
 本文档说明 `feat/zero-trust-v2` 分支引入的协议加密、零信任身份与管理面隔离、节点最小权限沙箱、配置与审计能力，以及**客户端单应用打包规范**。
 
 ---

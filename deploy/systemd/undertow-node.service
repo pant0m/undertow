@@ -1,0 +1,22 @@
+[Unit]
+Description=Undertow V3 Relay Node (service-managed; alternative to built-in --daemon)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Run under a dedicated unprivileged account (or root only when privileged binds are required).
+User=undertow-node
+Group=undertow-node
+# Foreground supervised by systemd (do NOT combine with --daemon inside systemd).
+ExecStart=/usr/local/bin/undertow-node --config /etc/undertow-node/node.toml --foreground
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

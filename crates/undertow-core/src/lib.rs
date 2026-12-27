@@ -4,7 +4,10 @@ pub mod mux;
 pub mod topology;
 pub mod utils;
 
-pub use file_transfer::{FileProgress, ProgressCallback};
+pub use file_transfer::{
+    set_staging_suffix_override, staging_part_path_with, validate_staging_suffix, FileProgress,
+    ProgressCallback,
+};
 pub use flags::{collect_explicit_flags, normalize_cli_flags};
 pub use mux::{wait_closed, MetricsSnapshot, StreamMux, TunnelMetrics};
 pub use topology::{NodeRecord, Topology};

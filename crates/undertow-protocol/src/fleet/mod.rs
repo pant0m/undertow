@@ -4,11 +4,13 @@
 mod cert;
 mod codec;
 mod error;
+mod grant;
 mod snapshot;
 mod token;
 
 pub use cert::{NodeCertV1, NodeIdentityBundle};
 pub use error::FleetError;
+pub use grant::ListenerRestoreGrantV1;
 pub use snapshot::{FleetNodeRecord, FleetStateSnapshot};
 pub use token::{EnrollRequest, EnrollTokenV1, ServerRotationRecord};
 

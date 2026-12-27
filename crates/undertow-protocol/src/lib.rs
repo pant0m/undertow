@@ -25,8 +25,8 @@ pub const CONTROLLER_UUID: &str = "ctrl000000";
 pub const TEMP_UUID: &str = "init000000";
 pub const TEMP_ROUTE: &str = "";
 /// Handshake greeting strings exchanged in `HI` frames (inside encrypted transport).
-pub const HI_GREETING_ACTIVE: &str = "ut-v2-hello";
-pub const HI_GREETING_PASSIVE: &str = "ut-v2-ready";
+pub const HI_GREETING_ACTIVE: &str = "link-init";
+pub const HI_GREETING_PASSIVE: &str = "link-ack";
 /// Sentinel `FileStatReq::resume_offset` instructing the receiver to discard any `.undertow.part`
 /// staging file and start a fresh overwrite from byte `0` (used when prefix SHA-256 differs).
 pub const FILE_RESUME_FORCE_FRESH: u64 = u64::MAX;

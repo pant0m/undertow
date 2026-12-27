@@ -157,6 +157,34 @@ pub async fn run_offline(sub: &ServerSubcommand, args: &CliArgs) -> Result<()> {
             crate::operators::generate_operator_token_cli(&a.name, &a.role, &a.out)?;
             Ok(())
         }
+        ServerSubcommand::RestoreGrant(a) => {
+            let (root, _, _) = resolve_root_and_files(a.id_file.as_deref(), None, args)?;
+            let grant = undertow_protocol::fleet::ListenerRestoreGrantV1::issue(
+                &root,
+                &a.uuid,
+                &a.listen,
+                a.ttl_secs.max(1),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            let mut list = if a.out.exists() {
+                undertow_protocol::fleet::ListenerRestoreGrantV1::load_lines(&a.out)
+                    .map_err(|e| anyhow::anyhow!(e))?
+            } else {
+                Vec::new()
+            };
+            list.retain(|g| !g.same_subject(&grant));
+            list.push(grant.clone());
+            undertow_protocol::fleet::ListenerRestoreGrantV1::save_lines(&a.out, &list)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "[*] restore grant written to {} for uuid={} listen={} (TTL {}s)",
+                a.out.display(),
+                grant.uuid,
+                grant.listen_addr,
+                a.ttl_secs
+            );
+            Ok(())
+        }
         ServerSubcommand::Attach(_) => bail!("internal: attach routed to offline handler"),
     }
 }

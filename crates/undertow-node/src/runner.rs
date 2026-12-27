@@ -116,6 +116,10 @@ pub async fn build_node_config(
     };
 
     let mut upstream = upstream;
+    upstream.connect_endpoints = args.connect_endpoints.clone();
+    if let Some(ss) = args.staging_suffix.as_deref() {
+        undertow_core::set_staging_suffix_override(ss).map_err(anyhow::Error::msg)?;
+    }
     let mut downstream = downstream;
     let mut node_bundle = None;
     if args.node_bundle.is_some() || args.enroll_token_file.is_some() {

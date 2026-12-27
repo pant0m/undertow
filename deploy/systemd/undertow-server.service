@@ -1,0 +1,22 @@
+[Unit]
+Description=Undertow V3 Control Server (certificate-pinned teamserver)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=undertow
+Group=undertow
+# Config contains only file references (0600); no plaintext secrets on argv.
+ExecStart=/usr/local/bin/undertow-server --config /etc/undertow/server.toml --daemon
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/undertow
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

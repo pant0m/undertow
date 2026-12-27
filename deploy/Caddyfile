@@ -1,0 +1,27 @@
+# Undertow V3 Covert Redirector (Caddy 2)
+#
+# Automatic WebPKI HTTPS for cdn.example.com, forwarding only the covert WS path to the
+# internal teamserver; all other traffic reverse-proxied to the decoy origin.
+
+{
+	auto_https on
+}
+
+cdn.example.com {
+	encode zstd gzip
+
+	@covert path /api/v2/events
+	reverse_proxy @covert 127.0.0.1:18443 {
+		header_up Host {host}
+		header_up X-Forwarded-For {remote}
+		transport http {
+			read_timeout 3600s
+			write_timeout 3600s
+		}
+	}
+
+	reverse_proxy 127.0.0.1:8081 {
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

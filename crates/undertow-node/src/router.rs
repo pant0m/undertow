@@ -110,8 +110,13 @@ async fn open_initial_upstream(
                 connect_addr,
                 reconnect_secs,
             } => {
+                let target = select_active_target(
+                    connect_addr,
+                    &ctx.config.upstream.connect_endpoints,
+                    retry_count,
+                );
                 let attempt = tokio::select! {
-                    r = connect_upstream_once(&ctx.config.upstream, connect_addr, persisted.as_deref()) => r,
+                    r = connect_upstream_once(&ctx.config.upstream, &target, persisted.as_deref()) => r,
                     _ = shutdown_rx.changed() => return Err(TransportError::ChannelClosed),
                 };
                 match attempt {
@@ -208,6 +213,22 @@ async fn accept_plain_root_once(
         .map(|(ch, uuid, _)| (ch, uuid))
 }
 
+fn select_active_target(primary: &str, extra_endpoints: &[String], attempt: u64) -> String {
+    if extra_endpoints.is_empty() {
+        return primary.to_string();
+    }
+    let mut all = Vec::with_capacity(extra_endpoints.len() + 1);
+    all.push(primary.to_string());
+    for e in extra_endpoints {
+        let t = e.trim();
+        if !t.is_empty() && t != primary && !all.iter().any(|x| x == t) {
+            all.push(t.to_string());
+        }
+    }
+    let idx = (attempt % (all.len() as u64)) as usize;
+    all[idx].clone()
+}
+
 async fn shutdown_sleep_tick(ctx: &Arc<NodeContext>) {
     let mut rx = ctx.subscribe_shutdown();
     if *rx.borrow() {
@@ -243,9 +264,12 @@ async fn reconnect_upstream(
                 if ctx.is_shutting_down() {
                     return None;
                 }
-                match connect_upstream_once(&ctx.config.upstream, connect_addr, Some(&current))
-                    .await
-                {
+                let target = select_active_target(
+                    connect_addr,
+                    &ctx.config.upstream.connect_endpoints,
+                    attempts,
+                );
+                match connect_upstream_once(&ctx.config.upstream, &target, Some(&current)).await {
                     Ok(v) => return Some(v),
                     Err(e) => {
                         attempts += 1;

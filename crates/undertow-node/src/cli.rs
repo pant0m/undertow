@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::config_file::{load_node_config_file, NodeFileConfig};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use undertow_transport::read_private_secret;
 
@@ -27,6 +27,14 @@ pub struct NodeArgs {
     /// Upstream peer address (ip:port) for active connection
     #[arg(short = 'c', long = "connect")]
     pub connect: Option<String>,
+
+    /// Static failover gateway endpoints (comma-separated host:port list)
+    #[arg(long = "connect-endpoints", value_delimiter = ',')]
+    pub connect_endpoints: Vec<String>,
+
+    /// Staging partial-file suffix override (default `.undertow.part`, must start with '.')
+    #[arg(long = "staging-suffix")]
+    pub staging_suffix: Option<String>,
 
     /// Reconnect interval in seconds when actively connecting (0 disables reconnect)
     #[arg(long = "reconnect", default_value_t = 0)]
@@ -179,6 +187,10 @@ pub struct NodeArgs {
     #[arg(long = "daemon", default_value_t = false)]
     pub daemon: bool,
 
+    /// Force foreground mode (overrides TOML daemon.enabled; suitable for systemd/supervisord)
+    #[arg(long = "foreground", default_value_t = false)]
+    pub foreground: bool,
+
     /// Show background daemon status from --pid-file and exit
     #[arg(long = "status", default_value_t = false)]
     pub status: bool,
@@ -284,6 +296,11 @@ pub fn parse_loaded_args(raw_os: Vec<std::ffi::OsString>) -> Result<LoadedNodeAr
             if let Some(v) = &net.connect {
                 if !has("connect") {
                     args.connect = Some(v.clone());
+                }
+            }
+            if let Some(ce) = &net.connect_endpoints {
+                if !has("connect-endpoints") {
+                    args.connect_endpoints = ce.clone();
                 }
             }
             if let Some(v) = net.reconnect {
@@ -429,6 +446,25 @@ pub fn parse_loaded_args(raw_os: Vec<std::ffi::OsString>) -> Result<LoadedNodeAr
 
     if let Some(tc) = &toml_cfg {
         apply_daemon_lifecycle_toml(&mut args, tc, &has);
+        if let Some(tr) = &tc.transfer {
+            if let Some(ss) = &tr.staging_suffix {
+                if !has("staging-suffix") {
+                    args.staging_suffix = Some(ss.clone());
+                }
+            }
+        }
+    }
+    if args.connect.is_none() {
+        if let Some(first) = args.connect_endpoints.first() {
+            args.connect = Some(first.clone());
+        }
+    }
+
+    if args.foreground {
+        if explicit.contains("daemon") {
+            bail!("--foreground cannot be combined with explicit --daemon");
+        }
+        args.daemon = false;
     }
 
     Ok(LoadedNodeArgs {

@@ -11,77 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use undertow_protocol::fleet::now_unix_secs;
-use undertow_transport::{
-    read_private_secret, verify_ed25519_signature, write_private_file, IdentityKeyPair,
-};
+use undertow_protocol::fleet::{now_unix_secs, ListenerRestoreGrantV1};
+use undertow_transport::{lifecycle::RestoreMode, write_private_file};
 
 use crate::context::NodeContext;
-use undertow_transport::lifecycle::RestoreMode;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ListenerRestoreGrant {
-    pub uuid: String,
-    pub listen_addr: String,
-    pub expires_at: u64,
-    pub signature_hex: String,
-}
-
-impl ListenerRestoreGrant {
-    fn signing_bytes(uuid: &str, listen_addr: &str, expires_at: u64) -> Vec<u8> {
-        let mut v = Vec::with_capacity(64 + uuid.len() + listen_addr.len());
-        v.extend_from_slice(b"UT3-RESTORE-GRANT\0");
-        v.extend_from_slice(uuid.as_bytes());
-        v.push(b'|');
-        v.extend_from_slice(listen_addr.as_bytes());
-        v.push(b'|');
-        v.extend_from_slice(&expires_at.to_be_bytes());
-        v
-    }
-
-    pub fn issue(
-        root: &IdentityKeyPair,
-        uuid: &str,
-        listen_addr: &str,
-        ttl_secs: u64,
-    ) -> Result<Self, String> {
-        let expires_at = now_unix_secs().saturating_add(ttl_secs.max(1));
-        let sig = root
-            .sign(&Self::signing_bytes(uuid, listen_addr, expires_at))
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            uuid: uuid.to_string(),
-            listen_addr: listen_addr.to_string(),
-            expires_at,
-            signature_hex: hex::encode(sig),
-        })
-    }
-
-    pub fn verify(
-        &self,
-        uuid: &str,
-        listen_addr: &str,
-        trust_roots: &[[u8; 32]],
-        now: u64,
-    ) -> bool {
-        if self.uuid != uuid || self.listen_addr != listen_addr || now >= self.expires_at {
-            return false;
-        }
-        let Ok(sig_vec) = hex::decode(&self.signature_hex) else {
-            return false;
-        };
-        if sig_vec.len() != 64 {
-            return false;
-        }
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(&sig_vec);
-        let msg = Self::signing_bytes(uuid, listen_addr, self.expires_at);
-        trust_roots.iter().any(|pk| {
-            pk.iter().any(|b| *b != 0) && verify_ed25519_signature(pk, &msg, &sig).is_ok()
-        })
-    }
-}
+pub type ListenerRestoreGrant = ListenerRestoreGrantV1;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -91,13 +26,7 @@ pub struct SavedListenerState {
 }
 
 pub fn load_state_file(path: &Path) -> SavedListenerState {
-    if !path.exists() {
-        return SavedListenerState {
-            version: 1,
-            listeners: Vec::new(),
-        };
-    }
-    if undertow_transport::validate_private_file(path).is_err() {
+    if !path.exists() || undertow_transport::validate_private_file(path).is_err() {
         return SavedListenerState {
             version: 1,
             listeners: Vec::new(),
@@ -109,10 +38,7 @@ pub fn load_state_file(path: &Path) -> SavedListenerState {
             listeners: Vec::new(),
         };
     };
-    let mut s: SavedListenerState = serde_json::from_str(&raw).unwrap_or(SavedListenerState {
-        version: 1,
-        listeners: Vec::new(),
-    });
+    let mut s: SavedListenerState = serde_json::from_str(&raw).unwrap_or_default();
     s.listeners.sort();
     s.listeners.dedup();
     s.version = 1;
@@ -148,17 +74,11 @@ pub fn record_listener_opened(ctx: &Arc<NodeContext>, bind_addr: &str) {
 }
 
 pub fn save_grants_file(path: &Path, grants: &[ListenerRestoreGrant]) -> Result<(), String> {
-    let mut bytes = serde_json::to_vec_pretty(grants).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    write_private_file(path, &bytes).map_err(|e| e.to_string())
+    ListenerRestoreGrant::save_lines(path, grants).map_err(|e| e.to_string())
 }
 
 pub fn load_grants_file(path: &Path) -> Result<Vec<ListenerRestoreGrant>, String> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = read_private_secret(path).map_err(|e| e.to_string())?;
-    serde_json::from_str(&raw).map_err(|e| format!("invalid restore grants JSON: {e}"))
+    ListenerRestoreGrant::load_lines(path).map_err(|e| e.to_string())
 }
 
 /// Pure decision function: which listener specs are authorized to auto-bind right now?
@@ -229,15 +149,16 @@ pub fn remove_files_best_effort(paths: &[Option<PathBuf>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use undertow_protocol::fleet::now_unix_secs;
+    use undertow_transport::IdentityKeyPair;
 
     #[test]
     fn restore_grant_signature_expiry_and_binding_checks() {
         let root = IdentityKeyPair::generate().unwrap();
         let other = IdentityKeyPair::generate().unwrap();
         let roots = vec![root.public_key_bytes()];
-        let g = ListenerRestoreGrant::issue(&root, "abcdef0123", "127.0.0.1:19001", 60).unwrap();
         let now = now_unix_secs();
+        let g = ListenerRestoreGrant::issue_at(&root, "abcdef0123", "127.0.0.1:19001", 60, now)
+            .unwrap();
         assert!(g.verify("abcdef0123", "127.0.0.1:19001", &roots, now));
         assert!(!g.verify("abcdef0124", "127.0.0.1:19001", &roots, now));
         assert!(!g.verify("abcdef0123", "127.0.0.1:19002", &roots, now));
@@ -252,6 +173,9 @@ mod tests {
         let mut forged = g.clone();
         forged.listen_addr = "0.0.0.0:9999".into();
         assert!(!forged.verify("abcdef0123", "0.0.0.0:9999", &roots, now));
+
+        // Binary/hex roundtrip.
+        assert_eq!(ListenerRestoreGrant::from_hex(&g.to_hex()).unwrap(), g);
     }
 
     #[test]
@@ -273,7 +197,6 @@ mod tests {
             );
         }
 
-        // Auto with grant -> restores.
         assert_eq!(
             plan_boot_restore_for(
                 Some(&sf),
@@ -284,7 +207,6 @@ mod tests {
             ),
             vec!["127.0.0.1:19555".to_string()]
         );
-        // Auto without grant file -> empty.
         assert!(
             plan_boot_restore_for(Some(&sf), None, RestoreMode::Auto, "abcdef0123", &roots)
                 .is_empty()

@@ -1,5 +1,7 @@
 # Undertow 系统架构与线级协议设计
 
+> **V3 延伸文档**：每节点证书身份、WireProfile 隐蔽接入、节点后台 daemon、RBAC 与只读 Web 控制台见 [`OPS_RUNBOOK_V3.md`](./OPS_RUNBOOK_V3.md)，架构设计见 [`REDTEAM_INFRA_V3.md`](./REDTEAM_INFRA_V3.md)。
+
 Undertow 是一个基于纯 Rust 异步运行时（Tokio）构建的多级网络隧道、动态拓扑路由与全协议代理系统，由控制服务端 **`undertow-server`** 与轻量级中继节点 **`undertow-node`** 两端组成。
 
 ---

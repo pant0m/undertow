@@ -33,6 +33,7 @@ pub struct NodeNetworkSection {
     pub tls_pin_sha256: Option<String>,
     pub rehost: Option<String>,
     pub report: Option<String>,
+    pub connect_endpoints: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -89,6 +90,12 @@ pub struct NodeLifecycleSection {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct NodeTransferSection {
+    pub staging_suffix: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeFileConfig {
     pub version: u32,
     pub security: Option<NodeSecuritySection>,
@@ -99,6 +106,7 @@ pub struct NodeFileConfig {
     pub profile: Option<undertow_transport::profile::WireProfile>,
     pub daemon: Option<NodeDaemonSection>,
     pub lifecycle: Option<NodeLifecycleSection>,
+    pub transfer: Option<NodeTransferSection>,
 }
 
 pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
@@ -147,7 +155,20 @@ pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
         p.validate()
             .map_err(|e| anyhow::anyhow!("invalid profile in node config: {e}"))?;
     }
+    if let Some(tr) = &cfg.transfer {
+        if let Some(ss) = &tr.staging_suffix {
+            undertow_core::validate_staging_suffix(ss).map_err(|e| anyhow::anyhow!(e))?;
+        }
+    }
     if let Some(net) = &cfg.network {
+        if let Some(ce) = &net.connect_endpoints {
+            if ce
+                .iter()
+                .any(|e| e.trim().is_empty() || e.chars().any(char::is_whitespace))
+            {
+                bail!("network.connect_endpoints entries must be non-empty host:port strings");
+            }
+        }
         for mode in [&net.up, &net.down].into_iter().flatten() {
             if !matches!(
                 mode.to_ascii_lowercase().as_str(),

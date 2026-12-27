@@ -50,6 +50,12 @@ pub struct NetworkSection {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TransferSection {
+    pub staging_suffix: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditSection {
     pub path: Option<PathBuf>,
 }
@@ -78,6 +84,7 @@ pub struct ServerFileConfig {
     pub audit: Option<AuditSection>,
     pub fleet: Option<FleetSection>,
     pub profile: Option<undertow_transport::profile::WireProfile>,
+    pub transfer: Option<TransferSection>,
 }
 
 pub fn load_server_config_file(path: &Path) -> anyhow::Result<ServerFileConfig> {
@@ -87,6 +94,11 @@ pub fn load_server_config_file(path: &Path) -> anyhow::Result<ServerFileConfig> 
     let raw = std::fs::read_to_string(path)?;
     let cfg: ServerFileConfig = toml::from_str(&raw)
         .with_context(|| format!("invalid TOML in --config {}", path.display()))?;
+    if let Some(tr) = &cfg.transfer {
+        if let Some(ss) = &tr.staging_suffix {
+            undertow_core::validate_staging_suffix(ss).map_err(anyhow::Error::msg)?;
+        }
+    }
     if cfg.version != 1 && cfg.version != 2 {
         bail!(
             "unsupported config version {} in {} (expected 1 or 2)",
@@ -250,6 +262,13 @@ impl ServerFileConfig {
             }
         }
 
+        if let Some(tr) = &self.transfer {
+            if let Some(ss) = &tr.staging_suffix {
+                if !has("staging-suffix") {
+                    args.staging_suffix = Some(ss.clone());
+                }
+            }
+        }
         if let Some(audit) = &self.audit {
             if let Some(p) = &audit.path {
                 if !has("audit-log") {

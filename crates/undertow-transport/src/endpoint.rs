@@ -156,6 +156,8 @@ pub struct EndpointConfig {
     pub restore_listeners: crate::lifecycle::RestoreMode,
     /// Optional JSON file containing server-signed `ListenerRestoreGrant` entries.
     pub restore_grants_file: Option<PathBuf>,
+    /// Optional static failover gateway list for active node connections (round-robin on retry).
+    pub connect_endpoints: Vec<String>,
 }
 
 impl std::fmt::Debug for EndpointConfig {
@@ -198,6 +200,7 @@ impl Default for EndpointConfig {
             state_file: None,
             restore_listeners: crate::lifecycle::RestoreMode::default(),
             restore_grants_file: None,
+            connect_endpoints: Vec::new(),
         }
     }
 }

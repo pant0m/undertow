@@ -358,3 +358,31 @@ ttl_secs = 0                             # >0 到期自动停止/清理
 5. **主备同步**：接受“单活 + 签名快照冷备”（推荐），还是要求热备共享状态（接受同根密钥风险）？
 6. **TLS 指纹**：接受“redirector/CDN 终止 TLS（推荐）+ Rust 直连为次优”，还是投入做 Rust 侧 TLS 指纹模拟？
 7. **实施顺序**：按 P1→P5 顺序，还是先做 P2/P3（隐蔽通道 + daemon）再回头补身份体系？
+
+---
+
+## 15. 实施完成状态（按推荐决策全部落地）
+
+用户已确认 7 项推荐决策并指示开工，P1～P5 全部实现并测试通过（分支 `feat/redteam-infra-v3`）：
+
+| 阶段 | 决策项 | 落地状态与位置 | 关键测试 |
+| :--- | :--- | :--- | :--- |
+| P1 | 1. 每节点证书 + 短 TTL 续期 | ✅ `undertow-protocol/src/fleet/*`、`undertow-transport/src/cert_hs.rs`、`undertow-server/src/fleet.rs`、`app/fleet_api.rs`、`node/src/fleet.rs` | `transport/tests/cert_auth.rs`、`server/tests/fleet_identity.rs`、`fleet_cli_e2e.rs` |
+| P1/P2 | 2. Legacy PSK 仅显式迁移开关、禁回退明文 | ✅ `--require-cert` 服务端严格拒绝 PSK；节点 bundle 模式默认禁 PSK（`--allow-legacy-psk` 显式开启）；隐蔽 WS 永不回退 TCP；`0x01` 信封改每跳 `link_key` + 每节点 `envelope_key`（`envelope.rs`） | `stolen_node_cert_cannot_impersonate_sibling_or_join_via_psk`、混合迁移回归 |
+| P4 | 3. 管理面默认 UDS + Web 只读 | ✅ UDS `0600` 默认 `uds-owner`；`operators.rs` 哈希 token + viewer/operator/admin RBAC；`web_console.rs` 严格只读（非读请求 405）、严格 CSP/Host/Origin/Sec-Fetch-Site 防护 | `server/tests/operator_web_security.rs` |
+| P3 | 4. `restore_listeners` 默认 `off` | ✅ `off` / `saved`（只存模板）/ `auto`（须 `ListenerRestoreGrantV1` 签名 TTL 授权），CLI `restore-grant` | `node_daemon.rs`、`lifecycle_state` 单测 |
+| P1 | 5. 主活 + 签名快照冷备 | ✅ `FleetStateSnapshot` 根签名 + 单调 `revision` 防回滚 + 吊销并集合并；`--fleet-read-only` 拒绝本地签发 | `cold_standby_snapshot_revocation_serial_and_readonly_enforcement` |
+| P2 | 6. redirector/CDN 终止 TLS，WebPKI 校验 | ✅ `deploy/nginx-redirector.conf`、`deploy/Caddyfile`；`tls.rs` `build_client_tls_config_webpki` + 严格 SNI `wrap_tls_client_strict`；`--tls-webpki` | `webpki_tls_rejects_self_signed_and_scans_get_decoy_or_close` |
+| 全部 | 7. P1 → P5 顺序 | ✅ P1～P5 依次提交，阶段回归全绿后进入下一阶段 | 见下 |
+
+### 全协议覆盖情况
+- **库内全栈测试**：`fleet_identity.rs`（raw→ws、wss→http、http→quic、quic→raw 异构 3 级链 + 末端 SOCKS5）；`hardening_v5.rs`（`raw`、`raw+TLS`、`ws`、`wss`、`http`、`http+TLS`、`quic` 7 种线级组合在**纯证书模式**下逐一验证 Shell、Forward、SOCKS5、文件上传/下载 SHA-256）；`covert_fleet.rs`（Cookie / Bearer / Subprotocol 三种鉴权头 + WSS + Padding 多级隧道 + SOCKS5）。
+- **真实 OS 进程矩阵**：
+  - `scripts/e2e_full_matrix.py`（原有 7 大真实进程场景，7 种线级与 TLS 组合、SOCKS5/HTTP 代理、端口复用回退、GBK 双转码、5 层双分支异构级联恢复、16 流反向压测、QUIC→WSS→RAW 零信任沙箱与审计）；
+  - `scripts/e2e_v3_matrix.py`（新增 3 大 V3 真实进程场景：证书离线签发 + WS 在线 token 注册 + 文件 SHA-256 + 吊销；隐蔽 profile 诱饵站探针对比 + 节点 `--daemon` 完整生命周期与防重复；`--connect-endpoints` 多网关跳过死服与伪服容灾）。
+
+### 超出原方案补强项（实施中发现并修复）
+- **在线注册信道加密**：采用临时 X25519 DH + 服务端根签名握手加密注册请求，token 和节点密钥持有证明不以明文上线；服务端响应加密返回 bundle。
+- **信封密钥混合拓扑精确对称**：`0x01` 信封按 `HI`/`TEMP_UUID` 用本跳 `link_key`，控制器与注册节点之间用每节点随机 `envelope_key`（中继不可读，持某节点密钥无法解密兄弟节点引导载荷），legacy 链路保持原 PSK key。
+- **多实例同目录隔离**：默认 fleet 状态文件名派生为 `<根id文件名stem>.fleet_state.json`，避免同目录多个服务端实例互相覆盖状态文件。
+- **PID 防误杀与 staging 权限**：`--stop` 通过 `/proc/<pid>/cmdline` 或 `/bin/ps` 校验目标确为 `--daemon-child` 才发信号；文件暂存强制 `0600` 且支持自定义中性后缀。
