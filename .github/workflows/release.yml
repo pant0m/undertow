@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-client-musl:
+    name: Build Static Linux Release (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    container: rust:1.94-alpine
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native musl build tools & python3
+        run: apk add --no-cache musl-dev gcc python3 bash tar
+      - uses: Swatinem/rust-cache@v2
+      - name: Build fully static non-PIE undertow-node & undertow-server
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static -C relocation-model=static"
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }} -p undertow-node -p undertow-server
+      - name: Package single-file client and server archives
+        run: |
+          mkdir -p dist/release
+          python3 scripts/package_client.py \
+            --binary "target/${{ matrix.target }}/release/undertow-node" \
+            --target "${{ matrix.target }}" \
+            --format tar.gz \
+            --expect-static \
+            --out-dir dist/release
+          tar -czf "dist/release/undertow-server-${{ matrix.target }}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" undertow-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/release/*
+          if-no-files-found: error
+
+  build-native:
+    name: Build Native Release (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            fmt: tar.gz
+            ext: ''
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            fmt: tar.gz
+            ext: ''
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            fmt: zip
+            ext: '.exe'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build release binaries
+        run: cargo build --locked --release --target ${{ matrix.target }} -p undertow-node -p undertow-server
+      - name: Package single-file client and server archives
+        shell: bash
+        run: |
+          mkdir -p dist/release
+          PY="$(command -v python3 || command -v python)"
+          "$PY" scripts/package_client.py \
+            --binary "target/${{ matrix.target }}/release/undertow-node${{ matrix.ext }}" \
+            --target "${{ matrix.target }}" \
+            --format "${{ matrix.fmt }}" \
+            --out-dir dist/release
+          if [ "${{ matrix.fmt }}" = "zip" ]; then
+            "$PY" -c "import zipfile; z=zipfile.ZipFile('dist/release/undertow-server-${{ matrix.target }}.zip','w',zipfile.ZIP_DEFLATED); z.write('target/${{ matrix.target }}/release/undertow-server.exe','undertow-server.exe'); z.close()"
+          else
+            tar -czf "dist/release/undertow-server-${{ matrix.target }}.tar.gz" \
+              -C "target/${{ matrix.target }}/release" undertow-server
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/release/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release & SHA256SUMS
+    needs: [build-client-musl, build-native]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/all
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist/all
+        run: |
+          sha256sum undertow-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/all/undertow-*
+            dist/all/SHA256SUMS.txt
