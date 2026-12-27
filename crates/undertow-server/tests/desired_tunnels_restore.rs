@@ -203,7 +203,10 @@ async fn server_restart_auto_restores_socks_forward_backward_with_encrypted_cred
         .find(|v| v.kind == DesiredTunnelKind::Socks)
         .unwrap();
     assert!(socks_rule.has_auth);
-    let updated = ctrl2.set_tunnel_auto_restore(&socks_rule.id, false).unwrap();
+    let updated = ctrl2
+        .set_tunnel_auto_restore(&socks_rule.id, false)
+        .unwrap()
+        .unwrap();
     assert!(!updated.auto_restore);
 
     ctrl2.revoke_node(&node_uuid).await.unwrap();
