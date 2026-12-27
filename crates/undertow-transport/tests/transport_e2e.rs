@@ -532,3 +532,146 @@ async fn real_pem_tls_certificate_loading_and_sha256_pinning() {
     t2.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn asymmetric_tls_cdn_proxy_ws_and_wss_interoperate() {
+    use undertow_transport::tls::{
+        build_client_tls_config, build_server_tls_config, wrap_tls_client, wrap_tls_server,
+    };
+
+    // Case 1 (Aliyun DCDN HTTP edge -> HTTPS origin):
+    // Client speaks plain WS (`tls_enable = false`), CDN proxy re-encrypts TLS to WSS origin (`tls_enable = true`).
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap().to_string();
+
+    let origin_cfg = EndpointConfig {
+        wire_mode: WireMode::Ws,
+        tls_enable: true,
+        domain: "edge.example.com".into(),
+        ws_path: Some("/api/v1/stream".into()),
+        secret: "".into(),
+        ..Default::default()
+    };
+    let origin_task = tokio::spawn(async move {
+        let (tcp, _) = origin_listener.accept().await.unwrap();
+        let (mut r, tx, _w) = origin_cfg.accept(tcp, CONTROLLER_UUID, None).await.unwrap();
+        match r.read_frame().await.unwrap() {
+            InboundFrame::Local { message, .. } => {
+                assert_eq!(message, Message::Heartbeat { ping: 777 });
+            }
+            _ => panic!("expected local heartbeat from ws->wss CDN client"),
+        }
+        tx.send_message(
+            Header::new(CONTROLLER_UUID, "1122334455", msg_type::HEARTBEAT_ACK, "").unwrap(),
+            &Message::HeartbeatAck { pong: 777 },
+        )
+        .await
+        .unwrap();
+    });
+
+    let cdn_task = tokio::spawn(async move {
+        let (mut client_plain, _) = cdn_listener.accept().await.unwrap();
+        let upstream_tcp = TcpStream::connect(origin_addr).await.unwrap();
+        let tls_cfg = build_client_tls_config(None, &[b"http/1.1"]).unwrap();
+        let mut upstream_tls = wrap_tls_client(upstream_tcp, tls_cfg, "edge.example.com")
+            .await
+            .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client_plain, &mut upstream_tls).await;
+    });
+
+    let cli_ws = EndpointConfig {
+        wire_mode: WireMode::Ws,
+        tls_enable: false,
+        domain: "edge.example.com".into(),
+        ws_path: Some("/api/v1/stream".into()),
+        secret: "".into(),
+        ..Default::default()
+    };
+    let (mut cr, ctx, _cw) = cli_ws.connect(&cdn_addr, "1122334455", None).await.unwrap();
+    ctx.send_message(
+        Header::new("1122334455", CONTROLLER_UUID, msg_type::HEARTBEAT, "").unwrap(),
+        &Message::Heartbeat { ping: 777 },
+    )
+    .await
+    .unwrap();
+    match cr.read_frame().await.unwrap() {
+        InboundFrame::Local { message, .. } => {
+            assert_eq!(message, Message::HeartbeatAck { pong: 777 });
+        }
+        _ => panic!("expected heartbeat ack through ws->wss CDN"),
+    }
+    origin_task.await.unwrap();
+    cdn_task.abort();
+
+    // Case 2 (Nginx / Cloudflare Flexible HTTPS edge -> plain WS origin):
+    // Client speaks WSS (`tls_enable = true`), proxy terminates TLS to plain WS origin (`tls_enable = false`).
+    let origin2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin2_addr = origin2_listener.local_addr().unwrap();
+    let proxy2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy2_addr = proxy2_listener.local_addr().unwrap().to_string();
+
+    let origin2_cfg = EndpointConfig {
+        wire_mode: WireMode::Ws,
+        tls_enable: false,
+        domain: "edge.example.com".into(),
+        ws_path: Some("/api/v1/stream".into()),
+        secret: "".into(),
+        ..Default::default()
+    };
+    let origin2_task = tokio::spawn(async move {
+        let (tcp, _) = origin2_listener.accept().await.unwrap();
+        let (mut r, tx, _w) = origin2_cfg
+            .accept(tcp, CONTROLLER_UUID, None)
+            .await
+            .unwrap();
+        match r.read_frame().await.unwrap() {
+            InboundFrame::Local { message, .. } => {
+                assert_eq!(message, Message::Heartbeat { ping: 888 });
+            }
+            _ => panic!("expected local heartbeat from wss->ws proxy client"),
+        }
+        tx.send_message(
+            Header::new(CONTROLLER_UUID, "6677889900", msg_type::HEARTBEAT_ACK, "").unwrap(),
+            &Message::HeartbeatAck { pong: 888 },
+        )
+        .await
+        .unwrap();
+    });
+
+    let proxy2_task = tokio::spawn(async move {
+        let (client_tcp, _) = proxy2_listener.accept().await.unwrap();
+        let srv_tls = build_server_tls_config("edge.example.com", None, None, &[b"http/1.1"]).unwrap();
+        let mut client_tls = wrap_tls_server(client_tcp, srv_tls).await.unwrap();
+        let mut upstream_plain = TcpStream::connect(origin2_addr).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client_tls, &mut upstream_plain).await;
+    });
+
+    let cli_wss = EndpointConfig {
+        wire_mode: WireMode::Ws,
+        tls_enable: true,
+        domain: "edge.example.com".into(),
+        ws_path: Some("/api/v1/stream".into()),
+        secret: "".into(),
+        ..Default::default()
+    };
+    let (mut cr2, ctx2, _cw2) = cli_wss
+        .connect(&proxy2_addr, "6677889900", None)
+        .await
+        .unwrap();
+    ctx2.send_message(
+        Header::new("6677889900", CONTROLLER_UUID, msg_type::HEARTBEAT, "").unwrap(),
+        &Message::Heartbeat { ping: 888 },
+    )
+    .await
+    .unwrap();
+    match cr2.read_frame().await.unwrap() {
+        InboundFrame::Local { message, .. } => {
+            assert_eq!(message, Message::HeartbeatAck { pong: 888 });
+        }
+        _ => panic!("expected heartbeat ack through wss->ws reverse proxy"),
+    }
+    origin2_task.await.unwrap();
+    proxy2_task.abort();
+}

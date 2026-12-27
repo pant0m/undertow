@@ -551,21 +551,17 @@ impl EndpointConfig {
         FrameSender,
         JoinHandle<Result<(), TransportError>>,
     ) {
-        let encrypt_hop = !self.outer_has_tls();
+        // Always seal hop frames on non-QUIC links (even when outer TLS is enabled) so:
+        // 1) Asymmetric TLS across CDNs and reverse proxies (e.g. client `ws` -> Aliyun DCDN ->
+        //    origin `wss`, or client `wss` -> Nginx/Cloudflare -> origin `ws`) always uses
+        //    identical hop framing on both sides; and
+        // 2) TLS-terminating CDNs/proxies cannot inspect frame headers, node UUIDs, or routes.
         let envelope_keys = self.envelope_resolver_for(&outcome);
         let security = ChannelSecurity {
             bootstrap_secret: self.secret.clone(),
             keyring: self.e2e_keyring.clone(),
-            hop_sealer: if encrypt_hop {
-                Some(outcome.sealer)
-            } else {
-                None
-            },
-            hop_opener: if encrypt_hop {
-                Some(outcome.opener)
-            } else {
-                None
-            },
+            hop_sealer: Some(outcome.sealer),
+            hop_opener: Some(outcome.opener),
             peer_identity_pub: outcome.peer_identity_pub,
             peer_cert: outcome.peer_cert.clone(),
             envelope_keys,
