@@ -17,11 +17,15 @@ pub mod secrets;
 pub mod security;
 pub(crate) mod services;
 
+pub use app::fleet_api::{FleetSummary, SnapshotPreview};
+pub use app::security::RevokeReport;
 pub use app::Controller;
+pub use audit::{AuditEntry, AuditHealth};
 pub use config::{
     BackwardServiceInfo, ControllerConfig, ControllerEvent, ControllerMode, ForwardServiceInfo,
     NodeStatusReport, SocksServiceInfo,
 };
+pub use security::StoreDurability;
 pub use services::desired_tunnels::{DesiredTunnelKind, DesiredTunnelView, TunnelRestoreStatus};
 pub use services::session::{InteractiveSessionHandle, SessionEvent, SessionKind};
 

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+use serde::Serialize;
 use undertow_protocol::E2eKeyring;
 use undertow_transport::RevocationView;
 use undertow_transport::{
@@ -16,6 +17,15 @@ use crate::revocation::{
 pub const MAX_CHILDREN_PER_NODE: usize = 1024;
 
 pub type PreparedE2eSession = (Arc<E2eSessionCipher>, [u8; 32], Vec<u8>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreDurability {
+    Saved,
+    Failed,
+    NotConfigured,
+    NotApplicable,
+}
 
 /// Central zero-trust identity, TOFU public-key binding, E2E keyring, and node revocation authority.
 pub struct NodeSecurityRegistry {
@@ -175,21 +185,60 @@ impl NodeSecurityRegistry {
     /// and atomically persists the revocation record when `--revocation-file` is configured.
     /// If persistence fails, returns `Err` so callers never report durable success.
     pub fn revoke_node(&self, node_uuid: &str) -> anyhow::Result<String> {
+        let (label, durability, err_msg, _) = self.revoke_node_detailed(node_uuid, None, None);
+        if durability == StoreDurability::Failed {
+            anyhow::bail!("{}", err_msg.unwrap_or_else(|| "revocation persistence failed".into()));
+        }
+        Ok(label)
+    }
+
+    /// Blocks `node_uuid` (plus optional fleet pubkey & cert serial) in memory FIRST and then
+    /// attempts a single atomic persistence write, returning `(label, durability, err_msg, had_key)`
+    /// without short-circuiting so callers can continue disconnect/cleanup/audit honestly.
+    pub fn revoke_node_detailed(
+        &self,
+        node_uuid: &str,
+        extra_serial: Option<u64>,
+        extra_pk: Option<[u8; ED25519_PUBLIC_KEY_LEN]>,
+    ) -> (String, StoreDurability, Option<String>, bool) {
         let _guard = self.persist_mu.lock().unwrap();
         self.revoked_uuids
             .write()
             .unwrap()
             .insert(node_uuid.to_string());
         self.e2e_keyring.remove(node_uuid);
-        let pk_opt = self.node_pubkeys.read().unwrap().get(node_uuid).copied();
+        let pk_opt = self
+            .node_pubkeys
+            .read()
+            .unwrap()
+            .get(node_uuid)
+            .copied()
+            .or(extra_pk);
+        let had_key = pk_opt.is_some();
         let label = if let Some(pk) = pk_opt {
             self.revoked_pubkeys.write().unwrap().insert(pk);
             format!("{node_uuid}:{}", hex::encode(pk))
         } else {
             node_uuid.to_string()
         };
-        self.persist_revocations_locked()?;
-        Ok(label)
+        if let Some(serial) = extra_serial {
+            self.revoked_serials.write().unwrap().insert(serial);
+        }
+        if self.revocation_file.is_none() {
+            return (label, StoreDurability::NotConfigured, None, had_key);
+        }
+        match self.persist_revocations_locked() {
+            Ok(()) => (label, StoreDurability::Saved, None, had_key),
+            Err(e) => (label, StoreDurability::Failed, Some(e.to_string()), had_key),
+        }
+    }
+
+    pub fn revocation_counts(&self) -> (usize, usize, usize) {
+        (
+            self.revoked_uuids.read().unwrap().len(),
+            self.revoked_pubkeys.read().unwrap().len(),
+            self.revoked_serials.read().unwrap().len(),
+        )
     }
 
     pub fn revoke_pubkey_bytes(&self, pubkey: [u8; ED25519_PUBLIC_KEY_LEN]) -> anyhow::Result<()> {

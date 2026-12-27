@@ -74,11 +74,21 @@ struct HashEntry {
     hash: [u8; 32],
 }
 
+struct LoadedOperators {
+    entries: Vec<HashEntry>,
+    mtime: Option<SystemTime>,
+    len: u64,
+    content_hash: [u8; 32],
+}
 struct OperatorsInner {
     entries: Vec<HashEntry>,
     path: Option<PathBuf>,
     mtime: Option<SystemTime>,
     len: u64,
+    content_hash: [u8; 32],
+    revision: u64,
+    healthy: bool,
+    last_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -92,28 +102,37 @@ impl OperatorRegistry {
     }
 
     pub fn from_file(path: &Path) -> anyhow::Result<Self> {
-        let (entries, mtime, len) = load_entries_from_file(path)?;
+        let loaded = load_entries_from_file(path)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(OperatorsInner {
-                entries,
+                entries: loaded.entries,
                 path: Some(path.to_path_buf()),
-                mtime,
-                len,
+                mtime: loaded.mtime,
+                len: loaded.len,
+                content_hash: loaded.content_hash,
+                revision: 1,
+                healthy: true,
+                last_error: None,
             })),
         })
     }
 
     pub fn from_entries(pairs: &[(String, OperatorRole, String)]) -> anyhow::Result<Self> {
         let mut entries = Vec::new();
+        let mut seen_hashes = std::collections::HashSet::new();
         for (name, role, token) in pairs {
             validate_name(name)?;
             if token.trim().is_empty() {
                 anyhow::bail!("operator {name} token must be non-empty");
             }
+            let digest = hash_bytes(token.as_bytes());
+            if !seen_hashes.insert(digest) {
+                anyhow::bail!("duplicate operator token digest detected for {name}");
+            }
             entries.push(HashEntry {
                 name: name.clone(),
                 role: *role,
-                hash: hash_bytes(token.as_bytes()),
+                hash: digest,
             });
         }
         Ok(Self {
@@ -122,45 +141,88 @@ impl OperatorRegistry {
                 path: None,
                 mtime: None,
                 len: 0,
+                content_hash: [0u8; 32],
+                revision: 1,
+                healthy: true,
+                last_error: None,
             })),
         })
     }
 
-    fn refresh_if_changed(&self) {
+    /// Checks file permissions + content SHA-256 on every call so same-length replacements,
+    /// permission widening (`0644`), corruption, or deletion immediately mark the registry
+    /// unhealthy (fail-closed) and bump `revision` on any valid change.
+    pub fn refresh_if_changed(&self) {
         let mut guard = self.inner.lock().unwrap();
         let Some(path) = guard.path.clone() else {
             return;
         };
-        let Ok(meta) = std::fs::metadata(&path) else {
-            return;
-        };
-        let Ok(mt) = meta.modified() else {
-            return;
-        };
-        let len = meta.len();
-        if guard.mtime.as_ref() == Some(&mt) && guard.len == len {
-            return;
-        }
-        if let Ok((entries, mtime, new_len)) = load_entries_from_file(&path) {
-            guard.entries = entries;
-            guard.mtime = mtime;
-            guard.len = new_len;
+        match load_entries_from_file(&path) {
+            Ok(loaded) => {
+                let changed = loaded.content_hash != guard.content_hash || !guard.healthy;
+                guard.entries = loaded.entries;
+                guard.mtime = loaded.mtime;
+                guard.len = loaded.len;
+                guard.content_hash = loaded.content_hash;
+                guard.healthy = true;
+                guard.last_error = None;
+                if changed {
+                    guard.revision = guard.revision.saturating_add(1);
+                }
+            }
+            Err(e) => {
+                guard.healthy = false;
+                guard.last_error = Some(e.to_string());
+                guard.revision = guard.revision.saturating_add(1);
+            }
         }
     }
 
+    pub fn state_snapshot(&self) -> (u64, bool, Option<String>) {
+        self.refresh_if_changed();
+        let g = self.inner.lock().unwrap();
+        (g.revision, g.healthy, g.last_error.clone())
+    }
+
+    pub fn verify_session_actor(
+        &self,
+        name: &str,
+        expected_role: OperatorRole,
+        expected_rev: u64,
+    ) -> bool {
+        self.refresh_if_changed();
+        let g = self.inner.lock().unwrap();
+        if !g.healthy || g.revision != expected_rev {
+            return false;
+        }
+        g.entries
+            .iter()
+            .any(|e| e.name == name && e.role == expected_role)
+    }
+
     pub fn authenticate(&self, token: &str) -> Option<OperatorIdentity> {
+        self.authenticate_with_revision(token).map(|(id, _)| id)
+    }
+
+    pub fn authenticate_with_revision(&self, token: &str) -> Option<(OperatorIdentity, u64)> {
         if token.is_empty() {
             return None;
         }
         self.refresh_if_changed();
         let digest = hash_bytes(token.as_bytes());
         let guard = self.inner.lock().unwrap();
+        if !guard.healthy {
+            return None;
+        }
         for e in &guard.entries {
             if constant_time_eq(&e.hash, &digest) {
-                return Some(OperatorIdentity {
-                    name: e.name.clone(),
-                    role: e.role,
-                });
+                return Some((
+                    OperatorIdentity {
+                        name: e.name.clone(),
+                        role: e.role,
+                    },
+                    guard.revision,
+                ));
             }
         }
         None
@@ -195,9 +257,7 @@ fn validate_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn load_entries_from_file(
-    path: &Path,
-) -> anyhow::Result<(Vec<HashEntry>, Option<SystemTime>, u64)> {
+fn load_entries_from_file(path: &Path) -> anyhow::Result<LoadedOperators> {
     undertow_transport::validate_private_file(path)?;
     let meta = std::fs::metadata(path)?;
     if meta.len() > 1024 * 1024 {
@@ -206,6 +266,7 @@ fn load_entries_from_file(
     let mtime = meta.modified().ok();
     let len = meta.len();
     let raw = std::fs::read_to_string(path)?;
+    let content_hash = hash_bytes(raw.as_bytes());
     let doc: OperatorsToml = toml::from_str(&raw)?;
     if doc.version != OPERATORS_FILE_VERSION {
         anyhow::bail!(
@@ -216,6 +277,7 @@ fn load_entries_from_file(
     }
     let mut entries = Vec::new();
     let mut names = std::collections::HashSet::new();
+    let mut seen_hashes = std::collections::HashSet::new();
     for item in doc.operators {
         validate_name(&item.name)?;
         if !names.insert(item.name.clone()) {
@@ -230,13 +292,21 @@ fn load_entries_from_file(
         }
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&hb);
+        if !seen_hashes.insert(hash) {
+            anyhow::bail!("duplicate token_sha256 across operators ({})", item.name);
+        }
         entries.push(HashEntry {
             name: item.name,
             role,
             hash,
         });
     }
-    Ok((entries, mtime, len))
+    Ok(LoadedOperators {
+        entries,
+        mtime,
+        len,
+        content_hash,
+    })
 }
 
 /// RBAC matrix for REPL / control commands. Unknown commands default to `Admin` (fail-safe).

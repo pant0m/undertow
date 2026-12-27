@@ -429,10 +429,78 @@ impl FleetRegistry {
     }
 
     pub fn record_revocation(&self, uuid: &str, serial: Option<u64>, pubkey: Option<[u8; 32]>) {
+        let _ = self.record_revocation_detailed(uuid, serial, pubkey);
+    }
+
+    /// Records revocation in FleetRegistry and returns durability outcome:
+    /// `Ok(true)` persisted to `state_file`, `Ok(false)` no `state_file` configured,
+    /// `Err(msg)` write failed (in-memory revocation still applied).
+    pub fn record_revocation_detailed(
+        &self,
+        uuid: &str,
+        serial: Option<u64>,
+        pubkey: Option<[u8; 32]>,
+    ) -> Result<bool, String> {
         self.revocation.add_entries(Some(uuid), pubkey, serial);
         let mut inner = self.inner.lock().unwrap();
         inner.revision = inner.revision.saturating_add(1);
-        let _ = self.persist_locked(&inner);
+        if self.state_file.is_none() {
+            return Ok(false);
+        }
+        self.persist_locked(&inner)
+            .map(|()| true)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn stats_snapshot(&self) -> (u64, usize, usize, bool, bool, bool) {
+        let inner = self.inner.lock().unwrap();
+        (
+            inner.revision,
+            inner.nodes.len(),
+            inner.used_enroll_serials.len(),
+            self.read_only,
+            self.enroll_enabled,
+            self.state_file.is_some(),
+        )
+    }
+
+    /// Read-only verification and diff summary of a signed cold-standby snapshot prior to import.
+    pub fn preview_snapshot(
+        &self,
+        snap: &FleetStateSnapshot,
+    ) -> Result<(u64, u64, usize, usize, usize, usize), String> {
+        snap.verify(&self.trust_roots())
+            .map_err(|e| e.to_string())?;
+        let inner = self.inner.lock().unwrap();
+        if snap.revision < inner.revision {
+            return Err(format!(
+                "snapshot revision {} is older than local revision {}",
+                snap.revision, inner.revision
+            ));
+        }
+        let mut new_nodes = 0usize;
+        let mut conflicts = 0usize;
+        for rec in &snap.nodes {
+            match inner.nodes.get(&rec.uuid) {
+                None => new_nodes += 1,
+                Some(existing) if existing.ed25519_pub != rec.ed25519_pub => conflicts += 1,
+                Some(_) => {}
+            }
+        }
+        let rev_view = self.revocation.snapshot_view();
+        let added_revs = snap
+            .revoked_uuids
+            .iter()
+            .filter(|u| !rev_view.uuids.contains(*u))
+            .count();
+        Ok((
+            inner.revision,
+            snap.revision,
+            snap.nodes.len(),
+            new_nodes,
+            conflicts,
+            added_revs,
+        ))
     }
 
     pub fn rotation_record(

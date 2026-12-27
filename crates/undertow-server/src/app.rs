@@ -23,13 +23,14 @@ use crate::services::session::SessionRegistry;
 use crate::services::socks::SocksRegistry;
 use crate::{heartbeat, link, services};
 
-mod fleet_api;
-mod security;
+pub mod fleet_api;
+pub mod security;
 mod tunnel_api;
 
 pub(crate) struct ControllerInner {
     pub(crate) config: ControllerConfig,
     pub(crate) audit: Option<crate::audit::AuditSink>,
+    pub(crate) audit_hub: crate::audit::AuditHub,
     pub(crate) security: NodeSecurityRegistry,
     pub(crate) endpoint: EndpointConfig,
     topology: RwLock<Topology>,
@@ -395,6 +396,7 @@ impl Controller {
             Some(p) => Some(crate::audit::AuditSink::open(p)?),
             None => None,
         };
+        let audit_hub = crate::audit::AuditHub::new(audit.is_some());
         let tunnels_state_path = config.tunnels_state_file.clone().or_else(|| {
             config.identity_file.as_deref().and_then(|id| {
                 id.parent().filter(|p| !p.as_os_str().is_empty()).map(|d| {
@@ -415,6 +417,7 @@ impl Controller {
         let inner = Arc::new(ControllerInner {
             config,
             audit,
+            audit_hub,
             security,
             endpoint,
             topology: RwLock::new(Topology::new()),
