@@ -53,7 +53,7 @@ window.UTViews.files = function (st, h) {
       </div>
       <div class="card-body stack">
         ${!nodes.length ? `<div class="notice warn">${st.fileTargetNode ? `原目标节点（<code>${esc(st.fileTargetNode)}</code>）已离线，且` : ''}暂无在线节点，请先在「网络拓扑」接入节点。</div>` : `
-          ${!targetOnline ? `<div class="notice red">原目标节点（<code>${esc(st.fileTargetNode)}</code>）已离线，为防误传已禁用提交；请先重新选择在线节点。</div>` : ''}
+          <div id="ft-target-warn" class="notice red${targetOnline ? ' is-hidden' : ''}">原目标节点（<code>${esc(st.fileTargetNode)}</code>）已离线，为防误传已禁用提交；请先重新选择在线节点。</div>
           <div class="field">
             <label for="ft-node">目标节点</label>
             <select id="ft-node" class="select">

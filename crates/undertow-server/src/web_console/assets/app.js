@@ -15,7 +15,6 @@
     inout: 'cubic-bezier(0.4, 0, 0.2, 1)',
     exit: 'cubic-bezier(0.32, 0, 0.67, 0)',
     spring: 'cubic-bezier(0.34, 1.28, 0.64, 1)',
-    tPress: 90,
     tMicro: 150,
     tUi: 210,
     tPanel: 240,
@@ -612,13 +611,16 @@
         if (!liveJobIds.has(hid)) delete st.hiddenDoneJobs[hid];
       }
 
-      // Update file queue in place even if a file is selected in #ft-file (#06)!
+      // Update file queue and target-node picker in place even if a file is selected in #ft-file (#06)!
       const interacting = isUserInteracting();
       if (!forceRender && interacting) {
         st.pendingRender = true;
         renderHead(false);
         renderFooterOnly();
-        if (st.tab === 'files' && !st.modal && !st.terminal) renderFileQueueOnly();
+        if (st.tab === 'files' && !st.modal && !st.terminal) {
+          renderFileQueueOnly();
+          if (document.activeElement !== $('#ft-node')) syncFileTargetSelectInPlace();
+        }
       } else if (forceRender && (st.modal || st.terminal || (st.editingMemo && isNodeOnline(st.memoBaseNodeId)))) {
         // #04 + #06: Never wipe active modal, terminal, or live online memo editor during a forced refresh!
         st.pendingRender = true;
@@ -1421,13 +1423,29 @@
     renderModalLayer({ animateBody: wasOpen });
   }
 
-  // #06: Synchronize modal footer busy/disabled state even if footer was rebuilt while request was in flight!
+  // #06: Synchronize modal footer busy/disabled state while preserving keyboard focus inside dialog!
   function syncModalBusyUI(mRef) {
     if (st.modal !== mRef) return;
-    const footEl = $('#ut-modal-layer .modal-foot');
+    const modalEl = $('#ut-modal-layer .modal');
+    const footEl = modalEl && modalEl.querySelector('.modal-foot');
     const parts = buildModalParts();
     if (footEl && parts) {
+      const ae = document.activeElement;
+      const hadFootFocus = !!(ae && footEl.contains(ae));
+      const activeAct = (hadFootFocus && ae.dataset && ae.dataset.act) || '';
       footEl.innerHTML = parts.foot;
+      $$('.is-busy', footEl).forEach((b) => b.setAttribute('aria-busy', 'true'));
+      if (hadFootFocus) {
+        const sameBtn = activeAct && footEl.querySelector('[data-act="' + CSS.escape(activeAct) + '"]');
+        if (sameBtn && !sameBtn.disabled) {
+          try { sameBtn.focus(); } catch (_) {}
+        } else if (modalEl) {
+          focusDialogDefault(modalEl, '[data-act="close-modal"]');
+        }
+      } else if (modalEl && !modalEl.contains(document.activeElement)) {
+        // Browser blurred a newly-disabled submit button to document.body — pull focus safely back inside dialog!
+        focusDialogDefault(modalEl, '.modal-foot .btn.primary:not([disabled]), [data-act="close-modal"]');
+      }
     }
     if (mRef.type === 'revoke') {
       const ackEl = $('#rev-ack');
@@ -1810,6 +1828,31 @@
     syncProgressBars();
   }
 
+  // Refresh #ft-node options & offline banner in place without touching selected #ft-file or path inputs!
+  function syncFileTargetSelectInPlace() {
+    const sel = $('#ft-node');
+    if (!sel) return;
+    const nodes = st.nodes || [];
+    const targetOnline = isNodeOnline(st.fileTargetNode);
+    const placeholder = !targetOnline
+      ? `<option value="" selected disabled>目标节点（${esc(st.fileTargetNode || '—')}）已离线，${nodes.length ? '请重新选择…' : '暂无在线节点'}</option>`
+      : '';
+    sel.innerHTML = placeholder + nodes.map((n) =>
+      `<option value="${esc(n.id)}" ${n.id === st.fileTargetNode ? 'selected' : ''}>#${esc(n.numeric_id)} ${esc(n.hostname || n.id)}</option>`
+    ).join('');
+    const warnBox = $('#ft-target-warn');
+    if (warnBox) {
+      warnBox.classList.toggle('is-hidden', targetOnline);
+      if (!targetOnline) {
+        warnBox.innerHTML = `原目标节点（<code>${esc(st.fileTargetNode || '—')}</code>）已离线，为防误传已禁用提交；${nodes.length ? '请先重新选择在线节点。' : '当前暂无在线节点。'}`;
+      }
+    }
+    const upBtn = $('[data-act="do-upload"]');
+    const dlBtn = $('[data-act="do-download"]');
+    if (upBtn) upBtn.disabled = !targetOnline;
+    if (dlBtn) dlBtn.disabled = !targetOnline;
+  }
+
   // Idempotent splitter drag release (#08): safe across main rebuild, blur, narrow resize, pointercancel.
   function cancelSplitterDrag(persist = true) {
     if (!isDraggingSplitter) return;
@@ -2109,14 +2152,21 @@
     } else if (el.id === 'sn-hex' && st.modal.type === 'snapshot') {
       st.modal.hex = el.value;
       st.modal.snContentSeq = (st.modal.snContentSeq || 0) + 1;
+      const hadNotice = !!(st.modal.preview || st.modal.snReading || st.modal.snReadError);
       st.modal.snReading = false;
       st.modal.snReadError = '';
-      if (st.modal.preview) {
+      if (hadNotice) {
         st.modal.preview = null;
         st.modal.previewSha256 = '';
         st.modal.previewLocalRev = '';
         st.modal.previewSeq = -1;
+        const selStart = el.selectionStart;
+        const selEnd = el.selectionEnd;
         renderModalLayer({ animateBody: false, focusSel: '#sn-hex' });
+        const nextHex = $('#sn-hex');
+        if (nextHex && typeof selStart === 'number') {
+          try { nextHex.setSelectionRange(selStart, selEnd); } catch (_) {}
+        }
       }
     }
   });
@@ -2143,8 +2193,8 @@
       const dlBtn = $('[data-act="do-download"]');
       if (upBtn) upBtn.disabled = !ok;
       if (dlBtn) dlBtn.disabled = !ok;
-      const warnBox = $('#ut-main .card .notice.red');
-      if (ok && warnBox) warnBox.remove();
+      const warnBox = $('#ft-target-warn');
+      if (warnBox) warnBox.classList.toggle('is-hidden', ok);
       return;
     }
     if (el.id === 'ft-file' && el.files && el.files[0]) {
@@ -2396,10 +2446,12 @@
   // Snapshot preview helper (#07): decoupled from button click, strict content-version & busy tracking.
   async function runSnapshotPreview(mRef, expectedSeq) {
     if (!mRef || st.modal !== mRef || mRef.type !== 'snapshot' || mRef.snReading) return;
+    if (mRef.busy && mRef.previewInFlightSeq === expectedSeq) return;
     const hex = String(mRef.hex || '').trim();
     if (!hex) { shakeEl($('#sn-hex')); toast('请先选择快照文件或粘贴十六进制内容'); return; }
     const reqSeq = (mRef.previewReqSeq || 0) + 1;
     mRef.previewReqSeq = reqSeq;
+    mRef.previewInFlightSeq = expectedSeq;
     mRef.busy = true;
     mRef.snReadError = '';
     syncModalBusyUI(mRef);
@@ -2412,17 +2464,20 @@
         mRef.previewLocalRev = (res.preview && res.preview.local_revision) || '';
         mRef.previewSeq = expectedSeq;
         mRef.busy = false;
+        mRef.previewInFlightSeq = -1;
         renderModalLayer({ animateBody: true, focusSel: '[data-act="sn-import"]' });
       }
     } catch (err) {
       if (st.modal === mRef && mRef.previewReqSeq === reqSeq) {
         mRef.busy = false;
+        mRef.previewInFlightSeq = -1;
         syncModalBusyUI(mRef);
       }
       toast(err.message || '快照验签预览失败');
     } finally {
       if (mRef.previewReqSeq === reqSeq) {
         mRef.busy = false;
+        mRef.previewInFlightSeq = -1;
         syncModalBusyUI(mRef);
       }
     }
@@ -2702,7 +2757,8 @@
           memoEditSeq += 1;
           st.editingMemo = false;
           st.memoConflict = null;
-          renderDrawerOnly(false);
+          if ($('#ut-drawer-slot')) renderDrawerOnly(false);
+          else renderMain({});
           flushPendingRender();
         } else if (v === 'save') {
           await withBusy(el, () => saveMemo(!!st.memoConflict));
@@ -2730,8 +2786,9 @@
       else if (k === 'sk-submit') {
         const selEl = $('#sk-node');
         const nodeId = selEl ? selEl.value : st.modal.nodeId;
-        if (!isNodeOnline(nodeId) || nodeId !== st.modal.nodeId) {
-          toast('目标节点已离线或未选定，请重新选择在线节点');
+        const isSocksBusy = !!(nodeId && st.tunnels.some((t) => t.node_id === nodeId && t.kind === 'socks'));
+        if (!isNodeOnline(nodeId) || nodeId !== st.modal.nodeId || isSocksBusy) {
+          toast(isSocksBusy ? '该节点已开启代理，请重新选择其他空闲节点' : '目标节点已离线或未选定，请重新选择在线节点');
           renderModalLayer({ animateBody: false });
           return;
         }
@@ -3208,6 +3265,7 @@
         const remEl = $('#ft-remote');
         const remote = remEl.value.trim();
         if (!nid || !isNodeOnline(nid) || nid !== st.fileTargetNode) {
+          syncFileTargetSelectInPlace();
           shakeEl($('#ft-node'));
           toast('目标节点已离线或未确认，请重新选择在线节点');
           return;
@@ -3239,6 +3297,7 @@
         const remEl = $('#ft-dl-remote');
         const remote = remEl.value.trim();
         if (!nid || !isNodeOnline(nid) || nid !== st.fileTargetNode) {
+          syncFileTargetSelectInPlace();
           shakeEl($('#ft-node'));
           toast('目标节点已离线或未确认，请重新选择在线节点');
           return;
@@ -3315,7 +3374,8 @@
         mRef.previewReqSeq = opSeq;
         mRef.busy = true;
         syncModalBusyUI(mRef);
-        await withBusy(el, async () => {
+        const liveImportBtn = $('#ut-modal-layer [data-act="sn-import"]') || el;
+        await withBusy(liveImportBtn, async () => {
           const seq = modalReqSeq;
           const res = await apiFetch('/api/v1/fleet/snapshot/import', {
             method: 'POST',
