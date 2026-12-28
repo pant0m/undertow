@@ -466,10 +466,7 @@ pub fn is_our_daemon_process(pid: u32) -> bool {
 }
 
 fn is_our_daemon_image_check(pid: u32) -> bool {
-    if pid == 0 || pid == std::process::id() || !process_alive(pid) || is_zombie(pid) {
-        return false;
-    }
-    true
+    pid != 0 && pid != std::process::id() && process_alive(pid) && !is_zombie(pid)
 }
 
 pub fn daemon_status(pid_file: &Path) -> StatusReport {

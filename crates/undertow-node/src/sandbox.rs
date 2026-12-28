@@ -169,10 +169,7 @@ impl NodeSandboxPolicy {
             }
             return self.allow_cidrs.iter().any(|c| c.contains(ip));
         }
-        if self.deny_private_targets && is_restricted_or_private_ip(ip) {
-            return false;
-        }
-        true
+        !(self.deny_private_targets && is_restricted_or_private_ip(ip))
     }
 
     /// Resolves `host:port` and returns the first permitted `SocketAddr`, rejecting DNS rebinding
