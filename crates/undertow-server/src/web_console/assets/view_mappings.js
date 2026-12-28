@@ -12,6 +12,10 @@ window.UTViews.mappings = function (st, h) {
   };
   const canManage = h.hasCap('tunnels_write');
   const canAcl = h.hasCap('proxy_acl_admin');
+  const pools = (st.snapshot && st.snapshot.proxy_pools) || [];
+  const poolsLoadErr = (st.snapshot && st.snapshot.proxy_pools_load_error) || null;
+  const stratLabel = (s) => s === 'failover' ? '主备故障转移' : s === 'round_robin' ? '轮询分摊' : '最低延迟优先';
+  const fmtRate = (bps) => !bps ? '不限速' : `${h.fmtBytes(bps)}/s`;
 
   const cntSocks = tunnels.filter((t) => t.kind === 'socks').length;
   const cntFwd = tunnels.filter((t) => t.kind === 'forward').length;
@@ -41,6 +45,7 @@ window.UTViews.mappings = function (st, h) {
     </div>
     <div class="row wrap">
       ${canManage && st.nodes.length ? `
+        <button class="btn" data-act="open-pool-modal">+ 新建代理池</button>
         <button class="btn" data-act="open-socks-modal">+ 新建代理</button>
         <button class="btn primary" data-act="open-map-modal:${esc(st.selectedId && byId[st.selectedId] ? st.selectedId : st.nodes[0].id)}">+ 新建端口映射</button>
       ` : ''}
@@ -118,6 +123,49 @@ window.UTViews.mappings = function (st, h) {
         </tbody>
       </table>
     </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="row wrap">
+        <h2>多节点代理池与智能分流</h2>
+        <span class="tag ${pools.length ? 'blue' : ''}">${pools.length} 个代理池</span>
+      </div>
+      ${canManage && st.nodes.length ? `<button class="btn sm" data-act="open-pool-modal">+ 新建代理池</button>` : ''}
+    </div>
+    ${poolsLoadErr ? `<div class="card-body"><div class="notice red">${esc(poolsLoadErr)}</div></div>` : ''}
+    ${pools.length ? `<div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>名称 / 入口</th><th>调度策略</th><th>成员在线</th><th>分流规则 / 限流</th><th class="num">连接</th><th class="num">上行 / 下行</th><th>操作</th></tr></thead>
+        <tbody>
+          ${pools.map((p) => {
+            const stopAct = 'stop-pool:' + p.id;
+            const armed = st.armedAct === stopAct;
+            const onlineCnt = (p.online_members || []).length;
+            const totalCnt = (p.members || []).length;
+            const memberNames = (p.members || []).map((u) => {
+              const nd = byId[u];
+              const hits = (p.per_member_hits && p.per_member_hits[u]) || 0;
+              return `${nd ? ('#' + nd.numeric_id) : u.slice(0, 6)}(${hits})`;
+            }).join(' · ');
+            return `<tr>
+              <td><b>${esc(p.name)}</b><div class="xs mono">${esc(p.listen_addr)}${p.has_auth ? ' · 需认证' : ''}</div></td>
+              <td><span class="tag blue">${esc(stratLabel(p.strategy))}</span>${p.auto_restore ? '<div class="xs">重启自动恢复</div>' : ''}</td>
+              <td><span class="tag ${onlineCnt > 0 ? 'ok' : 'red'}">${onlineCnt} / ${totalCnt} 在线</span><div class="xs mono">${esc(memberNames)}</div></td>
+              <td><span class="xs">${(p.rules || []).length ? `${(p.rules || []).length} 条规则` : '默认走池调度'} · 上限 ${esc(p.max_conns)} 连接 · ${esc(fmtRate(p.bandwidth_limit_bps))}</span></td>
+              <td class="num">${esc(p.active_conns)} / ${esc(p.total_conns)}</td>
+              <td class="num">${esc(h.fmtBytes(p.tx_bytes))} / ${esc(h.fmtBytes(p.rx_bytes))}</td>
+              <td>
+                <div class="row gap-sm">
+                  <button class="btn link sm" data-act="snippet:socks:${esc('控制端 ' + p.listen_addr)}">用法</button>
+                  ${canManage ? `<button class="btn danger-outline sm ${armed ? 'armed' : ''}" data-act="${esc(stopAct)}" data-label="停止" data-armed-label="再按确认停止">${armed ? '再按确认停止' : '停止'}</button>` : ''}
+                </div>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>` : `<div class="card-body"><p class="xs">将多个在线节点聚合为单一 SOCKS5 / HTTP 入口，支持按最低延迟、主备故障转移或轮询自动切换，并可按域名与 CIDR 分流与限速。</p></div>`}
   </section>
 
   <section class="card">

@@ -22,8 +22,8 @@ use crate::web_console::error::ApiError;
 use crate::web_console::origin::apply_security_headers;
 use crate::web_console::state::SharedWebState;
 use crate::web_console::{
-    api_allowlist, api_cascade, api_files, api_fleet, api_listeners, api_memo, api_read,
-    api_revocations, api_terminal, api_tunnels, assets, auth, events, legacy,
+    api_allowlist, api_cascade, api_files, api_fleet, api_listeners, api_memo, api_pools,
+    api_read, api_revocations, api_terminal, api_tunnels, assets, auth, events, legacy,
 };
 
 pub fn build_router(state: SharedWebState) -> Router {
@@ -136,6 +136,15 @@ pub fn build_router(state: SharedWebState) -> Router {
         .route(
             "/api/v1/proxy-acl",
             get(api_listeners::get_proxy_acl).put(api_listeners::put_proxy_acl),
+        )
+        // P1 Multi-Node Proxy Pools & Smart Routing
+        .route(
+            "/api/v1/proxy-pools",
+            get(api_pools::get_proxy_pools).post(api_pools::post_create_proxy_pool),
+        )
+        .route(
+            "/api/v1/proxy-pools/{id}",
+            delete(api_pools::delete_stop_proxy_pool),
         )
         .route(
             "/api/v1/deliveries/{id}",

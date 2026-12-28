@@ -6,8 +6,9 @@ use crate::services::desired_cascades::{self, DesiredCascadeKind, DesiredCascade
 use crate::services::desired_tunnels::DesiredTunnelView;
 use crate::services::listeners::{ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView};
 use crate::services::proxy_acl::{ProxyAclPolicy, ProxyAclView};
+use crate::services::proxy_pool::{ProxyPoolSpec, ProxyPoolView};
 use crate::services::session::InteractiveSessionHandle;
-use crate::services::{backward, forward, listeners, session, socks};
+use crate::services::{backward, forward, listeners, proxy_pool, session, socks};
 
 use super::{load_ssh_certificate, Controller};
 
@@ -345,6 +346,22 @@ impl Controller {
 
     pub fn proxy_acl_view(&self) -> ProxyAclView {
         self.inner.proxy_acl.view()
+    }
+
+    pub async fn create_proxy_pool(&self, spec: ProxyPoolSpec) -> anyhow::Result<ProxyPoolView> {
+        proxy_pool::create_pool(&self.inner, spec).await
+    }
+
+    pub async fn stop_proxy_pool(&self, pool_id: &str) -> anyhow::Result<bool> {
+        proxy_pool::stop_pool(&self.inner, pool_id).await
+    }
+
+    pub fn list_proxy_pools(&self) -> Vec<ProxyPoolView> {
+        self.inner.proxy_pools.list_views(&self.inner)
+    }
+
+    pub fn proxy_pools_load_error(&self) -> Option<String> {
+        self.inner.proxy_pools.load_error()
     }
 
     pub fn update_proxy_acl(

@@ -38,6 +38,10 @@ struct UdpRelayEntry {
 pub(crate) struct SocksRegistry {
     op_lock: tokio::sync::Mutex<()>,
     services: Mutex<HashMap<String, SocksServiceEntry>>,
+    /// Tracks the last SOCKS5 credentials pushed to each live node via `SocksStart`.
+    /// Cleared only when the node actually disconnects so proxy pools / TUN streams
+    /// keep authenticating cleanly even after a single-node `socks_stop`.
+    last_node_creds: Mutex<HashMap<String, (String, String)>>,
     seq_owner: Mutex<HashMap<u64, String>>,
     seq_local_ip: Mutex<HashMap<u64, IpAddr>>,
     seq_peer_ip: Mutex<HashMap<u64, IpAddr>>,
@@ -59,14 +63,40 @@ impl SocksRegistry {
     }
 
     fn insert_service(&self, node_uuid: String, entry: SocksServiceEntry) {
+        self.last_node_creds
+            .lock()
+            .unwrap()
+            .insert(node_uuid.clone(), (entry.username.clone(), entry.password.clone()));
         self.services.lock().unwrap().insert(node_uuid, entry);
+    }
+
+    pub(crate) fn node_wire_creds(&self, node_uuid: &str) -> (String, String) {
+        if let Some(entry) = self.services.lock().unwrap().get(node_uuid) {
+            return (entry.username.clone(), entry.password.clone());
+        }
+        self.last_node_creds
+            .lock()
+            .unwrap()
+            .get(node_uuid)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn clear_node_wire_creds(&self, node_uuid: &str) {
+        self.last_node_creds.lock().unwrap().remove(node_uuid);
     }
 
     fn remove_service(&self, node_uuid: &str) -> Option<SocksServiceEntry> {
         self.services.lock().unwrap().remove(node_uuid)
     }
 
-    fn bind_seq(&self, seq: u64, node_uuid: String, local_ip: IpAddr, peer_ip: Option<IpAddr>) {
+    pub(crate) fn bind_seq(
+        &self,
+        seq: u64,
+        node_uuid: String,
+        local_ip: IpAddr,
+        peer_ip: Option<IpAddr>,
+    ) {
         self.seq_owner.lock().unwrap().insert(seq, node_uuid);
         self.seq_local_ip.lock().unwrap().insert(seq, local_ip);
         if let Some(pip) = peer_ip {
@@ -74,7 +104,7 @@ impl SocksRegistry {
         }
     }
 
-    fn unbind_seq_and_abort_udp(&self, seq: u64) {
+    pub(crate) fn unbind_seq_and_abort_udp(&self, seq: u64) {
         self.seq_owner.lock().unwrap().remove(&seq);
         self.seq_local_ip.lock().unwrap().remove(&seq);
         self.seq_peer_ip.lock().unwrap().remove(&seq);
@@ -132,6 +162,7 @@ impl SocksRegistry {
         self.seq_owner.lock().unwrap().clear();
         self.seq_local_ip.lock().unwrap().clear();
         self.seq_peer_ip.lock().unwrap().clear();
+        self.last_node_creds.lock().unwrap().clear();
     }
 
     pub fn info(&self, node_uuid: &str) -> Option<SocksServiceInfo> {

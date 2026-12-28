@@ -398,6 +398,7 @@
       t: (tunnels || []).map((t) => [t.id, t.node_id, t.kind, t.source_label, t.target_label]),
       l: (s.listeners || []).map((l) => [l.id, l.local_addr, l.protocol]),
       d: (s.active_dials || []).map((d) => [d.id, d.target_addr, d.protocol]),
+      p: (s.proxy_pools || []).map((p) => [p.id, p.listen_addr, p.strategy]),
       al: [!!a.enforced, (a.items || []).map((i) => [i.ip, i.owner])],
       c: caps
     });
@@ -1386,6 +1387,56 @@
         </div>
         ${ttlVal > 0 ? `<p class="xs">临时代理到期后自动停止并清理连接，不会跨重启恢复。</p>` : `<label class="row"><input id="sk-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复</span></label>`}`;
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="sk-submit" ${(!targetOk || m.busy) ? 'disabled' : ''}>开启代理</button>`;
+    } else if (m.type === 'pool') {
+      const genPw = m.genPw !== false;
+      const autoPort = m.autoPort !== false;
+      const strat = m.strategy || 'lowest_rtt';
+      const selectedSet = new Set(m.members || []);
+      const canDirect = hasCap('proxy_acl_admin');
+      const liveCount = (st.nodes || []).filter((n) => selectedSet.has(n.id)).length;
+      title = '新建多节点代理池（SOCKS5 / HTTP）';
+      body = `<div class="notice">单一本地入口自动调度至多个在线节点；主节点离线时按策略瞬时无缝切换，同端口兼容 SOCKS5 与 HTTP CONNECT。</div>
+        <div class="field"><label for="pl-name">代理池名称</label><input id="pl-name" class="input" value="${esc(m.nameDraft || '')}" placeholder="例如：核心出口池（留空自动命名）"></div>
+        <div class="field">
+          <label>选择成员节点（主备模式按勾选顺序优先，已选 ${liveCount} 个）</label>
+          <div class="stack gap-xs">
+            ${(st.nodes || []).map((n) => `<label class="row"><input type="checkbox" class="pl-member-cb" value="${esc(n.id)}" ${selectedSet.has(n.id) ? 'checked' : ''}><span>#${esc(n.numeric_id)} ${esc(n.hostname || n.id)} <span class="xs mono">(${esc(n.ip)}${n.rtt_ms !== null && n.rtt_ms !== undefined ? ' · ' + esc(n.rtt_ms) + 'ms' : ''})</span></span></label>`).join('')}
+          </div>
+        </div>
+        <div class="field"><label for="pl-strat">调度策略</label>
+          <select id="pl-strat" class="select">
+            <option value="lowest_rtt" ${strat === 'lowest_rtt' ? 'selected' : ''}>最低延迟优先（自动选最快在线节点）</option>
+            <option value="failover" ${strat === 'failover' ? 'selected' : ''}>主备故障转移（按顺序优先，掉线自动切备）</option>
+            <option value="round_robin" ${strat === 'round_robin' ? 'selected' : ''}>轮询分摊（依次均匀分发连接）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>控制端入口端口</label>
+          <div class="seg" data-seg="pl-portmode">
+            <button data-act="pl-portmode:auto" aria-pressed="${autoPort}">自动分配空闲端口（推荐）</button>
+            <button data-act="pl-portmode:custom" aria-pressed="${!autoPort}">指定监听地址</button>
+          </div>
+          ${!autoPort ? `<input id="pl-bind" class="input mono mt-xs" value="${esc(m.bindDraft !== undefined ? m.bindDraft : '127.0.0.1:10880')}" placeholder="例如 127.0.0.1:10880">` : ''}
+        </div>
+        <div class="field"><label for="pl-user">认证用户名（${genPw ? '留空自动设为 ut' : '留空表示无认证'}）</label><input id="pl-user" class="input" value="${esc(m.userDraft || '')}" placeholder="${genPw ? '留空自动使用 ut' : '留空表示无密码认证'}"></div>
+        <label class="row"><input id="pl-gen" type="checkbox" ${genPw ? 'checked' : ''}><span>自动生成高强度随机密码（仅展示一次，加密保存）</span></label>
+        ${!genPw ? `<div class="field"><label for="pl-pass">自定义认证密码（留空表示无认证）</label><input id="pl-pass" class="input" type="password" value="${esc(m.passDraft || '')}" placeholder="输入自定义密码或留空"></div>` : ''}
+        <details class="details-box">
+          <summary>高级选项：域名/CIDR 智能分流、并发与带宽限速</summary>
+          <div class="details-body stack">
+            <div class="field">
+              <label for="pl-rules">分流规则（每行一条：<code>目标 =&gt; 动作</code>，自上而下首条命中）</label>
+              <textarea id="pl-rules" class="input mono" rows="4" placeholder="*.corp.local => node:<节点UUID>&#10;10.0.0.0/8 => pool&#10;*.ads.example => reject${canDirect ? '\n192.168.1.0/24 => direct' : ''}">${esc(m.rulesDraft || '')}</textarea>
+              <p class="xs">支持精确域名、<code>*.后缀</code>、IPv4/IPv6 CIDR 与 <code>*</code>；动作支持 <code>pool</code>、<code>node:&lt;UUID&gt;</code>、<code>reject</code>${canDirect ? '、<code>direct</code>（仅管理员）' : ''}。</p>
+            </div>
+            <div class="row wrap gap-sm">
+              <div class="field"><label for="pl-maxconns">最大并发连接</label><input id="pl-maxconns" class="input mono" type="number" min="1" max="4096" value="${esc(m.maxConns || 256)}"></div>
+              <div class="field"><label for="pl-bps">带宽上限（KB/s，0 为不限速）</label><input id="pl-bps" class="input mono" type="number" min="0" value="${esc(m.kbpsDraft || 0)}"></div>
+            </div>
+          </div>
+        </details>
+        <label class="row"><input id="pl-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复此代理池</span></label>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="pl-submit" ${(liveCount === 0 || m.busy) ? 'disabled' : ''}>创建代理池</button>`;
     } else if (m.type === 'cascade') {
       const targetOk = isNodeOnline(m.nodeId);
       const ndLabel = nodeHumanLabel(m.nodeId);
@@ -2615,6 +2666,19 @@
       if ($('#sk-ttl')) st.modal.ttl = Number($('#sk-ttl').value || 0);
       if ($('#sk-auto')) st.modal.auto = $('#sk-auto').checked;
       renderModalLayer({ animateBody: false, focusSel: '#' + el.id });
+    } else if ((el.id === 'pl-gen' || el.id === 'pl-strat' || el.classList.contains('pl-member-cb')) && st.modal.type === 'pool') {
+      if ($('#pl-name')) st.modal.nameDraft = $('#pl-name').value;
+      if ($('#pl-bind')) st.modal.bindDraft = $('#pl-bind').value;
+      if ($('#pl-user')) st.modal.userDraft = $('#pl-user').value;
+      if ($('#pl-pass')) st.modal.passDraft = $('#pl-pass').value;
+      if ($('#pl-gen')) st.modal.genPw = $('#pl-gen').checked;
+      if ($('#pl-strat')) st.modal.strategy = $('#pl-strat').value;
+      if ($('#pl-rules')) st.modal.rulesDraft = $('#pl-rules').value;
+      if ($('#pl-maxconns')) st.modal.maxConns = Number($('#pl-maxconns').value || 256);
+      if ($('#pl-bps')) st.modal.kbpsDraft = Number($('#pl-bps').value || 0);
+      if ($('#pl-auto')) st.modal.auto = $('#pl-auto').checked;
+      st.modal.members = $$('.pl-member-cb').filter((cb) => cb.checked).map((cb) => cb.value);
+      renderModalLayer({ animateBody: false, focusSel: el.id ? ('#' + el.id) : null });
     } else if ((el.id === 'mm-ttl' || el.id === 'mm-node') && st.modal.type === 'map') {
       if (el.id === 'mm-node' && el.value) st.modal.nodeId = el.value;
       if (st.modal.kind === 'forward') {
@@ -3053,6 +3117,99 @@
         const ex = st.tunnels.find((t) => t.node_id === v && t.kind === 'socks');
         if (ex) { st.mapFilterNode = v; st.mapFilterKind = 'socks'; switchTab('mappings'); }
         else { openModal({ type: 'socks', nodeId: v, autoPort: true, genPw: true, ttl: 0, auto: true }); }
+      }
+      else if (k === 'open-pool-modal') {
+        if (!st.nodes.length) { toast('请先上线至少一个节点'); return; }
+        openModal({
+          type: 'pool',
+          members: st.nodes.map((n) => n.id),
+          strategy: 'lowest_rtt',
+          autoPort: true,
+          genPw: true,
+          maxConns: 256,
+          kbpsDraft: 0,
+          auto: true
+        });
+      }
+      else if (k === 'pl-portmode') {
+        captureSegRect('pl-portmode');
+        if ($('#pl-name')) st.modal.nameDraft = $('#pl-name').value;
+        if ($('#pl-bind')) st.modal.bindDraft = $('#pl-bind').value;
+        if ($('#pl-user')) st.modal.userDraft = $('#pl-user').value;
+        if ($('#pl-rules')) st.modal.rulesDraft = $('#pl-rules').value;
+        if ($('#pl-auto')) st.modal.auto = $('#pl-auto').checked;
+        st.modal.autoPort = (v === 'auto');
+        if (!st.modal.autoPort && st.modal.bindDraft === undefined) st.modal.bindDraft = '127.0.0.1:10880';
+        renderModalLayer({ animateBody: false, segKey: 'pl-portmode', focusSel: '[data-act="pl-portmode:' + v + '"]' });
+      }
+      else if (k === 'pl-submit') {
+        const members = $$('.pl-member-cb').filter((cb) => cb.checked).map((cb) => cb.value);
+        if (!members.length) { toast('请至少勾选一个成员节点'); return; }
+        const rulesRaw = (($('#pl-rules') && $('#pl-rules').value) || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const rules = [];
+        for (const line of rulesRaw) {
+          const idx = line.indexOf('=>');
+          if (idx <= 0) { toast('分流规则格式错误（应为 目标 => 动作）：' + line); return; }
+          const matcher = line.slice(0, idx).trim();
+          const actRaw = line.slice(idx + 2).trim();
+          if (actRaw === 'pool' || actRaw === 'direct' || actRaw === 'reject') {
+            rules.push({ matcher, action: actRaw });
+          } else if (actRaw.startsWith('node:') && actRaw.length > 5) {
+            rules.push({ matcher, action: 'node', node_uuid: actRaw.slice(5).trim() });
+          } else {
+            toast('不支持的分流动作（请用 pool / node:<UUID> / reject / direct）：' + actRaw);
+            return;
+          }
+        }
+        const mRef = st.modal;
+        mRef.busy = true;
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const genPw = !!($('#pl-gen') && $('#pl-gen').checked);
+          const bindAddr = mRef.autoPort !== false ? '127.0.0.1:0' : (($('#pl-bind') && $('#pl-bind').value.trim()) || '127.0.0.1:0');
+          const kbps = Math.max(0, Math.floor(Number(($('#pl-bps') && $('#pl-bps').value) || 0)));
+          const maxConns = Math.max(1, Math.min(4096, Math.floor(Number(($('#pl-maxconns') && $('#pl-maxconns').value) || 256))));
+          const res = await apiFetch('/api/v1/proxy-pools', {
+            method: 'POST',
+            json: {
+              name: (($('#pl-name') && $('#pl-name').value) || '').trim(),
+              listen_addr: bindAddr,
+              members,
+              strategy: ($('#pl-strat') && $('#pl-strat').value) || 'lowest_rtt',
+              rules,
+              username: ($('#pl-user') && $('#pl-user').value) || '',
+              password: genPw ? '' : (($('#pl-pass') && $('#pl-pass').value) || ''),
+              generate_password: genPw,
+              max_conns: maxConns,
+              bandwidth_limit_bps: kbps * 1024,
+              auto_restore: !!($('#pl-auto') && $('#pl-auto').checked)
+            }
+          });
+          const pool = res.pool || {};
+          toast('多节点代理池已创建：' + (pool.listen_addr || ''));
+          if (seq === modalReqSeq) {
+            if (res.generated_password_once) {
+              openModal({
+                type: 'info',
+                title: '代理池已创建（密码仅展示本次）',
+                text: '入口地址：' + pool.listen_addr + '（同端口自动兼容 SOCKS5 与 HTTP CONNECT，按策略动态调度至 ' + (pool.members || []).length + ' 个成员节点）。请立即保存密码：',
+                secretBlock: 'username: ' + (pool.username || 'ut') + '\npassword: ' + res.generated_password_once,
+                code: '# SOCKS5（请替换 <PASSWORD>）：\ncurl --socks5-hostname ' + (pool.username || 'ut') + ':<PASSWORD>@' + pool.listen_addr + ' https://internal.example/\n\n# HTTP CONNECT：\ncurl -x http://' + (pool.username || 'ut') + ':<PASSWORD>@' + pool.listen_addr + ' https://internal.example/'
+              });
+            } else {
+              closeModal();
+            }
+          }
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
+      }
+      else if (k === 'stop-pool') {
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/proxy-pools/' + encodeURIComponent(v), { method: 'DELETE' });
+          toast('已停止代理池');
+          await refreshAll(false);
+        });
       }
       else if (k === 'open-socks-modal') {
         const firstFree = st.nodes.find((n) => !st.tunnels.some((t) => t.node_id === n.id && t.kind === 'socks'));

@@ -32,6 +32,9 @@ pub use services::desired_cascades::{CascadeRestoreStatus, DesiredCascadeKind, D
 pub use services::desired_tunnels::{DesiredTunnelKind, DesiredTunnelView, TunnelRestoreStatus};
 pub use services::listeners::{ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView};
 pub use services::proxy_acl::{ProxyAclPolicy, ProxyAclView};
+pub use services::proxy_pool::{
+    PoolStrategy, ProxyPoolSpec, ProxyPoolView, RouteAction, RoutingRuleSpec,
+};
 pub use services::session::{InteractiveSessionHandle, SessionEvent, SessionKind};
 
 pub use undertow_core::{FileProgress, ProgressCallback};

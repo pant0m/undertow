@@ -14,6 +14,7 @@ mod api_files;
 mod api_fleet;
 mod api_listeners;
 mod api_memo;
+mod api_pools;
 mod api_read;
 mod api_revocations;
 mod api_terminal;

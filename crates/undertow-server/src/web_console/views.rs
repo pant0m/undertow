@@ -13,6 +13,7 @@ use crate::services::desired_cascades::DesiredCascadeView;
 use crate::services::desired_tunnels::DesiredTunnelView;
 use crate::services::listeners::{ActiveDialView, ServerListenerView};
 use crate::services::proxy_acl::ProxyAclView;
+use crate::services::proxy_pool::ProxyPoolView;
 use crate::web_console::policy::CapabilityItem;
 
 pub fn now_unix_ms() -> u64 {
@@ -160,6 +161,10 @@ pub struct SnapshotView {
     pub listeners_load_error: Option<String>,
     pub listeners: Vec<ServerListenerView>,
     pub active_dials: Vec<ActiveDialView>,
+    pub proxy_pools_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_pools_load_error: Option<String>,
+    pub proxy_pools: Vec<ProxyPoolView>,
     pub proxy_acl: ProxyAclView,
     pub fleet: FleetSummary,
     pub audit_health: AuditHealth,

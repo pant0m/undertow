@@ -24,6 +24,7 @@ use crate::services::forward::ForwardRegistry;
 use crate::services::listeners::ServerListenerRegistry;
 use crate::services::node_bins::BootstrapDownloadStore;
 use crate::services::proxy_acl::ProxyAclRegistry;
+use crate::services::proxy_pool::ProxyPoolRegistry;
 use crate::services::session::SessionRegistry;
 use crate::services::socks::SocksRegistry;
 use crate::{heartbeat, link, services};
@@ -61,6 +62,7 @@ pub(crate) struct ControllerInner {
     pub(crate) desired_cascades: DesiredCascadeRegistry,
     pub(crate) allowlist: Arc<ProxyAllowlistRegistry>,
     pub(crate) proxy_acl: ProxyAclRegistry,
+    pub(crate) proxy_pools: ProxyPoolRegistry,
     pub(crate) listeners: ServerListenerRegistry,
     pub(crate) bootstrap_dl: Arc<BootstrapDownloadStore>,
     pub(crate) rtt: heartbeat::RttTracker,
@@ -429,6 +431,7 @@ impl Controller {
             .clone()
             .or_else(|| sibling_state("tunnels_state.json"));
         let acl_state_path = sibling_state("proxy_acl.json");
+        let pools_state_path = sibling_state("pools_state.json");
         let listeners_state_path = sibling_state("listeners_state.json");
         let cascades_state_path = sibling_state("cascades_state.json");
         let desired_tunnels = DesiredTunnelRegistry::open(
@@ -440,6 +443,11 @@ impl Controller {
             DesiredCascadeRegistry::open(cascades_state_path, config.auto_restore_tunnels);
         let allowlist = Arc::new(ProxyAllowlistRegistry::new(config.proxy_require_allowlist));
         let proxy_acl = ProxyAclRegistry::open(acl_state_path);
+        let proxy_pools = ProxyPoolRegistry::open(
+            security.server_identity(),
+            pools_state_path,
+            config.auto_restore_tunnels,
+        );
         let listeners = ServerListenerRegistry::open(listeners_state_path);
         let state_dir = config
             .identity_file
@@ -487,6 +495,7 @@ impl Controller {
             desired_cascades,
             allowlist,
             proxy_acl,
+            proxy_pools,
             listeners,
             bootstrap_dl,
             rtt: heartbeat::RttTracker::default(),
@@ -502,6 +511,7 @@ impl Controller {
         heartbeat::spawn_heartbeat_if_enabled(inner.clone());
         services::desired_tunnels::spawn_ttl_reaper(inner.clone());
         services::listeners::spawn_restore_persisted(inner.clone());
+        services::proxy_pool::spawn_restore_persisted(inner.clone());
 
         Ok(Self {
             inner,

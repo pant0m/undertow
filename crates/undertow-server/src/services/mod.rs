@@ -14,6 +14,7 @@ pub mod http_proxy;
 pub mod listeners;
 pub mod node_bins;
 pub mod proxy_acl;
+pub mod proxy_pool;
 pub mod session;
 pub mod socks;
 
@@ -24,6 +25,8 @@ pub(crate) async fn cleanup_node_services(inner: &Arc<ControllerInner>, node_uui
 
 pub(crate) async fn cleanup_node_services_ref(inner: &ControllerInner, node_uuid: &str) {
     let _ = socks::stop_socks_inner(inner, node_uuid).await;
+    inner.socks.clear_node_wire_creds(node_uuid);
+    inner.socks_tcp_mux.remove_by_node(node_uuid);
     let _ = forward::stop_forward_inner(inner, node_uuid, 0).await;
     backward::cleanup_node_backward(inner, node_uuid);
     inner.desired_tunnels.mark_node_offline(node_uuid);
@@ -46,6 +49,7 @@ pub(crate) async fn cleanup_all_services(inner: &Arc<ControllerInner>) {
     for u in nodes {
         cleanup_node_services(inner, &u).await;
     }
+    proxy_pool::stop_all_pools(inner).await;
 
     inner.socks.clear_all_relays_and_seqs();
     inner.backwards.clear_seqs();

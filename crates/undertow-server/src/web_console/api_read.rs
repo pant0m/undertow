@@ -49,16 +49,23 @@ pub async fn get_snapshot(
     let listeners_count = all_listeners.len();
     let active_dials_count = all_dials.len();
     let listeners_load_error = st.controller.listeners_load_error();
+    let all_pools = st.controller.list_proxy_pools();
+    let proxy_pools_count = all_pools.len();
+    let proxy_pools_load_error = st.controller.proxy_pools_load_error();
     let mut proxy_acl = st.controller.proxy_acl_view();
-    // P1-05: redact detailed listener targets, fleet.listen_addr & custom ACL rule lists for read-only viewer/shared accounts.
+    // P1-05: redact detailed listener targets, fleet.listen_addr & custom ACL/pool rule lists for read-only viewer/shared accounts.
     let is_viewer_only = p.is_shared || p.role == OperatorRole::Viewer;
-    let (listeners, active_dials, desired_cascades) = if is_viewer_only {
+    let (listeners, active_dials, desired_cascades, proxy_pools) = if is_viewer_only {
         fleet.listen_addr = None;
         proxy_acl.allow_rules.clear();
         proxy_acl.deny_rules.clear();
-        (Vec::new(), Vec::new(), Vec::new())
+        let mut redacted_pools = all_pools;
+        for pool in &mut redacted_pools {
+            pool.rules.clear();
+        }
+        (Vec::new(), Vec::new(), Vec::new(), redacted_pools)
     } else {
-        (all_listeners, all_dials, all_desired_cascades)
+        (all_listeners, all_dials, all_desired_cascades, all_pools)
     };
     let audit_health = st.controller.audit_health();
 
@@ -80,6 +87,9 @@ pub async fn get_snapshot(
         listeners_load_error,
         listeners,
         active_dials,
+        proxy_pools_count,
+        proxy_pools_load_error,
+        proxy_pools,
         proxy_acl,
         fleet: fleet.clone(),
         audit_health,

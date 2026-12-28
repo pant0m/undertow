@@ -69,7 +69,7 @@ async fn send_socks_data(
 }
 
 /// Encodes a SOCKS5 `ATYP + ADDR + PORT` suffix for `host:port`.
-fn encode_socks_addr(host: &str, port: u16) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn encode_socks_addr(host: &str, port: u16) -> anyhow::Result<Vec<u8>> {
     let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
     let mut out = Vec::with_capacity(clean.len() + 8);
     if let Ok(ip) = clean.parse::<IpAddr>() {
@@ -99,7 +99,7 @@ fn encode_socks_addr(host: &str, port: u16) -> anyhow::Result<Vec<u8>> {
 /// Drives an RFC 1928 client handshake against the remote node's SOCKS5 handler over `(tx, rx)`.
 /// Returns `(rx_rest, buffered_downstream_bytes, raw_socks_reply_from_node)`.
 #[allow(clippy::too_many_arguments)]
-async fn drive_node_socks5_request(
+pub(crate) async fn drive_node_socks5_request(
     tx: &FrameSender,
     rx: mpsc::Receiver<Bytes>,
     node_uuid: &str,
@@ -116,15 +116,21 @@ async fn drive_node_socks5_request(
         rx,
     };
     let has_creds = !username.is_empty() || !password.is_empty();
-    let method = if has_creds { 0x02u8 } else { 0x00u8 };
-    send_socks_data(tx, node_uuid, route, seq, vec![0x05, 0x01, method], fin_tracker).await?;
+    let greeting = if has_creds {
+        vec![0x05, 0x02, 0x00, 0x02]
+    } else {
+        vec![0x05, 0x01, 0x00]
+    };
+    send_socks_data(tx, node_uuid, route, seq, greeting, fin_tracker).await?;
     let sel = nr.take_exact(2).await?;
+    anyhow::ensure!(sel[0] == 0x05, "invalid socks5 greeting version");
+    let chosen = sel[1];
     anyhow::ensure!(
-        sel[0] == 0x05 && sel[1] == method,
-        "node rejected internal socks5 method"
+        chosen == 0x00 || (has_creds && chosen == 0x02),
+        "node rejected internal socks5 method {chosen:#x}"
     );
 
-    if has_creds {
+    if chosen == 0x02 {
         anyhow::ensure!(username.len() <= 255 && password.len() <= 255, "socks creds too long");
         let mut auth = Vec::with_capacity(3 + username.len() + password.len());
         auth.push(0x01);
@@ -499,11 +505,11 @@ pub(crate) fn socks_addr_host_port(addr: &SocksAddr) -> (String, u16) {
     (addr.host_string(), addr.port)
 }
 
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+pub(crate) fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn parse_host_port_strict(spec: &str, default_port: u16) -> Option<(String, u16)> {
+pub(crate) fn parse_host_port_strict(spec: &str, default_port: u16) -> Option<(String, u16)> {
     let s = spec.trim();
     if let Some(rest) = s.strip_prefix('[') {
         let end = rest.find(']')?;
@@ -532,7 +538,7 @@ fn parse_host_port_strict(spec: &str, default_port: u16) -> Option<(String, u16)
     }
 }
 
-fn parse_http_proxy_url(raw: &str) -> Option<(String, u16, String)> {
+pub(crate) fn parse_http_proxy_url(raw: &str) -> Option<(String, u16, String)> {
     let rest = raw
         .strip_prefix("http://")
         .or_else(|| raw.strip_prefix("HTTP://"))?;
@@ -544,7 +550,7 @@ fn parse_http_proxy_url(raw: &str) -> Option<(String, u16, String)> {
     Some((host, port, path.to_string()))
 }
 
-fn verify_basic_proxy_auth(header_val: Option<&str>, username: &str, password: &str) -> bool {
+pub(crate) fn verify_basic_proxy_auth(header_val: Option<&str>, username: &str, password: &str) -> bool {
     let Some(val) = header_val else {
         return false;
     };
