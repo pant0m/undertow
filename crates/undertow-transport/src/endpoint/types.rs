@@ -6,7 +6,9 @@ use crate::channel::FrameObserver;
 use crate::envelope::EnvelopeKeyLookup;
 use crate::http_hook::HttpGetHook;
 use crate::preauth::HandshakeAuth;
+use crate::proxy::{parse_proxy_chain, HttpProxyAuth, ProxyHop};
 use crate::ratelimit::{IpRateLimiter, NonceReplayCache};
+use crate::TransportError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WireMode {
@@ -72,9 +74,51 @@ pub enum UpstreamProxy {
     HttpConnect {
         proxy_addr: String,
     },
+    HttpConnectAuth {
+        proxy_addr: String,
+        auth: HttpProxyAuth,
+    },
+    /// Auto-detects system proxy (`ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`, macOS `scutil`, Windows Registry).
+    Auto,
+    /// Multi-hop upstream proxy chain (`Proxy 1 -> Proxy 2 -> ... -> Target`).
+    Chain(Vec<ProxyHop>),
 }
 
 impl UpstreamProxy {
+    /// Parses a unified `--proxy` spec: `"direct"` / `""`, `"auto"`, single URI (`http://`,
+    /// `ntlm://`, `socks5://`), or semicolon/comma-separated multi-hop chain.
+    pub fn parse_spec(spec: &str) -> Result<Self, TransportError> {
+        let s = spec.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("direct") || s.eq_ignore_ascii_case("none") {
+            return Ok(Self::Direct);
+        }
+        if s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("system") {
+            return Ok(Self::Auto);
+        }
+        let hops = parse_proxy_chain(s)?;
+        if hops.len() == 1 {
+            return Ok(match hops.into_iter().next().unwrap() {
+                ProxyHop::Socks5 {
+                    proxy_addr,
+                    username,
+                    password,
+                } => Self::Socks5 {
+                    proxy_addr,
+                    username,
+                    password,
+                },
+                ProxyHop::HttpConnect {
+                    proxy_addr,
+                    auth: HttpProxyAuth::None,
+                } => Self::HttpConnect { proxy_addr },
+                ProxyHop::HttpConnect { proxy_addr, auth } => {
+                    Self::HttpConnectAuth { proxy_addr, auth }
+                }
+            });
+        }
+        Ok(Self::Chain(hops))
+    }
+
     pub fn from_cli_options(socks: &str, user: &str, pass: &str, http: &str) -> Self {
         if !socks.is_empty() {
             Self::Socks5 {
@@ -83,9 +127,9 @@ impl UpstreamProxy {
                 password: pass.to_string(),
             }
         } else if !http.is_empty() {
-            Self::HttpConnect {
+            Self::parse_spec(http).unwrap_or_else(|_| Self::HttpConnect {
                 proxy_addr: http.to_string(),
-            }
+            })
         } else {
             Self::Direct
         }

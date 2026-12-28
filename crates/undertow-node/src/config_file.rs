@@ -34,6 +34,7 @@ pub struct NodeNetworkSection {
     pub rehost: Option<String>,
     pub report: Option<String>,
     pub connect_endpoints: Option<Vec<String>>,
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

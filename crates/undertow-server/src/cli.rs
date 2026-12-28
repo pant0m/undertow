@@ -36,9 +36,13 @@ pub struct CliArgs {
     #[arg(long = "socks5-proxyp", default_value = "")]
     pub socks5_proxyp: String,
 
-    /// HTTP CONNECT proxy address for active connections (ip:port)
+    /// HTTP CONNECT proxy address for active connections (ip:port or URI)
     #[arg(long = "http-proxy", default_value = "")]
     pub http_proxy: String,
+
+    /// Unified upstream egress proxy spec (`auto`, `http://`, `ntlm://`, `socks5://`, or `;`-separated chain)
+    #[arg(long = "proxy", default_value = "")]
+    pub proxy: String,
 
     /// Downstream wire mode: raw, ws, wss, grpc, grpcs, quic, icmp, or http (legacy)
     #[arg(long = "down", default_value = "raw")]

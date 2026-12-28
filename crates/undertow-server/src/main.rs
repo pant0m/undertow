@@ -147,12 +147,17 @@ async fn main() -> Result<()> {
         );
     }
 
-    let proxy = UpstreamProxy::from_cli_options(
-        &args.socks5_proxy,
-        &args.socks5_proxyu,
-        &args.socks5_proxyp,
-        &args.http_proxy,
-    );
+    let proxy = if !args.proxy.trim().is_empty() {
+        UpstreamProxy::parse_spec(&args.proxy)
+            .map_err(|e| anyhow::anyhow!("invalid --proxy spec: {e}"))?
+    } else {
+        UpstreamProxy::from_cli_options(
+            &args.socks5_proxy,
+            &args.socks5_proxyu,
+            &args.socks5_proxyp,
+            &args.http_proxy,
+        )
+    };
 
     let web_enabled = args.web_console || args.web_manage || explicit_flags.contains("web-bind");
     let mode = match (&args.listen, args.connect.as_slice()) {

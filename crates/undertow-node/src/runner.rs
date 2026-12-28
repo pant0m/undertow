@@ -85,12 +85,17 @@ pub async fn build_node_config(
     };
 
     let domain = resolve_tls_domain(&args.domain, args.connect.as_deref());
-    let proxy = UpstreamProxy::from_cli_options(
-        &args.socks5_proxy,
-        &args.socks5_proxyu,
-        &args.socks5_proxyp,
-        &args.http_proxy,
-    );
+    let proxy = if !args.proxy.trim().is_empty() {
+        UpstreamProxy::parse_spec(&args.proxy)
+            .map_err(|e| anyhow::anyhow!("invalid --proxy spec: {e}"))?
+    } else {
+        UpstreamProxy::from_cli_options(
+            &args.socks5_proxy,
+            &args.socks5_proxyu,
+            &args.socks5_proxyp,
+            &args.http_proxy,
+        )
+    };
 
     let upstream = EndpointConfig {
         wire_mode: WireMode::parse(&args.up),

@@ -23,7 +23,7 @@ use crate::preauth::{
     active_handshake_auto, passive_handshake_auto, passive_handshake_auto_prefix, HandshakeOutcome,
     HANDSHAKE_M1_LEN,
 };
-use crate::proxy::{dial_via_http_connect, dial_via_socks5};
+use crate::proxy::dial_via_upstream_proxy;
 #[cfg(feature = "quic")]
 use crate::quic::{quic_connect_bi, QuicBiStream, QuicListener};
 #[cfg(feature = "quic")]
@@ -212,29 +212,7 @@ impl EndpointConfig {
             }
         }
 
-        let tcp = match &self.proxy {
-            UpstreamProxy::Direct => tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                TcpStream::connect(target_addr),
-            )
-            .await
-            .map_err(|_| TransportError::Timeout)??,
-            UpstreamProxy::Socks5 {
-                proxy_addr,
-                username,
-                password,
-            } => {
-                let creds = if username.is_empty() && password.is_empty() {
-                    None
-                } else {
-                    Some((username.as_str(), password.as_str()))
-                };
-                dial_via_socks5(proxy_addr, target_addr, creds).await?
-            }
-            UpstreamProxy::HttpConnect { proxy_addr } => {
-                dial_via_http_connect(proxy_addr, target_addr).await?
-            }
-        };
+        let tcp = dial_via_upstream_proxy(&self.proxy, target_addr).await?;
 
         let mut stream = self.wrap_client_tcp(tcp, client_tls).await?;
         let outcome = match hs_choice {
@@ -665,29 +643,7 @@ impl EndpointConfig {
             }
         }
 
-        let tcp = match &self.proxy {
-            UpstreamProxy::Direct => tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                TcpStream::connect(target_addr),
-            )
-            .await
-            .map_err(|_| TransportError::Timeout)??,
-            UpstreamProxy::Socks5 {
-                proxy_addr,
-                username,
-                password,
-            } => {
-                let creds = if username.is_empty() && password.is_empty() {
-                    None
-                } else {
-                    Some((username.as_str(), password.as_str()))
-                };
-                dial_via_socks5(proxy_addr, target_addr, creds).await?
-            }
-            UpstreamProxy::HttpConnect { proxy_addr } => {
-                dial_via_http_connect(proxy_addr, target_addr).await?
-            }
-        };
+        let tcp = dial_via_upstream_proxy(&self.proxy, target_addr).await?;
         let mut stream = self.wrap_client_tcp(tcp, None).await?;
         active_enroll(
             &mut stream,

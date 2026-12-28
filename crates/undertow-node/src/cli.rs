@@ -104,9 +104,13 @@ pub struct NodeArgs {
     #[arg(long = "socks5-proxyp", default_value = "")]
     pub socks5_proxyp: String,
 
-    /// HTTP CONNECT proxy address for upstream active connections (ip:port)
+    /// HTTP CONNECT proxy address for upstream active connections (ip:port or URI)
     #[arg(long = "http-proxy", default_value = "")]
     pub http_proxy: String,
+
+    /// Unified upstream egress proxy spec: `auto`, `http://[u:p@]h:p`, `ntlm://[DOM\\u:p@]h:p`, `socks5://...`, or `;`-separated multi-hop chain
+    #[arg(long = "proxy", default_value = "")]
+    pub proxy: String,
 
     /// SO_REUSEPORT host IP for port reuse (requires --report)
     #[arg(long = "rehost", default_value = "")]
@@ -383,6 +387,11 @@ pub fn parse_loaded_args(raw_os: Vec<std::ffi::OsString>) -> Result<LoadedNodeAr
             if let Some(v) = &net.report {
                 if !has("report") {
                     args.report = v.clone();
+                }
+            }
+            if let Some(v) = &net.proxy {
+                if !has("proxy") {
+                    args.proxy = v.clone();
                 }
             }
         }
