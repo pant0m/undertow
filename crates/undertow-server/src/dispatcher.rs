@@ -96,10 +96,13 @@ pub(crate) async fn handle_inbound(inner: Arc<ControllerInner>, header: Header, 
             username,
             hostname,
             memo,
+            os,
+            arch,
+            lan_ips,
             ..
         } => {
             // Bind strictly to authenticated `header.sender` so a node cannot overwrite another node's metadata.
-            if inner.update_node_detail(&sender, username, hostname, memo) {
+            if inner.update_node_detail(&sender, username, hostname, memo, (os, arch, lan_ips)) {
                 inner.bump_epoch();
                 inner.notify_event(ControllerEvent::NodeDetailUpdated {
                     uuid: sender.clone(),

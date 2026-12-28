@@ -137,7 +137,9 @@ pub async fn get_nodes(
             let hit = n.uuid.to_ascii_lowercase().contains(q)
                 || n.current_hostname.to_ascii_lowercase().contains(q)
                 || n.memo.to_ascii_lowercase().contains(q)
-                || n.current_ip.to_ascii_lowercase().contains(q);
+                || n.current_ip.to_ascii_lowercase().contains(q)
+                || n.os.to_ascii_lowercase().contains(q)
+                || n.lan_ips.iter().any(|ip| ip.to_ascii_lowercase().contains(q));
             if !hit {
                 continue;
             }
@@ -162,6 +164,9 @@ pub async fn get_nodes(
             numeric_id: n.id_num,
             parent_id,
             ip: n.current_ip.clone(),
+            os: n.os.clone(),
+            arch: n.arch.clone(),
+            lan_ips: n.lan_ips.clone(),
             user: n.current_user.clone(),
             hostname: n.current_hostname.clone(),
             memo: n.memo.clone(),
@@ -215,6 +220,9 @@ pub async fn get_node_detail(
         numeric_id: n.id_num,
         parent_id,
         ip: n.current_ip.clone(),
+        os: n.os.clone(),
+        arch: n.arch.clone(),
+        lan_ips: n.lan_ips.clone(),
         user: n.current_user.clone(),
         hostname: n.current_hostname.clone(),
         memo: n.memo.clone(),

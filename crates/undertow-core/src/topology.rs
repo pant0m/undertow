@@ -12,6 +12,9 @@ pub struct NodeRecord {
     pub current_hostname: String,
     pub current_ip: String,
     pub memo: String,
+    pub os: String,
+    pub arch: String,
+    pub lan_ips: Vec<String>,
 }
 
 impl NodeRecord {
@@ -30,6 +33,9 @@ impl NodeRecord {
             current_hostname: String::new(),
             current_ip: ip.into(),
             memo: String::new(),
+            os: String::new(),
+            arch: String::new(),
+            lan_ips: Vec::new(),
         }
     }
 }
@@ -194,6 +200,26 @@ impl Topology {
                     node.memo.clone(),
                 ),
             );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn update_sys_info(
+        &mut self,
+        uuid: &str,
+        os: impl Into<String>,
+        arch: impl Into<String>,
+        lan_ips: Vec<String>,
+    ) -> bool {
+        let Some(id_num) = self.id_for_uuid(uuid) else {
+            return false;
+        };
+        if let Some(node) = self.nodes.get_mut(&id_num) {
+            node.os = os.into();
+            node.arch = arch.into();
+            node.lan_ips = lan_ips;
             true
         } else {
             false

@@ -7,6 +7,7 @@ pub mod handlers;
 pub mod handshake;
 pub mod lifecycle_state;
 pub mod log_file;
+pub mod net_info;
 pub(crate) mod registries;
 pub mod router;
 pub mod runner;

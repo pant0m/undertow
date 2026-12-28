@@ -998,16 +998,24 @@
     return fallbackPort;
   }
 
+  function fmtHostPort(host, port) {
+    const h = String(host || '').trim();
+    if (!h) return '';
+    return (h.includes(':') && !h.startsWith('[')) ? (`[${h}]:${port}`) : `${h}:${port}`;
+  }
+
   function computeCascadeCliCmd(m, shortTag, isPassiveChild) {
     const fleet = (st.snapshot && st.snapshot.fleet) || {};
     const requireCert = !!fleet.require_cert;
     const serverPub = fleet.server_pubkey || '<控制端根公钥>';
     const nd = (st.nodes || []).find((n) => n.id === m.nodeId);
     const parentHost = stripPeerPort(nd && nd.ip);
+    const lanIps = (nd && Array.isArray(nd.lan_ips)) ? nd.lan_ips : [];
     const listenPort = extractPort(isPassiveChild ? m.connectAddr : m.listenAddr, '9009');
+    const bestHost = lanIps.length ? lanIps[0] : parentHost;
     const defTarget = isPassiveChild
       ? ('0.0.0.0:' + listenPort)
-      : (parentHost ? (parentHost + ':' + listenPort) : ('<' + shortTag + '可达IP>:' + listenPort));
+      : (bestHost ? fmtHostPort(bestHost, listenPort) : ('<' + shortTag + '可达IP>:' + listenPort));
     const targetVal = m.childTarget !== undefined ? m.childTarget : defTarget;
     const bundleFile = (m.childCert && m.childCert.bundle_filename) || 'node-<uuid>.bundle';
     const tlsFlag = m.childTls ? ' --tls-enable' : '';
@@ -1015,7 +1023,7 @@
     const cliCmd = requireCert
       ? `undertow-node ${flagAddr} --id-file node.id --node-bundle ${bundleFile} --server-pubkey ${serverPub}${tlsFlag} --daemon`
       : `undertow-node ${flagAddr} --secret-file secret.txt --server-pubkey ${serverPub}${tlsFlag} --daemon`;
-    return { requireCert, listenPort, defTarget, targetVal, cliCmd };
+    return { requireCert, listenPort, defTarget, targetVal, cliCmd, lanIps, parentHost };
   }
 
   function syncCascadeCliPreview() {
@@ -1036,14 +1044,26 @@
 
   function buildCascadeChildHelper(m, shortTag, isPassiveChild) {
     const canFleet = h.hasCap('fleet_admin');
-    const { requireCert, listenPort, defTarget, targetVal, cliCmd } = computeCascadeCliCmd(m, shortTag, isPassiveChild);
+    const { requireCert, listenPort, defTarget, targetVal, cliCmd, lanIps, parentHost } = computeCascadeCliCmd(m, shortTag, isPassiveChild);
     const osKey = m.childOs === 'ps' ? 'ps' : 'posix';
     const activePaste = osKey === 'ps' ? (m.childPastePs || '') : (m.childPasteSh || '');
     const initCmd = 'undertow-node --init-identity node.id';
     const targetLabel = isPassiveChild ? '下级被动监听地址' : `下级连接的 ${shortTag} 地址`;
     const targetHint = isPassiveChild
       ? '下级节点监听此端口，等待上级主动连入。'
-      : `若下级在纯内网，请改为 ${shortTag} 的内网可达 IP:${listenPort}。`;
+      : (lanIps.length ? `已自动优先填入 ${shortTag} 内网 IP，点击下方地址可一键切换。` : `若下级在纯内网，请改为 ${shortTag} 的内网可达 IP:${listenPort}。`);
+    const ipCandidates = [];
+    if (!isPassiveChild) {
+      const seenCand = new Set();
+      for (const ip of lanIps) {
+        const hp = fmtHostPort(ip, listenPort);
+        if (hp && !seenCand.has(hp)) { seenCand.add(hp); ipCandidates.push({ label: '内网 ' + hp, addr: hp }); }
+      }
+      if (parentHost) {
+        const php = fmtHostPort(parentHost, listenPort);
+        if (php && !seenCand.has(php)) { seenCand.add(php); ipCandidates.push({ label: '来源 ' + php, addr: php }); }
+      }
+    }
     const issuePrimary = !!(m.done && !m.childCert);
     const pastePrimary = !!(m.done && m.childCert && !activePaste);
 
@@ -1095,6 +1115,7 @@
       <div class="field">
         <label for="cas-child-target">${esc(targetLabel)}</label>
         <input id="cas-child-target" class="input mono" value="${esc(targetVal)}" placeholder="${esc(defTarget)}">
+        ${ipCandidates.length ? `<div class="ip-chips">${ipCandidates.map((c) => `<button class="ip-chip mono${targetVal === c.addr ? ' active' : ''}" data-act="cas-pick-ip" data-ip="${esc(c.addr)}">${esc(c.label)}</button>`).join('')}</div>` : ''}
         <span class="xs">${esc(targetHint)}</span>
       </div>
       <label class="row"><input id="cas-child-tls" type="checkbox" ${m.childTls ? 'checked' : ''}><span>启用传输层 TLS（${shortTag} 若为旧版 WSS 节点且握手失败时勾选）</span></label>
@@ -3388,7 +3409,7 @@
       'sk-portmode', 'sk-submit', 'pl-portmode', 'pl-submit', 'tun-submit', 'tun-route-submit',
       'acct-submit', 'wh-submit',
       'mm-portmode', 'mm-kind', 'mm-submit',
-      'cas-mode', 'cas-submit', 'cas-back', 'cas-issue-cert', 'cas-copy-paste', 'cas-os',
+      'cas-mode', 'cas-submit', 'cas-back', 'cas-issue-cert', 'cas-copy-paste', 'cas-os', 'cas-pick-ip',
       'ls-scope', 'ls-submit', 'dl-submit',
       'acl-submit', 'ic-submit', 'ob-mode', 'ob-cdn-proto', 'ob-issue',
       'rev-confirm', 'shutdown-confirm', 'rg-submit', 'sn-preview', 'sn-import'
@@ -3802,6 +3823,18 @@
         const g = $('#cas-connect-guide');
         if (g) st.modal.connectGuideOpen = g.open;
         renderModalLayer({ animateBody: false, segKey: 'cas-os', focusSel: '[data-act="cas-os:' + st.modal.childOs + '"]' });
+      }
+      else if (k === 'cas-pick-ip') {
+        const picked = el.dataset.ip || '';
+        if (!picked) return;
+        st.modal.childTarget = picked;
+        st.modal.childCert = null;
+        st.modal.childPasteSh = '';
+        st.modal.childPastePs = '';
+        st.modal.childDelivered = false;
+        const g = $('#cas-connect-guide');
+        if (g) st.modal.connectGuideOpen = g.open;
+        renderModalLayer({ animateBody: false, focusSel: '#cas-child-target' });
       }
       else if (k === 'cas-issue-cert') {
         const pubEl = $('#cas-child-pub');

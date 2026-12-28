@@ -241,6 +241,9 @@ pub enum Message {
         username: String,
         hostname: String,
         memo: String,
+        os: String,
+        arch: String,
+        lan_ips: Vec<String>,
     },
     MyMemo {
         memo: String,
@@ -543,11 +546,23 @@ impl Message {
                 username,
                 hostname,
                 memo,
+                os,
+                arch,
+                lan_ips,
             } => {
                 put_str_u16(&mut buf, uuid)?;
                 put_str_u64(&mut buf, username);
                 put_str_u64(&mut buf, hostname);
                 put_str_u64(&mut buf, memo);
+                if !os.is_empty() || !arch.is_empty() || !lan_ips.is_empty() {
+                    put_str_u16(&mut buf, os)?;
+                    put_str_u16(&mut buf, arch)?;
+                    let cnt = lan_ips.len().min(32);
+                    buf.put_u16(cnt as u16);
+                    for ip in lan_ips.iter().take(cnt) {
+                        put_str_u16(&mut buf, ip)?;
+                    }
+                }
             }
             Self::MyMemo { memo } => {
                 put_str_u64(&mut buf, memo);
@@ -762,12 +777,38 @@ impl Message {
             CHILD_UUID_RES => Self::ChildUuidRes {
                 uuid: read_str_u16(&mut src)?,
             },
-            MY_INFO => Self::MyInfo {
-                uuid: read_str_u16(&mut src)?,
-                username: read_str_u64(&mut src)?,
-                hostname: read_str_u64(&mut src)?,
-                memo: read_str_u64(&mut src)?,
-            },
+            MY_INFO => {
+                let uuid = read_str_u16(&mut src)?;
+                let username = read_str_u64(&mut src)?;
+                let hostname = read_str_u64(&mut src)?;
+                let memo = read_str_u64(&mut src)?;
+                let (os, arch, lan_ips) = if src.is_empty() {
+                    (String::new(), String::new(), Vec::new())
+                } else {
+                    let os = read_str_u16(&mut src)?;
+                    let arch = read_str_u16(&mut src)?;
+                    let cnt = usize::from(read_u16(&mut src)?).min(32);
+                    let mut ips = Vec::with_capacity(cnt);
+                    for _ in 0..cnt {
+                        let ip = read_str_u16(&mut src)?;
+                        if ip.len() <= 64 && ip.is_ascii() && !ip.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                            ips.push(ip);
+                        }
+                    }
+                    let os_clean = if os.len() <= 64 { os } else { String::new() };
+                    let arch_clean = if arch.len() <= 64 { arch } else { String::new() };
+                    (os_clean, arch_clean, ips)
+                };
+                Self::MyInfo {
+                    uuid,
+                    username,
+                    hostname,
+                    memo,
+                    os,
+                    arch,
+                    lan_ips,
+                }
+            }
             MY_MEMO => Self::MyMemo {
                 memo: read_str_u64(&mut src)?,
             },
@@ -1401,6 +1442,9 @@ mod tests {
                 username: "operator".into(),
                 hostname: "relay-01".into(),
                 memo: "edge".into(),
+                os: "linux".into(),
+                arch: "amd64".into(),
+                lan_ips: vec!["10.0.1.15".into(), "192.168.50.8".into()],
             },
             Message::MyMemo {
                 memo: "updated-note".into(),
@@ -1619,5 +1663,27 @@ mod tests {
                 InboundFrame::Forward { .. } => panic!("expected local decoded frame"),
             }
         }
+    }
+
+    #[test]
+    fn my_info_legacy_four_field_wire_decodes_cleanly() {
+        let mut legacy = BytesMut::new();
+        put_str_u16(&mut legacy, "a1b2c3d4e5").unwrap();
+        put_str_u64(&mut legacy, "root");
+        put_str_u64(&mut legacy, "old-box");
+        put_str_u64(&mut legacy, "note");
+        let decoded = Message::decode_payload(msg_type::MY_INFO, &legacy).unwrap();
+        assert_eq!(
+            decoded,
+            Message::MyInfo {
+                uuid: "a1b2c3d4e5".into(),
+                username: "root".into(),
+                hostname: "old-box".into(),
+                memo: "note".into(),
+                os: String::new(),
+                arch: String::new(),
+                lan_ips: Vec::new(),
+            }
+        );
     }
 }

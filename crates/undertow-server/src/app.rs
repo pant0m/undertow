@@ -220,11 +220,15 @@ impl ControllerInner {
         username: String,
         hostname: String,
         memo: String,
+        sys: (String, String, Vec<String>),
     ) -> bool {
-        self.topology
-            .write()
-            .unwrap()
-            .update_detail(uuid, username, hostname, memo)
+        let mut topo = self.topology.write().unwrap();
+        let ok = topo.update_detail(uuid, username, hostname, memo);
+        let (os, arch, lan_ips) = sys;
+        if ok && (!os.is_empty() || !arch.is_empty() || !lan_ips.is_empty()) {
+            topo.update_sys_info(uuid, os, arch, lan_ips);
+        }
+        ok
     }
 
     pub(crate) fn add_child_node(

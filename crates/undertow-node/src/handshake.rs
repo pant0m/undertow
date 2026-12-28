@@ -252,11 +252,16 @@ async fn complete_passive_hi(
 
 pub fn build_my_info_message(uuid: &str, memo: &str) -> Message {
     let (hostname, username) = system_host_and_user();
+    let (os, arch) = crate::net_info::system_os_arch();
+    let lan_ips = crate::net_info::system_lan_ips();
     Message::MyInfo {
         uuid: uuid.to_string(),
         username,
         hostname,
         memo: memo.to_string(),
+        os,
+        arch,
+        lan_ips,
     }
 }
 

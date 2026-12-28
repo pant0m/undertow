@@ -24,7 +24,6 @@ anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
 hex.workspace = true
-nix = { workspace = true, features = ["signal"] }
 rustix = { workspace = true, features = ["process", "fs", "std"] }
 russh = { workspace = true, optional = true }
 serde.workspace = true
@@ -37,6 +36,9 @@ tracing-subscriber.workspace = true
 undertow-core.workspace = true
 undertow-protocol.workspace = true
 undertow-transport = { workspace = true, default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["signal", "net"] }
 
 [dev-dependencies]
 sha2.workspace = true

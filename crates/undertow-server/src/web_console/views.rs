@@ -97,6 +97,12 @@ pub struct NodeView {
     pub numeric_id: usize,
     pub parent_id: Option<String>,
     pub ip: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub os: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arch: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_ips: Vec<String>,
     pub user: String,
     pub hostname: String,
     pub memo: String,

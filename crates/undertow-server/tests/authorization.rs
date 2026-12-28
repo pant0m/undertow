@@ -187,6 +187,9 @@ async fn rogue_node_cannot_kick_sibling_or_overwrite_sibling_metadata_or_claim_p
             username: "spoofed".into(),
             hostname: "spoofed-host".into(),
             memo: "spoofed-memo".into(),
+            os: String::new(),
+            arch: String::new(),
+            lan_ips: Vec::new(),
         })
         .await
         .unwrap();

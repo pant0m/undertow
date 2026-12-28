@@ -138,7 +138,7 @@ window.UTViews.topologyBody = function (st, h) {
     return d;
   };
   const q = (st.search || '').trim().toLowerCase();
-  const filtered = nodes.filter((n) => !q || n.id.toLowerCase().includes(q) || (n.hostname || '').toLowerCase().includes(q) || (n.memo || '').toLowerCase().includes(q) || (n.ip || '').toLowerCase().includes(q));
+  const filtered = nodes.filter((n) => !q || n.id.toLowerCase().includes(q) || (n.hostname || '').toLowerCase().includes(q) || (n.memo || '').toLowerCase().includes(q) || (n.ip || '').toLowerCase().includes(q) || (n.os || '').toLowerCase().includes(q) || (n.lan_ips || []).some((ip) => ip.toLowerCase().includes(q)));
   if (!st.selectedId && nodes[0]) st.selectedId = nodes[0].id;
 
   const tiers = [[], [], []];
@@ -349,7 +349,9 @@ window.UTViews.topologyDrawer = function (st, h) {
       <dl class="kv">
         <dt>上级链路</dt><dd>${sel.parent_id && byId[sel.parent_id] ? esc('#' + byId[sel.parent_id].numeric_id + ' ' + (byId[sel.parent_id].hostname || sel.parent_id)) : '控制中心（直连根链路）'}</dd>
         <dt>用户@主机</dt><dd class="mono">${esc(sel.user)}@${esc(sel.hostname)}</dd>
-        <dt>节点 IP</dt><dd class="mono">${esc(sel.ip)}</dd>
+        ${(sel.os || sel.arch) ? `<dt>系统架构</dt><dd class="mono">${esc([sel.os, sel.arch].filter(Boolean).join(' · '))}</dd>` : ''}
+        <dt>连接来源 IP</dt><dd class="mono">${esc(sel.ip)}</dd>
+        ${(sel.lan_ips && sel.lan_ips.length) ? `<dt>网卡内网 IP</dt><dd><div class="ip-chips">${sel.lan_ips.map((ip) => `<button class="ip-chip mono" data-copy="${esc(ip)}" title="点击复制 IP">${esc(ip)}</button>`).join('')}</div></dd>` : ''}
         <dt>延迟 / 本次重连</dt><dd class="mono">${sel.rtt_ms !== null && sel.rtt_ms !== undefined ? esc(sel.rtt_ms) + ' ms' : '未测量'} · ${esc(sel.reconnect_count || 0)} 次</dd>
         <dt>公钥指纹</dt><dd class="mono">${esc(sel.pubkey_fingerprint || '未上报')}</dd>
         <dt>证书序号</dt><dd class="mono">${esc(sel.cert_serial || '无（兼容 PSK）')}</dd>
