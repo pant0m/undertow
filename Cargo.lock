@@ -3298,7 +3298,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "undertow-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "encoding_rs",
@@ -3309,7 +3309,7 @@ dependencies = [
 
 [[package]]
 name = "undertow-crypto"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "lz4_flex",
@@ -3320,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "undertow-node"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3345,7 +3345,7 @@ dependencies = [
 
 [[package]]
 name = "undertow-protocol"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "hex",
@@ -3355,7 +3355,7 @@ dependencies = [
 
 [[package]]
 name = "undertow-server"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3393,7 +3393,7 @@ dependencies = [
 
 [[package]]
 name = "undertow-transport"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "bytes",
