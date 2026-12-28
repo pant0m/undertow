@@ -308,7 +308,7 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
 
     let (admin_sid, admin_csrf) = login_cookie_and_csrf(port, admin_tok).await;
     let (op_sid, op_csrf) = login_cookie_and_csrf(port, op_tok).await;
-    let (view_sid, _) = login_cookie_and_csrf(port, viewer_tok).await;
+    let (view_sid, view_csrf) = login_cookie_and_csrf(port, viewer_tok).await;
     let admin_ck = format!("ut_session={admin_sid}");
     let op_ck = format!("ut_session={op_sid}");
     let view_ck = format!("ut_session={view_sid}");
@@ -1024,6 +1024,70 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         (st_bad_tok, bad_tok_body),
         (st_plain_probe, plain_probe_body),
         "bad _utb token must be behaviorally indistinguishable from an unrelated probe"
+    );
+
+    // P3-B) Hosted binary catalog API & one-click direct push to online node (catalog file preserved!)
+    let (st_nb, _, nb_body) = http_req(port, "GET", "/api/v1/node-bins", &[("Cookie", &op_ck)], &[]).await;
+    assert_eq!(st_nb, 200, "GET /api/v1/node-bins failed: {nb_body}");
+    let nb_json: Value = serde_json::from_str(&nb_body).unwrap();
+    assert!(
+        nb_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["platform"].as_str() == Some("linux-amd64") && i["sha256_hex"].as_str() == Some(exp_bin_sha.as_str())),
+        "expected linux-amd64 in /api/v1/node-bins: {nb_body}"
+    );
+    // Viewer forbidden from pushing binary; bad platform returns 400.
+    let (st_vpush, _, _) = http_req(
+        port,
+        "POST",
+        &format!("/api/v1/nodes/{node_uuid}/push-binary"),
+        &[("Cookie", &view_ck), ("Origin", &origin), ("X-Undertow-CSRF", &view_csrf), ("Content-Type", "application/json")],
+        br#"{"platform":"linux-amd64","remote_path":"/tmp/x"}"#,
+    )
+    .await;
+    assert_eq!(st_vpush, 403, "viewer must be forbidden from push-binary");
+    let (st_badplat, _, _) = http_req(
+        port,
+        "POST",
+        &format!("/api/v1/nodes/{node_uuid}/push-binary"),
+        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        br#"{"platform":"../etc/passwd","remote_path":"/tmp/x"}"#,
+    )
+    .await;
+    assert_eq!(st_badplat, 400, "invalid platform traversal must return 400");
+    let pushed_dest = dir.path.join("pushed_node_bin");
+    let (st_push, _, push_body) = http_req(
+        port,
+        "POST",
+        &format!("/api/v1/nodes/{node_uuid}/push-binary"),
+        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        serde_json::json!({
+            "platform": "linux-amd64",
+            "remote_path": pushed_dest.to_string_lossy()
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(st_push, 202, "push-binary failed: {push_body}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(got) = std::fs::read(&pushed_dest) {
+            if got == fake_bin_bytes {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pushed node binary to land on node"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        fake_node_bins.join("undertow-node-linux-amd64").exists(),
+        "catalog binary on server must NEVER be deleted after push completes"
     );
 
     let (st_del_ws, _, _) = http_req(

@@ -166,6 +166,7 @@ window.UTViews.security = function (st, h) {
     if (d.startsWith('pool_failover')) return '代理池故障转移';
     if (d.startsWith('web_proxy_pool_created')) return '新建代理池';
     if (d.startsWith('proxy_pool ')) return '代理池已启动';
+    if (d.startsWith('web_node_bin_push_started:')) return '直推节点程序 (' + d.slice(26) + ')';
     if (d.startsWith('web_listener_added:')) return '新增监听 (' + d.split(':')[1].toUpperCase() + ')';
     if (d.startsWith('server_listener_started:')) return '启动监听 (' + d.split(':')[1].toUpperCase() + ')';
     if (d.startsWith('web_active_dial_added:')) return '新增主动连入 (' + d.split(':')[1].toUpperCase() + ')';

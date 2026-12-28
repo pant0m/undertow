@@ -227,6 +227,12 @@ pub fn build_router(state: SharedWebState) -> Router {
             "/api/v1/jobs/{job_id}/cancel",
             post(api_files::post_cancel_job),
         )
+        // P3-B Hosted Node Binary Catalog & Direct Push to Online Node
+        .route("/api/v1/node-bins", get(api_files::get_hosted_node_bins))
+        .route(
+            "/api/v1/nodes/{id}/push-binary",
+            post(api_files::post_push_node_binary),
+        )
         // V4 Isolated API-Key Dynamic IP Allowlist (curl knock + OpenResty stream check)
         .route(
             "/api/v1/allowlist/knock",

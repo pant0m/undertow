@@ -58,6 +58,19 @@ window.UTViews.files = function (st, h) {
             <div class="field"><label for="ft-dl-remote">节点文件路径</label><input id="ft-dl-remote" class="input mono" value="${esc(st.fileDownloadRemote || '')}" placeholder="例如 /var/log/app.log"></div>
             <button class="btn primary${st.fileDownloadBusy ? ' is-busy' : ''}" data-act="do-download" ${(targetOnline && !st.fileDownloadBusy) ? '' : 'disabled'}>开始拉取</button>
           `}
+          ${(st.nodeBins || []).length ? `<details class="details-box" ${st.pushBinOpen ? 'open' : ''}>
+            <summary>从控制端托管库一键推送 undertow-node</summary>
+            <div class="details-body">
+              <p class="xs">直接从服务端托管目录经加密隧道推送到所选节点，无需经本机中转。</p>
+              <div class="field"><label for="ft-bin-plat">节点程序架构</label>
+                <select id="ft-bin-plat" class="select">
+                  ${st.nodeBins.map((b) => `<option value="${esc(b.platform)}" ${(st.pushBinPlat || st.nodeBins[0].platform) === b.platform ? 'selected' : ''}>${esc(b.platform)} (${esc(h.fmtBytes(b.size_bytes))})</option>`).join('')}
+                </select>
+              </div>
+              <div class="field"><label for="ft-bin-path">节点保存路径（留空自动命名）</label><input id="ft-bin-path" class="input mono" value="${esc(st.pushBinPath || '')}" placeholder="例如 /tmp/undertow-node-linux-amd64"></div>
+              <button class="btn sm${st.pushBinBusy ? ' is-busy' : ''}" data-act="do-push-bin" ${(targetOnline && !st.pushBinBusy) ? '' : 'disabled'}>推送到所选节点</button>
+            </div>
+          </details>` : ''}
         `}
       </div>
     </section>

@@ -114,6 +114,11 @@
     desiredTunnels: [],
     jobs: [],
     jobsMeta: null,
+    nodeBins: [],
+    pushBinPlat: '',
+    pushBinPath: '',
+    pushBinBusy: false,
+    pushBinOpen: false,
     allowlist: null,
     telemetry: null,
     webhooks: null,
@@ -582,7 +587,7 @@
     const mySeq = ++refreshSeq;
     refreshInFlight = true;
     try {
-      const [sess, snap, nodesRes, tunRes, jobsRes, allowRes, telRes, whRes, acctRes] = await Promise.all([
+      const [sess, snap, nodesRes, tunRes, jobsRes, allowRes, telRes, whRes, acctRes, binsRes] = await Promise.all([
         apiFetch('/api/v1/session'),
         apiFetch('/api/v1/snapshot'),
         apiFetch('/api/v1/nodes'),
@@ -591,7 +596,8 @@
         apiFetch('/api/v1/allowlist'),
         apiFetch('/api/v1/telemetry/series').catch(() => st.telemetry),
         apiFetch('/api/v1/webhooks').catch(() => st.webhooks),
-        apiFetch('/api/v1/proxy-accounts').catch(() => st.proxyAccounts)
+        apiFetch('/api/v1/proxy-accounts').catch(() => st.proxyAccounts),
+        apiFetch('/api/v1/node-bins').catch(() => ({ items: st.nodeBins }))
       ]);
       if (mySeq !== refreshSeq) return;
       let auditRes = st.audit;
@@ -618,6 +624,7 @@
       st.telemetry = telRes;
       st.webhooks = whRes;
       st.proxyAccounts = acctRes;
+      st.nodeBins = (binsRes && binsRes.items) || [];
       st.audit = auditRes;
       st.refreshFailed = false;
       st.lastRefreshOkMs = Date.now();
@@ -1111,6 +1118,26 @@
       </div>
     `;
 
+    const bins = st.nodeBins || [];
+    const canPushBin = bins.length > 0 && h.hasCap('files_transfer') && isNodeOnline(m.nodeId);
+    const pickedPlat = m.pushPlat || (bins[0] && bins[0].platform) || '';
+    const pushBinHtml = canPushBin ? `<details class="details-box" id="cas-push-bin" ${m.pushBinOpen ? 'open' : ''}>
+      <summary>目标内网机暂无 undertow-node？一键推送到 ${esc(shortTag)}</summary>
+      <div class="details-body">
+        <p class="xs">直接经加密隧道从控制端推送到 ${esc(shortTag)}，随后可在 ${esc(shortTag)} 的 Shell 终端经内网分发给下级。</p>
+        <div class="field"><label for="cas-push-plat">要推送的目标架构</label>
+          <select id="cas-push-plat" class="select">
+            ${bins.map((b) => `<option value="${esc(b.platform)}" ${pickedPlat === b.platform ? 'selected' : ''}>${esc(b.platform)} (${esc(h.fmtBytes(b.size_bytes))})</option>`).join('')}
+          </select>
+        </div>
+        <div class="field"><label for="cas-push-path">${esc(shortTag)} 保存路径（留空自动命名）</label><input id="cas-push-path" class="input mono" value="${esc(m.pushPath || '')}" placeholder="例如 /tmp/undertow-node-${esc(pickedPlat)}"></div>
+        <div class="row wrap gap-sm">
+          <button class="btn sm${m.pushBusy ? ' is-busy' : ''}" data-act="cas-push-bin" ${m.pushBusy ? 'disabled' : ''}>推送到 ${esc(shortTag)}</button>
+          ${m.lastPushJob ? `<span class="xs">已启动推送：<code>${esc(m.lastPushJob)}</code>（可在「文件传输」查看进度）</span>` : ''}
+        </div>
+      </div>
+    </details>` : `<p class="xs">目标内网机暂无 <code>undertow-node</code> 程序？可先通过「文件传输」上传到 ${esc(shortTag)}，再在 ${esc(shortTag)} 的 Shell 终端经内网分发。</p>`;
+
     return `<div class="stack">
       <div class="field">
         <label for="cas-child-target">${esc(targetLabel)}</label>
@@ -1120,7 +1147,7 @@
       </div>
       <label class="row"><input id="cas-child-tls" type="checkbox" ${m.childTls ? 'checked' : ''}><span>启用传输层 TLS（${shortTag} 若为旧版 WSS 节点且握手失败时勾选）</span></label>
       ${certFlow}
-      <p class="xs">目标内网机暂无 <code>undertow-node</code> 程序？可先通过左侧「文件传输」上传到 ${esc(shortTag)}，再在 ${esc(shortTag)} 的 Shell 终端经内网分发。</p>
+      ${pushBinHtml}
     </div>`;
   }
 
@@ -2646,6 +2673,9 @@
     } else if (el.id === 'ft-dl-remote') {
       st.fileDownloadRemote = el.value;
       fileDownloadFormVer += 1;
+    } else if (el.id === 'ft-bin-path') {
+      st.pushBinPath = el.value;
+      st.pushBinOpen = true;
     } else if (el.id === 'ssh-addr' && st.terminal) {
       st.terminal.sshAddr = el.value;
     } else if (el.id === 'ssh-user' && st.terminal) {
@@ -2706,6 +2736,8 @@
       syncCascadeCliPreview();
     } else if (el.id === 'cas-child-pub' && st.modal.type === 'cascade') {
       st.modal.childPub = el.value;
+    } else if (el.id === 'cas-push-path' && st.modal.type === 'cascade') {
+      st.modal.pushPath = el.value;
     } else if (el.id === 'cas-ssh' && st.modal.type === 'cascade') {
       st.modal.sshAddr = el.value;
     } else if (el.id === 'cas-port' && st.modal.type === 'cascade') {
@@ -2793,6 +2825,11 @@
   document.addEventListener('change', (e) => {
     const el = e.target;
     if (!el) return;
+    if (el.id === 'ft-bin-plat') {
+      st.pushBinPlat = el.value;
+      st.pushBinOpen = true;
+      return;
+    }
     if (el.id === 'ft-node') {
       st.fileTargetNode = el.value;
       fileUploadFormVer += 1;
@@ -2879,6 +2916,11 @@
       st.modal.listenMethod = Number(el.value || 0);
       if ($('#cas-addr')) st.modal.listenAddr = $('#cas-addr').value;
       renderModalLayer({ animateBody: false, focusSel: '#cas-method' });
+      return;
+    }
+    if (el.id === 'cas-push-plat' && st.modal.type === 'cascade') {
+      st.modal.pushPlat = el.value;
+      st.modal.pushBinOpen = true;
       return;
     }
     if (el.id === 'cas-auto' && st.modal.type === 'cascade') {
@@ -3409,7 +3451,7 @@
       'sk-portmode', 'sk-submit', 'pl-portmode', 'pl-submit', 'tun-submit', 'tun-route-submit',
       'acct-submit', 'wh-submit',
       'mm-portmode', 'mm-kind', 'mm-submit',
-      'cas-mode', 'cas-submit', 'cas-back', 'cas-issue-cert', 'cas-copy-paste', 'cas-os', 'cas-pick-ip',
+      'cas-mode', 'cas-submit', 'cas-back', 'cas-issue-cert', 'cas-copy-paste', 'cas-os', 'cas-pick-ip', 'cas-push-bin',
       'ls-scope', 'ls-submit', 'dl-submit',
       'acl-submit', 'ic-submit', 'ob-mode', 'ob-cdn-proto', 'ob-issue',
       'rev-confirm', 'shutdown-confirm', 'rg-submit', 'sn-preview', 'sn-import'
@@ -3835,6 +3877,30 @@
         const g = $('#cas-connect-guide');
         if (g) st.modal.connectGuideOpen = g.open;
         renderModalLayer({ animateBody: false, focusSel: '#cas-child-target' });
+      }
+      else if (k === 'cas-push-bin') {
+        const mRef = st.modal;
+        const plat = ($('#cas-push-plat') && $('#cas-push-plat').value) || mRef.pushPlat || ((st.nodeBins[0] && st.nodeBins[0].platform) || '');
+        const rpath = ($('#cas-push-path') && $('#cas-push-path').value.trim()) || (mRef.pushPath || '').trim();
+        if (!plat) { toast('服务端尚未托管任何节点程序'); return; }
+        mRef.pushPlat = plat;
+        mRef.pushPath = rpath;
+        mRef.pushBinOpen = true;
+        mRef.pushBusy = true;
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const res = await apiFetch('/api/v1/nodes/' + encodeURIComponent(mRef.nodeId) + '/push-binary', {
+            method: 'POST',
+            json: { platform: plat, remote_path: rpath }
+          });
+          if (seq === modalReqSeq && st.modal === mRef) {
+            mRef.lastPushJob = res.id || 'ok';
+            mRef.pushBusy = false;
+            renderModalLayer({ animateBody: false });
+          }
+          toast('已开始向节点推送 undertow-node (' + plat + ')');
+          await refreshAll(false);
+        }, () => { mRef.pushBusy = false; renderModalLayer({ animateBody: false }); });
       }
       else if (k === 'cas-issue-cert') {
         const pubEl = $('#cas-child-pub');
@@ -4580,6 +4646,36 @@
         } finally {
           st.fileDownloadBusy = false;
           syncFileTargetSelectInPlace();
+        }
+      }
+      else if (k === 'do-push-bin') {
+        if (st.pushBinBusy) return;
+        const nid = ($('#ft-node') && $('#ft-node').value) || '';
+        if (!nid || !isNodeOnline(nid) || nid !== st.fileTargetNode) {
+          syncFileTargetSelectInPlace();
+          shakeEl($('#ft-node'));
+          toast('目标节点已离线或未确认，请重新选择在线节点');
+          return;
+        }
+        const plat = ($('#ft-bin-plat') && $('#ft-bin-plat').value) || st.pushBinPlat || ((st.nodeBins[0] && st.nodeBins[0].platform) || '');
+        const rpath = ($('#ft-bin-path') && $('#ft-bin-path').value.trim()) || (st.pushBinPath || '').trim();
+        if (!plat) { toast('服务端尚未托管节点程序'); return; }
+        st.pushBinPlat = plat;
+        st.pushBinPath = rpath;
+        st.pushBinOpen = true;
+        st.pushBinBusy = true;
+        try {
+          await withBusy(el, async () => {
+            await apiFetch('/api/v1/nodes/' + encodeURIComponent(nid) + '/push-binary', {
+              method: 'POST',
+              json: { platform: plat, remote_path: rpath }
+            });
+            toast('已开始推送 undertow-node (' + plat + ')');
+            await refreshAll(false);
+          });
+        } finally {
+          st.pushBinBusy = false;
+          renderMain({});
         }
       }
       else if (k === 'cancel-job') {

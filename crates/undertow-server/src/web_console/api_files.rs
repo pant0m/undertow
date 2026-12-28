@@ -51,6 +51,7 @@ struct FileJobEntry {
     view: FileJobView,
     staging_path: PathBuf,
     reserved_bytes: u64,
+    delete_on_cleanup: bool,
     abort: Option<AbortHandle>,
 }
 
@@ -104,7 +105,9 @@ impl FileJobStore {
             {
                 if let Some(rm) = g.jobs.remove(&old_id) {
                     g.reserved_total = g.reserved_total.saturating_sub(rm.reserved_bytes);
-                    let _ = std::fs::remove_file(&rm.staging_path);
+                    if rm.delete_on_cleanup {
+                        let _ = std::fs::remove_file(&rm.staging_path);
+                    }
                 }
             }
         }
@@ -149,7 +152,9 @@ impl FileJobStore {
         e.abort = None;
         g.reserved_total = g.reserved_total.saturating_sub(e.reserved_bytes);
         e.reserved_bytes = 0;
-        let _ = std::fs::remove_file(&e.staging_path);
+        if e.delete_on_cleanup {
+            let _ = std::fs::remove_file(&e.staging_path);
+        }
         match res {
             Ok(bytes) => {
                 e.view.done_bytes = bytes.to_string();
@@ -218,7 +223,9 @@ impl FileJobStore {
         for id in expired {
             if let Some(rm) = g.jobs.remove(&id) {
                 g.reserved_total = g.reserved_total.saturating_sub(rm.reserved_bytes);
-                let _ = std::fs::remove_file(&rm.staging_path);
+                if rm.delete_on_cleanup {
+                    let _ = std::fs::remove_file(&rm.staging_path);
+                }
             }
         }
     }
@@ -360,6 +367,7 @@ pub async fn post_upload_to_node(
             view: view.clone(),
             staging_path: staging_path.clone(),
             reserved_bytes: written_bytes,
+            delete_on_cleanup: true,
             abort: None,
         },
         st.staging_max_bytes,
@@ -438,6 +446,7 @@ pub async fn post_download_from_node(
             view: view.clone(),
             staging_path: staging_path.clone(),
             reserved_bytes: 0,
+            delete_on_cleanup: true,
             abort: None,
         },
         st.staging_max_bytes,
@@ -533,7 +542,9 @@ pub async fn post_cancel_job(
             entry.view.commit_state = "未提交".to_string();
             g.reserved_total = g.reserved_total.saturating_sub(entry.reserved_bytes);
             entry.reserved_bytes = 0;
-            let _ = std::fs::remove_file(&entry.staging_path);
+            if entry.delete_on_cleanup {
+                let _ = std::fs::remove_file(&entry.staging_path);
+            }
         } else if entry.view.ready_for_browser_download {
             entry.view.stage = "已提交至暂存区，取消未生效".to_string();
         }
@@ -563,6 +574,160 @@ async fn create_private_staging_file(path: &Path) -> Result<tokio::fs::File, Api
             .await
     };
     f.map_err(|e| ApiError::unavailable("staging_open_error", format!("创建暂存文件失败：{e}")))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PushBinaryReq {
+    pub platform: String,
+    #[serde(default)]
+    pub remote_path: String,
+}
+
+pub async fn get_hosted_node_bins(
+    State(st): State<SharedWebState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _p = st.authenticate_read(&headers, false)?;
+    let dl_store = st.controller.bootstrap_download_store();
+    let catalog = tokio::task::spawn_blocking(move || dl_store.scan_catalog())
+        .await
+        .map_err(|_| ApiError::unavailable("scan_failed", "扫描服务端托管节点程序失败。"))?;
+    let items: Vec<Value> = crate::services::node_bins::PLATFORM_KEYS
+        .iter()
+        .filter_map(|&plat| catalog.get(plat))
+        .map(|entry| {
+            let filename = entry
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(entry.platform);
+            json!({
+                "platform": entry.platform,
+                "filename": filename,
+                "size_bytes": entry.size_bytes,
+                "sha256_hex": entry.sha256_hex,
+                "is_archive": entry.is_archive,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+pub async fn post_push_node_binary(
+    State(st): State<SharedWebState>,
+    headers: HeaderMap,
+    AxumPath(node_id): AxumPath<String>,
+    Json(req): Json<PushBinaryReq>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let p = st.authenticate_mutation(&headers, OperatorRole::Operator)?;
+    let plat_req = req.platform.trim().to_ascii_lowercase();
+    let Some(&plat_key) = crate::services::node_bins::PLATFORM_KEYS
+        .iter()
+        .find(|&&k| k == plat_req)
+    else {
+        return Err(ApiError::bad_request(
+            "不支持的平台标识，请选择服务端已托管的节点架构。",
+        ));
+    };
+    let node_os = {
+        let topo = st.controller.topology_snapshot();
+        let node = topo
+            .node_by_uuid(&node_id)
+            .ok_or_else(|| ApiError::not_found("目标节点当前不在线。"))?;
+        node.os.clone()
+    };
+
+    let dl_store = st.controller.bootstrap_download_store();
+    let entry = tokio::task::spawn_blocking(move || dl_store.scan_catalog().remove(plat_key))
+        .await
+        .map_err(|_| ApiError::unavailable("scan_failed", "扫描托管节点程序失败。"))?
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "服务端尚未托管 {plat_key} 节点程序，请放入 node-bins 目录。"
+            ))
+        })?;
+
+    let mut remote_path = req.remote_path.trim().to_string();
+    if remote_path.is_empty() {
+        let ext = if plat_key.starts_with("windows-") {
+            ".exe"
+        } else {
+            ""
+        };
+        if node_os.eq_ignore_ascii_case("windows") {
+            remote_path = format!("undertow-node-{plat_key}{ext}");
+        } else {
+            remote_path = format!("/tmp/undertow-node-{plat_key}{ext}");
+        }
+    }
+    if remote_path.len() > 512 || remote_path.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(ApiError::bad_request("远端保存路径包含非法控制字符或超长。"));
+    }
+
+    let job_id = format!(
+        "job_{}",
+        &random_hex_32().map_err(|_| ApiError::unavailable("csprng_failed", "随机数失败"))?[..16]
+    );
+    let short_sha = &entry.sha256_hex[..entry.sha256_hex.len().min(12)];
+    let display_name = format!("undertow-node ({plat_key})");
+    let now = now_unix_ms();
+    let view = FileJobView {
+        id: job_id.clone(),
+        node_id: node_id.clone(),
+        owner: p.actor.clone(),
+        display_name,
+        direction: "upload",
+        stage: "正在从控制端托管库直推至节点".to_string(),
+        total_bytes: entry.size_bytes.to_string(),
+        done_bytes: "0".to_string(),
+        verified_prefix_bytes: "0".to_string(),
+        prefix_check: "待节点回复",
+        whole_check: "服务端已校验 SHA-256",
+        commit_state: "尚未确认".to_string(),
+        browser_receipt: format!("控制端托管直推 · SHA-256 {short_sha}"),
+        ready_for_browser_download: false,
+        cancel_requested: false,
+        created_at_ms: now,
+        expires_at_ms: now.saturating_add(STAGING_TTL_MS),
+    };
+    st.file_jobs.insert_job(
+        FileJobEntry {
+            view: view.clone(),
+            staging_path: entry.path.clone(),
+            reserved_bytes: 0,
+            delete_on_cleanup: false,
+            abort: None,
+        },
+        st.staging_max_bytes,
+    )?;
+
+    let st_bg = st.clone();
+    let jid_bg = job_id.clone();
+    let nid_bg = node_id.clone();
+    let local_str = entry.path.to_string_lossy().into_owned();
+    let handle = tokio::spawn(async move {
+        let st_cb = st_bg.clone();
+        let jid_cb = jid_bg.clone();
+        let cb: ProgressCallback = Arc::new(move |prog: FileProgress| {
+            st_cb.file_jobs.update_progress(&jid_cb, &prog);
+            st_cb.next_event_rev();
+        });
+        let res = st_bg
+            .controller
+            .upload_with_progress(&nid_bg, &local_str, &remote_path, Some(cb))
+            .await
+            .map_err(|e| e.to_string());
+        st_bg.file_jobs.finish_upload(&jid_bg, res);
+        st_bg.next_event_rev();
+    });
+    st.file_jobs.set_abort(&job_id, handle.abort_handle());
+    st.controller.audit_event(
+        AuditEvent::new(AuditAction::OperatorCommand, AuditOutcome::Success)
+            .with_actor(&p.actor)
+            .with_subject(&node_id)
+            .with_detail(&format!("web_node_bin_push_started:{plat_key}")),
+    );
+    Ok((StatusCode::ACCEPTED, Json(json!(view))))
 }
 
 #[allow(dead_code)]
