@@ -15,8 +15,22 @@ window.UTViews.mappings = function (st, h) {
   const pools = (st.snapshot && st.snapshot.proxy_pools) || [];
   const poolsLoadErr = (st.snapshot && st.snapshot.proxy_pools_load_error) || null;
   const tuns = (st.snapshot && st.snapshot.tun_interfaces) || [];
+  const acctRes = st.proxyAccounts || {
+    scope: 'summary_only',
+    require_auth: !!(st.snapshot && st.snapshot.proxy_accounts_require_auth),
+    count: (st.snapshot && st.snapshot.proxy_accounts_count) || 0,
+    enabled_count: 0,
+    load_error: null,
+    items: []
+  };
   const stratLabel = (s) => s === 'failover' ? '主备故障转移' : s === 'round_robin' ? '轮询分摊' : '最低延迟优先';
   const fmtRate = (bps) => !bps ? '不限速' : `${h.fmtBytes(bps)}/s`;
+  const fmtDate = (ms) => {
+    if (!ms) return '永不过期';
+    const d = new Date(Number(ms));
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
 
   const cntSocks = tunnels.filter((t) => t.kind === 'socks').length;
   const cntFwd = tunnels.filter((t) => t.kind === 'forward').length;
@@ -210,6 +224,63 @@ window.UTViews.mappings = function (st, h) {
         </tbody>
       </table>
     </div>` : `<div class="card-body"><p class="xs">在控制端创建虚拟 TUN 网卡并将目标内网 CIDR 路由至任意在线节点或代理池；控制端内置用户态 TCP/UDP 协议栈，节点端完全免 root 即可透明直连内网。</p></div>`}
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="row wrap">
+        <h2>多租户代理账号与配额治理</h2>
+        <span class="tag ${acctRes.count ? 'blue' : ''}">${esc(acctRes.count || 0)} 个账号${acctRes.count ? ` · ${esc(acctRes.enabled_count || 0)} 个可用` : ''}</span>
+        <span class="tag ${acctRes.require_auth ? 'ok' : ''}">${acctRes.require_auth ? '全局强制租户认证' : '兼容无认证入口'}</span>
+      </div>
+      ${canAcl ? `<div class="row wrap">
+        ${acctRes.require_auth
+          ? `<button class="btn sm ${st.armedAct === 'acct-policy:0' ? 'armed' : ''}" data-act="acct-policy:0" data-label="取消全局强制认证" data-armed-label="再按确认取消强制">${st.armedAct === 'acct-policy:0' ? '再按确认取消强制' : '取消全局强制认证'}</button>`
+          : `<button class="btn sm" data-act="acct-policy:1">开启全局强制认证</button>`}
+        <button class="btn sm primary" data-act="open-account-modal">+ 新建租户账号</button>
+      </div>` : ''}
+    </div>
+    ${acctRes.load_error ? `<div class="card-body"><div class="notice red">${esc(acctRes.load_error)}</div></div>` : ''}
+    ${acctRes.scope === 'full' && (acctRes.items || []).length ? `<div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>租户账号 / 备注</th><th>状态 / 有效期</th><th>流量配额 (上行 + 下行)</th><th>并发 / 限速</th><th>授权范围</th>${canAcl ? '<th>操作</th>' : ''}</tr></thead>
+        <tbody>
+          ${acctRes.items.map((a) => {
+            const used = Number(a.used_tx_bytes || 0) + Number(a.used_rx_bytes || 0);
+            const quota = Number(a.quota_bytes || 0);
+            const pct = quota > 0 ? Math.min(100, Math.round((used / quota) * 100)) : 0;
+            const barCls = pct >= 95 ? 'red' : pct >= 80 ? 'warn' : '';
+            const statusTag = !a.enabled
+              ? '<span class="tag">已停用</span>'
+              : a.expired
+                ? '<span class="tag red">已过期</span>'
+                : a.quota_exhausted
+                  ? '<span class="tag red">配额已耗尽</span>'
+                  : '<span class="tag ok">正常可用</span>';
+            const delAct = 'acct-del:' + a.id;
+            const delArmed = st.armedAct === delAct;
+            const scopeParts = [];
+            if ((a.allowed_nodes || []).length) scopeParts.push(`节点/池 ${a.allowed_nodes.length} 个`);
+            if ((a.allowed_cidrs || []).length) scopeParts.push(`CIDR ${a.allowed_cidrs.join(', ')}`);
+            return `<tr>
+              <td><b>${esc(a.username)}</b>${a.note ? `<div class="xs">${esc(a.note)}</div>` : ''}</td>
+              <td>${statusTag}<div class="xs">${esc(fmtDate(a.expires_at_ms))}</div></td>
+              <td>
+                <div class="mono xs">${esc(h.fmtBytes(used))}${quota > 0 ? ` / ${esc(h.fmtBytes(quota))} (${pct}%)` : ' · 不限配额'}</div>
+                ${quota > 0 ? `<svg class="quota-svg" viewBox="0 0 100 6" aria-hidden="true"><rect class="quota-track" x="0" y="0" width="100" height="6" rx="3"/><rect class="quota-fill ${barCls}" x="0" y="0" width="${pct}" height="6" rx="3"/></svg>` : ''}
+              </td>
+              <td><div class="mono xs">${esc(a.active_conns)} / ${esc(a.max_conns)} 连接</div><div class="xs">${esc(fmtRate(a.bandwidth_limit_bps))}${a.denied_conns ? ` · 拒 ${esc(a.denied_conns)}` : ''}</div></td>
+              <td><span class="xs">${scopeParts.length ? esc(scopeParts.join(' · ')) : '全部节点与目标'}</span></td>
+              ${canAcl ? `<td><div class="row gap-sm">
+                <button class="btn link sm" data-act="acct-reset:${esc(a.id)}">清零流量</button>
+                <button class="btn sm" data-act="acct-toggle:${esc(a.id)}:${a.enabled ? '0' : '1'}">${a.enabled ? '停用' : '启用'}</button>
+                <button class="btn danger-outline sm ${delArmed ? 'armed' : ''}" data-act="${esc(delAct)}" data-label="删除" data-armed-label="再按确认删除">${delArmed ? '再按确认删除' : '删除'}</button>
+              </div></td>` : ''}
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>` : `<div class="card-body"><p class="xs">${acctRes.scope === 'summary_only' && acctRes.count ? `当前共有 ${esc(acctRes.count)} 个多租户代理账号（其中 ${esc(acctRes.enabled_count || 0)} 个可用）；详细账号列表与管理仅对具名管理员可见。` : '为团队成员或外部业务分配独立的 SOCKS5 / HTTP 代理凭据（PBKDF2 加密保存，绝不回显明文），按账号限制并发、带宽、总流量配额、有效期与允许访问的节点/网段。'}</p></div>`}
   </section>
 
   <section class="card">

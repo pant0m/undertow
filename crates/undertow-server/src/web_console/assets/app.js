@@ -90,6 +90,7 @@
     mapFilterKind: 'all',
     mapFilterNode: 'all',
     showAllowGuide: false,
+    showMetricsCmd: false,
     fileTab: 'upload',
     fileFilterNode: 'all',
     fileTargetNode: '',
@@ -114,6 +115,9 @@
     jobs: [],
     jobsMeta: null,
     allowlist: null,
+    telemetry: null,
+    webhooks: null,
+    proxyAccounts: null,
     audit: null,
     modal: null,
     terminal: null,
@@ -389,10 +393,12 @@
     toastTimer = setTimeout(() => { clearToast(true); }, 3200);
   }
 
-  // Full identity snapshot for 2-step arming (#11): covers tunnels, listeners, dials, allowlist, capabilities.
-  function armedSnapshotSig(snap, tunnels, allow, sess) {
+  // Full identity snapshot for 2-step arming (#11): covers tunnels, listeners, dials, allowlist, accounts, webhooks, HA, capabilities.
+  function armedSnapshotSig(snap, tunnels, allow, sess, accts, whs) {
     const s = snap || {};
     const a = allow || {};
+    const ac = accts || {};
+    const wh = whs || {};
     const caps = ((sess && sess.capabilities) || []).filter((c) => c.allowed).map((c) => c.name).sort();
     return JSON.stringify({
       t: (tunnels || []).map((t) => [t.id, t.node_id, t.kind, t.source_label, t.target_label]),
@@ -401,6 +407,9 @@
       p: (s.proxy_pools || []).map((p) => [p.id, p.listen_addr, p.strategy]),
       tn: (s.tun_interfaces || []).map((t) => [t.name, t.cidr, (t.routes || []).map((r) => [r.id, r.cidr, r.kind, r.node_uuid || r.pool_id || ''])]),
       al: [!!a.enforced, (a.items || []).map((i) => [i.ip, i.owner])],
+      ac: [!!ac.require_auth, (ac.items || []).map((x) => [x.id, x.username, x.enabled])],
+      wh: (wh.items || []).map((w) => [w.id, w.channel, w.enabled]),
+      ha: (s.ha_status && s.ha_status.role) || 'standalone',
       c: caps
     });
   }
@@ -443,7 +452,7 @@
     }
     st.armedAct = actKey;
     armExpiresAt = now + ARM_TTL_MS;
-    armSnapshotSig = armedSnapshotSig(st.snapshot, st.tunnels, st.allowlist, st.session);
+    armSnapshotSig = armedSnapshotSig(st.snapshot, st.tunnels, st.allowlist, st.session, st.proxyAccounts, st.webhooks);
     clearTimeout(armTimer);
     armTimer = setTimeout(() => { disarm(true); }, ARM_TTL_MS);
     syncArmedButtons();
@@ -573,13 +582,16 @@
     const mySeq = ++refreshSeq;
     refreshInFlight = true;
     try {
-      const [sess, snap, nodesRes, tunRes, jobsRes, allowRes] = await Promise.all([
+      const [sess, snap, nodesRes, tunRes, jobsRes, allowRes, telRes, whRes, acctRes] = await Promise.all([
         apiFetch('/api/v1/session'),
         apiFetch('/api/v1/snapshot'),
         apiFetch('/api/v1/nodes'),
         apiFetch('/api/v1/tunnels'),
         apiFetch('/api/v1/jobs'),
-        apiFetch('/api/v1/allowlist')
+        apiFetch('/api/v1/allowlist'),
+        apiFetch('/api/v1/telemetry/series').catch(() => st.telemetry),
+        apiFetch('/api/v1/webhooks').catch(() => st.webhooks),
+        apiFetch('/api/v1/proxy-accounts').catch(() => st.proxyAccounts)
       ]);
       if (mySeq !== refreshSeq) return;
       let auditRes = st.audit;
@@ -590,7 +602,7 @@
       const nextNodes = nodesRes.items || [];
       const nextTunnels = tunRes.items || [];
       // P0-07 + #11: disarm whenever ANY armed identity target or capability changed!
-      const nextSig = armedSnapshotSig(snap, nextTunnels, allowRes, sess);
+      const nextSig = armedSnapshotSig(snap, nextTunnels, allowRes, sess, acctRes, whRes);
       if (st.armedAct && nextSig !== armSnapshotSig) {
         disarm(true);
       }
@@ -603,6 +615,9 @@
       st.jobs = jobsRes.items || [];
       st.jobsMeta = jobsRes;
       st.allowlist = allowRes;
+      st.telemetry = telRes;
+      st.webhooks = whRes;
+      st.proxyAccounts = acctRes;
       st.audit = auditRes;
       st.refreshFailed = false;
       st.lastRefreshOkMs = Date.now();
@@ -1571,6 +1586,73 @@
           <dt>已核验内容摘要</dt><dd class="mono">${esc((m.previewSha256 || '').slice(0, 16))}…</dd>
         </dl>${hasConflicts ? `<div class="notice red">检测到 ${esc(m.preview.binding_conflicts)} 处节点身份绑定冲突，已禁用导入按钮。请先排查冲突节点。</div>` : ''}` : ''}`;
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn${m.busy ? ' is-busy' : ''}" data-act="sn-preview" ${(m.busy || m.snReading) ? 'disabled' : ''}>1. 验签预览</button>${previewValid ? `<button class="btn primary${m.busy ? ' is-busy' : ''}" data-act="sn-import" ${canImport ? '' : 'disabled'}>2. 确认导入</button>` : ''}`;
+    } else if (m.type === 'proxy_account') {
+      const genPw = m.genPw !== false;
+      const expOpt = m.expOpt || '0';
+      title = '新建多租户代理账号';
+      body = `<div class="notice">创建的租户账号可用于所有单节点 SOCKS5/HTTP 代理与多节点代理池认证。密码使用 PBKDF2-HMAC-SHA256 哈希保存，永不回显明文。</div>
+        <div class="field"><label for="ac-user">用户名（仅限字母、数字与 <code>._-@</code>，1–64 字符）</label><input id="ac-user" class="input mono" value="${esc(m.userDraft || '')}" placeholder="例如：ops-alice"></div>
+        <label class="row"><input id="ac-gen" type="checkbox" ${genPw ? 'checked' : ''}><span>自动生成高强度随机密码（仅展示一次）</span></label>
+        ${!genPw ? `<div class="field"><label for="ac-pass">自定义密码（至少 8 位）</label><input id="ac-pass" class="input" type="password" value="${esc(m.passDraft || '')}" placeholder="至少 8 位字符"></div>` : ''}
+        <div class="row wrap gap-sm">
+          <div class="field flex-1"><label for="ac-exp">账号有效期</label>
+            <select id="ac-exp" class="select">
+              <option value="0" ${expOpt === '0' ? 'selected' : ''}>永不过期</option>
+              <option value="86400" ${expOpt === '86400' ? 'selected' : ''}>24 小时</option>
+              <option value="604800" ${expOpt === '604800' ? 'selected' : ''}>7 天</option>
+              <option value="2592000" ${expOpt === '2592000' ? 'selected' : ''}>30 天</option>
+            </select>
+          </div>
+          <div class="field flex-1"><label for="ac-conns">最大并发连接</label><input id="ac-conns" class="input mono" type="number" min="1" max="4096" value="${esc(m.maxConns || 64)}"></div>
+        </div>
+        <div class="row wrap gap-sm">
+          <div class="field flex-1"><label for="ac-kbps">带宽上限（KiB/s，0 不限）</label><input id="ac-kbps" class="input mono" type="number" min="0" value="${esc(m.kbpsDraft || 0)}"></div>
+          <div class="field flex-1"><label for="ac-quota">总流量配额（MiB，0 不限）</label><input id="ac-quota" class="input mono" type="number" min="0" value="${esc(m.quotaMbDraft || 0)}"></div>
+        </div>
+        <div class="field"><label for="ac-note">备注（可选）</label><input id="ac-note" class="input" value="${esc(m.noteDraft || '')}" placeholder="例如：华东业务测试团队"></div>
+        <details class="details-box">
+          <summary>高级选项：限定可访问节点 / 代理池与目标 CIDR</summary>
+          <div class="details-body stack">
+            <div class="field"><label for="ac-nodes">允许的节点 UUID 或代理池 ID（每行一个，留空表示全部允许）</label><textarea id="ac-nodes" class="textarea mono" placeholder="留空允许所有节点与代理池">${esc(m.nodesDraft || '')}</textarea></div>
+            <div class="field"><label for="ac-cidrs">允许访问的目标网段 CIDR（每行一个，留空不限）</label><textarea id="ac-cidrs" class="textarea mono" placeholder="10.0.0.0/8&#10;172.16.0.0/12">${esc(m.cidrsDraft || '')}</textarea></div>
+          </div>
+        </details>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="acct-submit" ${busyAttr}>创建租户账号</button>`;
+    } else if (m.type === 'webhook') {
+      const ch = m.channel || 'feishu';
+      const evSet = new Set(m.events || ['node_offline', 'security_alert', 'pool_failover', 'quota_exceeded', 'ha_alert']);
+      const evOpts = [
+        ['node_offline', '节点离线'],
+        ['node_reonline', '节点重连'],
+        ['security_alert', '安全策略拦截'],
+        ['pool_failover', '代理池故障切换'],
+        ['quota_exceeded', '租户配额耗尽'],
+        ['ha_alert', 'HA 主备告警']
+      ];
+      title = '添加多通道告警 Webhook';
+      body = `<div class="notice">仅允许公网 <code>https://</code> 目标，自动拦截回环、私网与云元数据地址，且直连校验后 IP 防止 DNS 重绑定。</div>
+        <div class="row wrap gap-sm">
+          <div class="field flex-1"><label for="wh-name">名称</label><input id="wh-name" class="input" value="${esc(m.nameDraft || '')}" placeholder="例如：运维告警群"></div>
+          <div class="field flex-1"><label for="wh-chan">通道类型</label>
+            <select id="wh-chan" class="select">
+              <option value="feishu" ${ch === 'feishu' ? 'selected' : ''}>飞书机器人 (Feishu)</option>
+              <option value="dingtalk" ${ch === 'dingtalk' ? 'selected' : ''}>钉钉机器人 (DingTalk)</option>
+              <option value="telegram" ${ch === 'telegram' ? 'selected' : ''}>Telegram Bot</option>
+              <option value="slack" ${ch === 'slack' ? 'selected' : ''}>Slack Incoming Webhook</option>
+              <option value="generic" ${ch === 'generic' ? 'selected' : ''}>通用 JSON Webhook</option>
+            </select>
+          </div>
+        </div>
+        <div class="field"><label for="wh-url">Webhook HTTPS 地址</label><input id="wh-url" class="input mono" value="${esc(m.urlDraft || '')}" placeholder="${ch === 'telegram' ? 'https://api.telegram.org/bot<TOKEN>/sendMessage' : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'}"></div>
+        ${ch === 'telegram' ? `<div class="field"><label for="wh-chatid">Telegram Chat ID</label><input id="wh-chatid" class="input mono" value="${esc(m.chatIdDraft || '')}" placeholder="-1001234567890"></div>` : `<div class="field"><label for="wh-secret">签名密钥（可选，加密保存，用于 HMAC 验签）</label><input id="wh-secret" class="input" type="password" value="${esc(m.secretDraft || '')}" placeholder="留空表示不启用签名校验"></div>`}
+        <div class="field">
+          <label>订阅告警事件</label>
+          <div class="wh-ev-grid">
+            ${evOpts.map(([id, lbl]) => `<label class="row"><input type="checkbox" class="wh-ev-cb" value="${id}" ${evSet.has(id) ? 'checked' : ''}><span>${lbl}</span></label>`).join('')}
+          </div>
+        </div>
+        <div class="field"><label for="wh-cd">同类事件防抖冷却（秒，0–3600）</label><input id="wh-cd" class="input mono" type="number" min="0" max="3600" value="${esc(m.cooldown ?? 30)}"></div>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="wh-submit" ${busyAttr}>保存通道</button>`;
     } else if (m.type === 'info') {
       title = m.title;
       body = `<div class="notice">${esc(m.text)}</div>
@@ -2464,6 +2546,32 @@
       st.modal.uuidDraft = el.value;
     } else if (el.id === 'rg-listen' && st.modal.type === 'restore_grant') {
       st.modal.listenDraft = el.value;
+    } else if (el.id === 'ac-user' && st.modal.type === 'proxy_account') {
+      st.modal.userDraft = el.value;
+    } else if (el.id === 'ac-pass' && st.modal.type === 'proxy_account') {
+      st.modal.passDraft = el.value;
+    } else if (el.id === 'ac-conns' && st.modal.type === 'proxy_account') {
+      st.modal.maxConns = el.value;
+    } else if (el.id === 'ac-kbps' && st.modal.type === 'proxy_account') {
+      st.modal.kbpsDraft = el.value;
+    } else if (el.id === 'ac-quota' && st.modal.type === 'proxy_account') {
+      st.modal.quotaMbDraft = el.value;
+    } else if (el.id === 'ac-note' && st.modal.type === 'proxy_account') {
+      st.modal.noteDraft = el.value;
+    } else if (el.id === 'ac-nodes' && st.modal.type === 'proxy_account') {
+      st.modal.nodesDraft = el.value;
+    } else if (el.id === 'ac-cidrs' && st.modal.type === 'proxy_account') {
+      st.modal.cidrsDraft = el.value;
+    } else if (el.id === 'wh-name' && st.modal.type === 'webhook') {
+      st.modal.nameDraft = el.value;
+    } else if (el.id === 'wh-url' && st.modal.type === 'webhook') {
+      st.modal.urlDraft = el.value;
+    } else if (el.id === 'wh-secret' && st.modal.type === 'webhook') {
+      st.modal.secretDraft = el.value;
+    } else if (el.id === 'wh-chatid' && st.modal.type === 'webhook') {
+      st.modal.chatIdDraft = el.value;
+    } else if (el.id === 'wh-cd' && st.modal.type === 'webhook') {
+      st.modal.cooldown = el.value;
     } else if (el.id === 'sn-hex' && st.modal.type === 'snapshot') {
       st.modal.hex = el.value;
       st.modal.snContentSeq = (st.modal.snContentSeq || 0) + 1;
@@ -2714,6 +2822,27 @@
       if ($('#mm-ttl')) st.modal.ttl = Number($('#mm-ttl').value || 0);
       if ($('#mm-auto')) st.modal.auto = $('#mm-auto').checked;
       renderModalLayer({ animateBody: false, focusSel: '#' + el.id });
+    } else if ((el.id === 'ac-gen' || el.id === 'ac-exp') && st.modal.type === 'proxy_account') {
+      if ($('#ac-user')) st.modal.userDraft = $('#ac-user').value;
+      if ($('#ac-pass')) st.modal.passDraft = $('#ac-pass').value;
+      if ($('#ac-gen')) st.modal.genPw = $('#ac-gen').checked;
+      if ($('#ac-exp')) st.modal.expOpt = $('#ac-exp').value;
+      if ($('#ac-conns')) st.modal.maxConns = $('#ac-conns').value;
+      if ($('#ac-kbps')) st.modal.kbpsDraft = $('#ac-kbps').value;
+      if ($('#ac-quota')) st.modal.quotaMbDraft = $('#ac-quota').value;
+      if ($('#ac-note')) st.modal.noteDraft = $('#ac-note').value;
+      if ($('#ac-nodes')) st.modal.nodesDraft = $('#ac-nodes').value;
+      if ($('#ac-cidrs')) st.modal.cidrsDraft = $('#ac-cidrs').value;
+      renderModalLayer({ animateBody: false, focusSel: '#' + el.id });
+    } else if ((el.id === 'wh-chan' || el.classList.contains('wh-ev-cb')) && st.modal.type === 'webhook') {
+      if ($('#wh-name')) st.modal.nameDraft = $('#wh-name').value;
+      if ($('#wh-url')) st.modal.urlDraft = $('#wh-url').value;
+      if ($('#wh-secret')) st.modal.secretDraft = $('#wh-secret').value;
+      if ($('#wh-chatid')) st.modal.chatIdDraft = $('#wh-chatid').value;
+      if ($('#wh-cd')) st.modal.cooldown = $('#wh-cd').value;
+      if ($('#wh-chan')) st.modal.channel = $('#wh-chan').value;
+      st.modal.events = $$('.wh-ev-cb').filter((cb) => cb.checked).map((cb) => cb.value);
+      if (el.id === 'wh-chan') renderModalLayer({ animateBody: false, focusSel: '#wh-chan' });
     } else if (el.id === 'rev-ack' && st.modal.type === 'revoke') {
       st.modal.acked = el.checked;
       const btn = $('#rev-confirm-btn');
@@ -3080,6 +3209,7 @@
     const k = parts[0], v = parts[1], v2 = parts[2];
     const modalActions = new Set([
       'sk-portmode', 'sk-submit', 'pl-portmode', 'pl-submit', 'tun-submit', 'tun-route-submit',
+      'acct-submit', 'wh-submit',
       'mm-portmode', 'mm-kind', 'mm-submit',
       'cas-mode', 'cas-submit', 'ls-scope', 'ls-submit', 'dl-submit',
       'acl-submit', 'ic-submit', 'ob-mode', 'ob-cdn-proto', 'ob-issue',
@@ -4162,6 +4292,165 @@
             syncModalBusyUI(mRef);
           }
         });
+      }
+      else if (k === 'open-account-modal') {
+        openModal({ type: 'proxy_account', genPw: true, expOpt: '0', maxConns: 64, kbpsDraft: 0, quotaMbDraft: 0 });
+      }
+      else if (k === 'acct-submit') {
+        const userEl = $('#ac-user');
+        const username = (userEl && userEl.value.trim()) || '';
+        const genPw = !!($('#ac-gen') && $('#ac-gen').checked);
+        const passEl = $('#ac-pass');
+        const password = genPw ? '' : ((passEl && passEl.value) || '');
+        if (!username) { shakeEl(userEl); toast('请填写租户用户名'); return; }
+        if (!genPw && password.length < 8) { shakeEl(passEl); toast('自定义密码至少需要 8 位字符'); return; }
+        const splitLines = (s) => (s || '').split(/[\r\n,]+/).map((x) => x.trim()).filter(Boolean);
+        const expSecs = Number(($('#ac-exp') && $('#ac-exp').value) || 0);
+        const expires_at_ms = expSecs > 0 ? (Date.now() + expSecs * 1000) : null;
+        const max_conns = Number(($('#ac-conns') && $('#ac-conns').value) || 64);
+        const kbps = Math.max(0, Number(($('#ac-kbps') && $('#ac-kbps').value) || 0));
+        const quotaMb = Math.max(0, Number(($('#ac-quota') && $('#ac-quota').value) || 0));
+        const mRef = st.modal;
+        mRef.busy = true;
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const res = await apiFetch('/api/v1/proxy-accounts', {
+            method: 'POST',
+            json: {
+              username,
+              password,
+              generate_password: genPw,
+              enabled: true,
+              expires_at_ms,
+              max_conns,
+              bandwidth_limit_bps: Math.round(kbps * 1024),
+              quota_bytes: Math.round(quotaMb * 1048576),
+              allowed_nodes: splitLines($('#ac-nodes') && $('#ac-nodes').value),
+              allowed_cidrs: splitLines($('#ac-cidrs') && $('#ac-cidrs').value),
+              note: ($('#ac-note') && $('#ac-note').value.trim()) || ''
+            }
+          });
+          toast('租户账号已创建：' + username);
+          if (seq === modalReqSeq) {
+            if (res && res.generated_password_once) {
+              openModal({
+                type: 'info',
+                title: '租户账号已创建（密码仅展示本次）',
+                text: '该账号可用于所有单节点 SOCKS5/HTTP 代理与多节点代理池。请立即单独保存下方密码，关闭窗口后不再回显明文。',
+                secretBlock: 'username: ' + username + '\npassword: ' + res.generated_password_once,
+                code: '# SOCKS5 示例（将 <ADDR> 和 <PASSWORD> 替换）：\ncurl --socks5-hostname ' + username + ':<PASSWORD>@<ADDR> https://internal.example/\n\n# HTTP CONNECT 示例：\ncurl -x http://' + username + ':<PASSWORD>@<ADDR> https://internal.example/'
+              });
+            } else {
+              closeModal();
+            }
+          }
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
+      }
+      else if (k === 'acct-toggle') {
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/proxy-accounts/' + encodeURIComponent(v), { method: 'PATCH', json: { enabled: v2 === '1' } });
+          toast(v2 === '1' ? '已启用租户账号' : '已停用租户账号');
+          await refreshAll(false);
+        });
+      }
+      else if (k === 'acct-reset') {
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/proxy-accounts/' + encodeURIComponent(v) + '/reset-usage', { method: 'POST' });
+          toast('已清零该租户的累计流量配额');
+          await refreshAll(false);
+        });
+      }
+      else if (k === 'acct-del') {
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/proxy-accounts/' + encodeURIComponent(v), { method: 'DELETE' });
+          toast('已删除代理租户账号');
+          await refreshAll(false);
+        });
+      }
+      else if (k === 'acct-policy') {
+        if (v === '0' && !checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/proxy-accounts/policy', { method: 'PUT', json: { require_auth: v === '1' } });
+          toast(v === '1' ? '已开启代理全局强制租户认证' : '已取消代理全局强制认证');
+          await refreshAll(false);
+        });
+      }
+      else if (k === 'open-webhook-modal') {
+        openModal({ type: 'webhook', channel: 'feishu', events: ['node_offline', 'security_alert', 'pool_failover', 'quota_exceeded', 'ha_alert'], cooldown: 30 });
+      }
+      else if (k === 'wh-submit') {
+        const urlEl = $('#wh-url');
+        const url = (urlEl && urlEl.value.trim()) || '';
+        const channel = ($('#wh-chan') && $('#wh-chan').value) || 'feishu';
+        const chatId = ($('#wh-chatid') && $('#wh-chatid').value.trim()) || '';
+        const events = $$('.wh-ev-cb').filter((cb) => cb.checked).map((cb) => cb.value);
+        if (!url) { shakeEl(urlEl); toast('请填写 HTTPS Webhook 地址'); return; }
+        if (channel === 'telegram' && !chatId) { shakeEl($('#wh-chatid')); toast('Telegram 通道必须填写 Chat ID'); return; }
+        if (!events.length) { toast('请至少勾选一个告警事件'); return; }
+        const mRef = st.modal;
+        mRef.busy = true;
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          await apiFetch('/api/v1/webhooks', {
+            method: 'POST',
+            json: {
+              name: ($('#wh-name') && $('#wh-name').value.trim()) || '',
+              channel,
+              url,
+              secret: ($('#wh-secret') && $('#wh-secret').value) || '',
+              chat_id: chatId,
+              events,
+              cooldown_secs: Number(($('#wh-cd') && $('#wh-cd').value) || 30),
+              enabled: true
+            }
+          });
+          if (seq === modalReqSeq) closeModal();
+          toast('告警 Webhook 已保存');
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
+      }
+      else if (k === 'wh-test') {
+        await withBusy(el, async () => {
+          const res = await apiFetch('/api/v1/webhooks/' + encodeURIComponent(v) + '/test', { method: 'POST' });
+          toast(res.ok ? ('测试告警发送成功（HTTP ' + (res.status_code || 200) + '，' + res.latency_ms + 'ms）') : ('测试发送失败：' + (res.error || '未知错误')));
+          await refreshAll(false);
+        });
+      }
+      else if (k === 'wh-toggle') {
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/webhooks/' + encodeURIComponent(v), { method: 'PATCH', json: { enabled: v2 === '1' } });
+          toast(v2 === '1' ? '已启用告警通道' : '已停用告警通道');
+          await refreshAll(false);
+        });
+      }
+      else if (k === 'wh-del') {
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/webhooks/' + encodeURIComponent(v), { method: 'DELETE' });
+          toast('已删除告警通道');
+          await refreshAll(false);
+        });
+      }
+      else if (k === 'ha-sync-now') {
+        await withBusy(el, async () => {
+          const res = await apiFetch('/api/v1/ha/sync-now', { method: 'POST' });
+          toast(res.already_current ? ('当前已是最新状态 (#' + res.bundle_revision + ')') : ('HA 同步完成：#' + res.bundle_revision));
+          await refreshAll(false);
+        });
+      }
+      else if (k === 'ha-promote') {
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/ha/promote', { method: 'POST' });
+          toast('热备已提升为主控，正在拉起暂存服务');
+          await refreshAll(true);
+        });
+      }
+      else if (k === 'toggle-metrics-cmd') {
+        st.showMetricsCmd = !st.showMetricsCmd;
+        renderMain({});
       }
       else if (k === 'audit-view') {
         if (st.auditView === v) return;
