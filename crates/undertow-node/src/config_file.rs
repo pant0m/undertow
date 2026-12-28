@@ -28,6 +28,7 @@ pub struct NodeNetworkSection {
     pub dns_zone: Option<String>,
     pub domain: Option<String>,
     pub tls_enable: Option<bool>,
+    pub down_tls: Option<bool>,
     pub tls_webpki: Option<bool>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,

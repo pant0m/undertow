@@ -48,8 +48,10 @@ pub async fn post_listen(
     Json(req): Json<ListenReqBody>,
 ) -> Result<Json<Value>, ApiError> {
     let p = st.authenticate_mutation(&headers, OperatorRole::Operator)?;
-    if req.method > 1 {
-        return Err(ApiError::bad_request("listen method 仅支持 0（常规监听）或 1（端口复用）。"));
+    if req.method > 2 {
+        return Err(ApiError::bad_request(
+            "listen method 仅支持 0（常规监听）、1（iptables 端口复用）或 2（SO_REUSEPORT 端口复用）。",
+        ));
     }
     let rule_id = st
         .controller

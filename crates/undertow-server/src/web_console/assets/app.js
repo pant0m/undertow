@@ -799,8 +799,8 @@
     if (!nav || !ink) return;
     const active = nav.querySelector('button[aria-current="page"]');
     if (!active) return;
-    const targetLeft = active.offsetLeft + 8;
-    const targetWidth = Math.max(12, active.offsetWidth - 16);
+    const targetLeft = active.offsetLeft + 10;
+    const targetWidth = Math.max(12, active.offsetWidth - 20);
     if (targetWidth <= 0) return;
 
     // #16: Never interrupt an in-flight nav-ink animation on a passive SSE refresh to the same tab!
@@ -977,6 +977,130 @@
     const nd = (st.nodes || []).find((n) => n.id === nodeId);
     if (!nd) return (nodeId || '—') + '（已离线）';
     return `#${nd.numeric_id} ${nd.hostname || nd.id}${nd.memo ? ' · ' + nd.memo : ''}`;
+  }
+
+  function stripPeerPort(ipStr) {
+    const raw = String(ipStr || '').trim();
+    if (!raw) return '';
+    if (raw.startsWith('[')) {
+      const end = raw.indexOf(']');
+      return end > 0 ? raw.slice(0, end + 1) : raw;
+    }
+    const idx = raw.lastIndexOf(':');
+    return idx > 0 && raw.indexOf(':') === idx ? raw.slice(0, idx) : raw;
+  }
+
+  function extractPort(addrStr, fallbackPort) {
+    const raw = String(addrStr || '').trim();
+    const m = raw.match(/:(\d+)$/);
+    if (m) return m[1];
+    if (/^\d+$/.test(raw)) return raw;
+    return fallbackPort;
+  }
+
+  function computeCascadeCliCmd(m, shortTag, isPassiveChild) {
+    const fleet = (st.snapshot && st.snapshot.fleet) || {};
+    const requireCert = !!fleet.require_cert;
+    const serverPub = fleet.server_pubkey || '<控制端根公钥>';
+    const nd = (st.nodes || []).find((n) => n.id === m.nodeId);
+    const parentHost = stripPeerPort(nd && nd.ip);
+    const listenPort = extractPort(isPassiveChild ? m.connectAddr : m.listenAddr, '9009');
+    const defTarget = isPassiveChild
+      ? ('0.0.0.0:' + listenPort)
+      : (parentHost ? (parentHost + ':' + listenPort) : ('<' + shortTag + '可达IP>:' + listenPort));
+    const targetVal = m.childTarget !== undefined ? m.childTarget : defTarget;
+    const bundleFile = (m.childCert && m.childCert.bundle_filename) || 'node-<uuid>.bundle';
+    const tlsFlag = m.childTls ? ' --tls-enable' : '';
+    const flagAddr = isPassiveChild ? ('-l ' + (targetVal || ('0.0.0.0:' + listenPort))) : ('-c ' + (targetVal || defTarget));
+    const cliCmd = requireCert
+      ? `undertow-node ${flagAddr} --id-file node.id --node-bundle ${bundleFile} --server-pubkey ${serverPub}${tlsFlag} --daemon`
+      : `undertow-node ${flagAddr} --secret-file secret.txt --server-pubkey ${serverPub}${tlsFlag} --daemon`;
+    return { requireCert, listenPort, defTarget, targetVal, cliCmd };
+  }
+
+  function syncCascadeCliPreview() {
+    if (!st.modal || st.modal.type !== 'cascade') return;
+    const shortNd = (st.nodes || []).find((n) => n.id === st.modal.nodeId);
+    const shortTag = shortNd ? ('#' + shortNd.numeric_id) : st.modal.nodeId;
+    const isPassive = st.modal.mode === 'connect';
+    const info = computeCascadeCliCmd(st.modal, shortTag, isPassive);
+    const pre = $('#cas-cli-pre');
+    if (pre) pre.textContent = info.cliCmd;
+    const cp = $('#cas-cli-copy');
+    if (cp) cp.dataset.copy = info.cliCmd;
+    if (isPassive && st.modal.childTarget === undefined) {
+      const tgt = $('#cas-child-target');
+      if (tgt) tgt.value = info.defTarget;
+    }
+  }
+
+  function buildCascadeChildHelper(m, shortTag, isPassiveChild) {
+    const canFleet = hasCap('fleet_admin');
+    const { requireCert, listenPort, defTarget, targetVal, cliCmd } = computeCascadeCliCmd(m, shortTag, isPassiveChild);
+    const osKey = m.childOs === 'ps' ? 'ps' : 'posix';
+    const activePaste = osKey === 'ps' ? (m.childPastePs || '') : (m.childPasteSh || '');
+    const initCmd = 'undertow-node --init-identity node.id';
+    const targetLabel = isPassiveChild ? '下级被动监听地址' : `下级连接的 ${shortTag} 地址`;
+    const targetHint = isPassiveChild
+      ? '下级节点监听此端口，等待上级主动连入。'
+      : `若下级在纯内网，请改为 ${shortTag} 的内网可达 IP:${listenPort}。`;
+    const issuePrimary = !!(m.done && !m.childCert);
+    const pastePrimary = !!(m.done && m.childCert && !activePaste);
+
+    const certFlow = requireCert ? `
+      <div class="field">
+        <label>① 在目标终端生成身份并获取 64 位公钥</label>
+        <div class="code-wrap"><div class="pre">${esc(initCmd)}</div><button class="copy-btn" data-copy="${esc(initCmd)}">复制</button></div>
+      </div>
+      ${canFleet ? `<div class="field">
+        <label for="cas-child-pub">② 粘贴目标终端输出的 64 位公钥，原地签发 V3 证书与配置</label>
+        <div class="row gap-sm">
+          <input id="cas-child-pub" class="input mono flex-1" value="${esc(m.childPub || '')}" placeholder="粘贴 64 位 hex 公钥">
+          <button class="btn ${issuePrimary ? 'primary' : ''} sm${m.certBusy ? ' is-busy' : ''}" data-act="cas-issue-cert" ${m.certBusy ? 'disabled' : ''}>${m.childCert ? '重新签发' : '签发证书'}</button>
+        </div>
+      </div>` : `<div class="notice warn">当前集群要求 V3 证书，请联系管理员在「安全与集群 → 签发证书」为该公钥签发证书包。</div>`}
+      ${m.childCert ? `<div class="stack">
+        <div class="notice ok">已签发下级节点 UUID <code>${esc(m.childCert.uuid)}</code> · 证书 <code>#${esc(m.childCert.serial)}</code></div>
+        <div class="ob-controls">
+          <span class="xs">③ 目标终端写入配置并后台启动（隔离内网免下载）</span>
+          <div class="seg" data-seg="cas-os">
+            <button data-act="cas-os:posix" aria-pressed="${osKey === 'posix'}">Linux / macOS</button>
+            <button data-act="cas-os:ps" aria-pressed="${osKey === 'ps'}">Windows PowerShell</button>
+          </div>
+        </div>
+        ${activePaste
+          ? `<div class="code-wrap"><div class="pre pre-cmd">${esc(activePaste)}</div><button class="copy-btn" data-act="cas-copy-paste">复制命令</button></div>
+             <p class="xs">单次凭证已载入本弹窗并做好 0600 / 仅当前用户权限保护，关闭弹窗即清除。</p>`
+          : `<div class="row wrap gap-sm">
+              <button class="btn ${pastePrimary ? 'primary' : ''} sm${m.pasteBusy ? ' is-busy' : ''}" data-act="cas-copy-paste" ${m.pasteBusy ? 'disabled' : ''}>生成并复制终端写入启动命令</button>
+              ${!m.childDelivered ? `<a class="btn sm" data-one-time-dl="1" href="/api/v1/deliveries/${esc(m.childCert.bundle_delivery_id)}">下载 ${esc(m.childCert.bundle_filename)}</a>` : ''}
+              ${!m.childDelivered && m.childCert.config_delivery_id ? `<a class="btn sm" data-one-time-dl="1" href="/api/v1/deliveries/${esc(m.childCert.config_delivery_id)}">下载 node.toml</a>` : ''}
+            </div>
+            <p class="xs">点击「生成并复制」会单次读取证书与配置并拼出安全粘贴脚本（无需目标机能连控制端）；若要手动传文件可直接下载。</p>`}
+      </div>` : ''}
+      <details class="details-box">
+        <summary>已有证书包？直接查看 CLI 启动命令</summary>
+        <div class="details-body">
+          <div class="code-wrap"><div class="pre" id="cas-cli-pre">${esc(cliCmd)}</div><button class="copy-btn" id="cas-cli-copy" data-copy="${esc(cliCmd)}">复制</button></div>
+        </div>
+      </details>
+    ` : `
+      <div class="field">
+        <label>目标终端启动命令</label>
+        <div class="code-wrap"><div class="pre" id="cas-cli-pre">${esc(cliCmd)}</div><button class="copy-btn" id="cas-cli-copy" data-copy="${esc(cliCmd)}">复制</button></div>
+      </div>
+    `;
+
+    return `<div class="stack">
+      <div class="field">
+        <label for="cas-child-target">${esc(targetLabel)}</label>
+        <input id="cas-child-target" class="input mono" value="${esc(targetVal)}" placeholder="${esc(defTarget)}">
+        <span class="xs">${esc(targetHint)}</span>
+      </div>
+      <label class="row"><input id="cas-child-tls" type="checkbox" ${m.childTls ? 'checked' : ''}><span>启用传输层 TLS（${shortTag} 若为旧版 WSS 节点且握手失败时勾选）</span></label>
+      ${certFlow}
+      <p class="xs">目标内网机暂无 <code>undertow-node</code> 程序？可先通过左侧「文件传输」上传到 ${esc(shortTag)}，再在 ${esc(shortTag)} 的 Shell 终端经内网分发。</p>
+    </div>`;
   }
 
   function buildModalParts() {
@@ -1481,46 +1605,63 @@
       const ndLabel = nodeHumanLabel(m.nodeId);
       const shortNd = (st.nodes || []).find((n) => n.id === m.nodeId);
       const shortTag = shortNd ? ('#' + shortNd.numeric_id) : m.nodeId;
-      title = '级联下级节点 · ' + ndLabel;
-      const modeHint = m.mode === 'listen'
-        ? '适用场景：内网下级节点能主动连到当前节点 → 在当前节点上开一个端口等待连入。'
-        : m.mode === 'connect'
-          ? '适用场景：当前节点能访问下级被动节点（已运行 -l）→ 让当前节点主动连过去。'
-          : '适用场景：只能通过 SSH 跳板访问目标机器 → 经 SSH 隧道安全拉入下级节点。';
-      const submitVerb = m.mode === 'listen'
-        ? `在 ${shortTag} 上开启监听`
-        : m.mode === 'connect'
-          ? `令 ${shortTag} 主动连接`
-          : '通过 SSH 级联';
-      body = `${!targetOk ? `<div class="notice red">目标节点（<code>${esc(m.nodeId)}</code>）已离线，无法执行级联操作。</div>` : ''}
-        <div class="seg" data-seg="cas-mode">
-          <button data-act="cas-mode:listen" aria-pressed="${m.mode === 'listen'}">等待下级连入</button>
-          <button data-act="cas-mode:connect" aria-pressed="${m.mode === 'connect'}">主动连被动节点</button>
-          <button data-act="cas-mode:sshtunnel" aria-pressed="${m.mode === 'sshtunnel'}">SSH 隧道级联</button>
-        </div>
-        <p class="xs">${modeHint}</p>
-        ${m.mode === 'sshtunnel' ? `
-          <div class="field"><label for="cas-ssh">SSH 跳板地址</label><input id="cas-ssh" class="input mono" value="${esc(m.sshAddr || '')}" placeholder="10.0.0.2:22"></div>
-          <div class="field"><label for="cas-port">目标被动节点端口</label><input id="cas-port" class="input mono" value="${esc(m.sshPort || '')}" placeholder="9999"></div>
-          <div class="field"><label for="cas-user">SSH 用户名</label><input id="cas-user" class="input" value="${esc(m.sshUser || '')}"></div>
-          <div class="field"><label for="cas-pass">SSH 密码（仅本次使用，绝不入日志）</label><input id="cas-pass" class="input" type="password"></div>
-        ` : m.mode === 'listen' ? `
-          <div class="field"><label for="cas-addr">监听地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.listenAddr || '')}" placeholder="0.0.0.0:9009"></div>
-          ${(m.listenMethod || 0) === 0 ? `<label class="row"><input id="cas-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>节点重启回连后自动恢复此监听（多级自愈）</span></label>` : ''}
-          <details class="details-box" ${m.listenMethod === 1 ? 'open' : ''}>
-            <summary>高级选项：端口复用模式</summary>
-            <div class="details-body">
-              <div class="field"><label for="cas-method">监听方式</label>
-                <select id="cas-method" class="select">
-                  <option value="0" ${(m.listenMethod || 0) === 0 ? 'selected' : ''}>常规监听（独立端口，推荐）</option>
-                  <option value="1" ${m.listenMethod === 1 ? 'selected' : ''}>端口复用模式（SO_REUSEPORT 复用现有业务端口）</option>
-                </select>
+      if (m.done) {
+        const isPassive = m.mode === 'connect';
+        title = (isPassive ? '被动下级接入命令 · ' : '下级节点接入引导 · ') + ndLabel;
+        body = `<div class="notice ok">${isPassive
+          ? `控制端已配置 ${esc(shortTag)} 主动连向 <code>${esc(m.connectAddr || '')}</code>。请在目标终端按下方启动被动节点。`
+          : `${esc(shortTag)} 已开启下级监听 <code>${esc(m.listenAddr || '')}</code>。现在按下方步骤在目标终端启动下级节点即可自动接入拓扑。`}</div>
+          ${buildCascadeChildHelper(m, shortTag, isPassive)}`;
+        const fleetReq = !!((st.snapshot && st.snapshot.fleet && st.snapshot.fleet.require_cert) && hasCap('fleet_admin'));
+        const footDonePrimary = !fleetReq || !!(m.childCert && (m.childPasteSh || m.childPastePs));
+        foot = `${!m.fromGuide ? `<button class="btn" data-act="cas-back">返回修改监听</button>` : ''}<button class="btn${footDonePrimary ? ' primary' : ''}" data-act="close-modal">完成</button>`;
+      } else {
+        title = '级联下级节点 · ' + ndLabel;
+        const modeHint = m.mode === 'listen'
+          ? `内网下级能连到 ${shortTag}：先在 ${shortTag} 开端口，开启后直接生成下级 V3 证书与启动命令。`
+          : m.mode === 'connect'
+            ? `${shortTag} 能访问目标被动节点：先在目标机启动被动监听，再让 ${shortTag} 主动连过去。`
+            : '只能通过 SSH 跳板访问目标机：经 SSH 隧道安全拉入目标被动节点。';
+        const submitVerb = m.mode === 'listen'
+          ? `在 ${shortTag} 上开启监听`
+          : m.mode === 'connect'
+            ? `令 ${shortTag} 主动连接`
+            : '通过 SSH 级联';
+        body = `${!targetOk ? `<div class="notice red">目标节点（<code>${esc(m.nodeId)}</code>）已离线，无法执行级联操作。</div>` : ''}
+          <div class="seg" data-seg="cas-mode">
+            <button data-act="cas-mode:listen" aria-pressed="${m.mode === 'listen'}">等待下级连入</button>
+            <button data-act="cas-mode:connect" aria-pressed="${m.mode === 'connect'}">主动连下级</button>
+            <button data-act="cas-mode:sshtunnel" aria-pressed="${m.mode === 'sshtunnel'}">SSH 隧道</button>
+          </div>
+          <p class="xs">${esc(modeHint)}</p>
+          ${m.mode === 'sshtunnel' ? `
+            <div class="field"><label for="cas-ssh">SSH 跳板地址</label><input id="cas-ssh" class="input mono" value="${esc(m.sshAddr || '')}" placeholder="10.0.0.2:22"></div>
+            <div class="field"><label for="cas-port">目标被动节点端口</label><input id="cas-port" class="input mono" value="${esc(m.sshPort || '')}" placeholder="9999"></div>
+            <div class="field"><label for="cas-user">SSH 用户名</label><input id="cas-user" class="input" value="${esc(m.sshUser || '')}"></div>
+            <div class="field"><label for="cas-pass">SSH 密码（仅本次使用，绝不入日志）</label><input id="cas-pass" class="input" type="password"></div>
+          ` : m.mode === 'listen' ? `
+            <div class="field"><label for="cas-addr">监听地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.listenAddr || '')}" placeholder="0.0.0.0:9009"></div>
+            ${(m.listenMethod || 0) === 0 ? `<label class="row"><input id="cas-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>节点重启回连后自动恢复此监听（多级自愈）</span></label>` : ''}
+            <details class="details-box" ${(m.listenMethod || 0) !== 0 ? 'open' : ''}>
+              <summary>高级选项：端口复用模式</summary>
+              <div class="details-body">
+                <div class="field"><label for="cas-method">监听方式</label>
+                  <select id="cas-method" class="select">
+                    <option value="0" ${(m.listenMethod || 0) === 0 ? 'selected' : ''}>常规监听（独立端口，推荐）</option>
+                    <option value="2" ${m.listenMethod === 2 ? 'selected' : ''}>SO_REUSEPORT 端口复用（需节点带 --rehost / --report）</option>
+                    <option value="1" ${m.listenMethod === 1 ? 'selected' : ''}>iptables 端口复用（需被动节点带 --report）</option>
+                  </select>
+                </div>
               </div>
-            </div>
-          </details>
-        ` : `<div class="field"><label for="cas-addr">被动节点地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.connectAddr || '')}" placeholder="10.0.0.9:9009"></div>
-          <label class="row"><input id="cas-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>节点重启回连后自动重连此下级（多级自愈）</span></label>`}`;
-      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="cas-submit" ${(!targetOk || m.busy) ? 'disabled' : ''}>${esc(submitVerb)}</button>`;
+            </details>
+          ` : `<div class="field"><label for="cas-addr">被动节点地址 (ip:port)</label><input id="cas-addr" class="input mono" value="${esc(m.connectAddr || '')}" placeholder="10.0.0.9:9009"></div>
+            <label class="row"><input id="cas-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>节点重启回连后自动重连此下级（多级自愈）</span></label>
+            <details class="details-box" id="cas-connect-guide" ${m.connectGuideOpen || m.childCert ? 'open' : ''}>
+              <summary>目标被动节点还没启动？原地签发 V3 证书与 -l 启动命令</summary>
+              <div class="details-body">${buildCascadeChildHelper(m, shortTag, true)}</div>
+            </details>`}`;
+        foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="cas-submit" ${(!targetOk || m.busy) ? 'disabled' : ''}>${esc(submitVerb)}</button>`;
+      }
     } else if (m.type === 'revoke') {
       const ndLabel = nodeHumanLabel(m.nodeId);
       title = m.report ? '节点吊销结果报告' : '危险操作：永久吊销节点身份';
@@ -2519,7 +2660,19 @@
       st.modal.targetDraft = el.value;
     } else if (el.id === 'cas-addr' && st.modal.type === 'cascade') {
       if (st.modal.mode === 'listen') st.modal.listenAddr = el.value;
-      else st.modal.connectAddr = el.value;
+      else {
+        st.modal.connectAddr = el.value;
+        syncCascadeCliPreview();
+      }
+    } else if (el.id === 'cas-child-target' && st.modal.type === 'cascade') {
+      st.modal.childTarget = el.value;
+      st.modal.childCert = null;
+      st.modal.childPasteSh = '';
+      st.modal.childPastePs = '';
+      st.modal.childDelivered = false;
+      syncCascadeCliPreview();
+    } else if (el.id === 'cas-child-pub' && st.modal.type === 'cascade') {
+      st.modal.childPub = el.value;
     } else if (el.id === 'cas-ssh' && st.modal.type === 'cascade') {
       st.modal.sshAddr = el.value;
     } else if (el.id === 'cas-port' && st.modal.type === 'cascade') {
@@ -2697,6 +2850,17 @@
     }
     if (el.id === 'cas-auto' && st.modal.type === 'cascade') {
       st.modal.auto = el.checked;
+      return;
+    }
+    if (el.id === 'cas-child-tls' && st.modal.type === 'cascade') {
+      st.modal.childTls = el.checked;
+      st.modal.childCert = null;
+      st.modal.childPasteSh = '';
+      st.modal.childPastePs = '';
+      st.modal.childDelivered = false;
+      const g = $('#cas-connect-guide');
+      if (g) st.modal.connectGuideOpen = g.open;
+      renderModalLayer({ animateBody: false, focusSel: '#cas-child-tls' });
       return;
     }
     if (el.id === 'ob-ttl' && st.modal.type === 'onboard') {
@@ -3212,7 +3376,8 @@
       'sk-portmode', 'sk-submit', 'pl-portmode', 'pl-submit', 'tun-submit', 'tun-route-submit',
       'acct-submit', 'wh-submit',
       'mm-portmode', 'mm-kind', 'mm-submit',
-      'cas-mode', 'cas-submit', 'ls-scope', 'ls-submit', 'dl-submit',
+      'cas-mode', 'cas-submit', 'cas-back', 'cas-issue-cert', 'cas-copy-paste', 'cas-os',
+      'ls-scope', 'ls-submit', 'dl-submit',
       'acl-submit', 'ic-submit', 'ob-mode', 'ob-cdn-proto', 'ob-issue',
       'rev-confirm', 'shutdown-confirm', 'rg-submit', 'sn-preview', 'sn-import'
     ]);
@@ -3591,7 +3756,144 @@
             : ('# 直接访问入口地址：\n' + cleanAddr)
         });
       }
-      else if (k === 'open-cascade') { openModal({ type: 'cascade', nodeId: v, mode: 'listen', listenMethod: 0, listenAddr: '', connectAddr: '', sshAddr: '', sshPort: '', sshUser: '', auto: true }); }
+      else if (k === 'open-cascade') { openModal({ type: 'cascade', nodeId: v, mode: 'listen', listenMethod: 0, listenAddr: '', connectAddr: '', sshAddr: '', sshPort: '', sshUser: '', auto: true, done: false, fromGuide: false, childTls: false, childOs: st.lastBootstrapOs === 'windows' ? 'ps' : 'posix' }); }
+      else if (k === 'open-cascade-guide') {
+        const rules = (st.snapshot && st.snapshot.desired_cascades) || [];
+        const rule = rules.find((c) => c.id === v);
+        if (!rule) { toast('未找到该级联规则，请刷新后重试'); return; }
+        openModal({
+          type: 'cascade',
+          nodeId: rule.node_uuid,
+          mode: rule.kind === 'connect' ? 'connect' : 'listen',
+          listenMethod: 0,
+          listenAddr: rule.kind === 'listen' ? rule.addr : '',
+          connectAddr: rule.kind === 'connect' ? rule.addr : '',
+          auto: !!rule.auto_restore,
+          done: true,
+          fromGuide: true,
+          childTls: false,
+          childOs: st.lastBootstrapOs === 'windows' ? 'ps' : 'posix'
+        });
+      }
+      else if (k === 'cas-back') {
+        st.modal.done = false;
+        st.modal.childCert = null;
+        st.modal.childPasteSh = '';
+        st.modal.childPastePs = '';
+        st.modal.childDelivered = false;
+        renderModalLayer({ animateBody: true, focusSel: '#cas-addr' });
+      }
+      else if (k === 'cas-os') {
+        if (st.modal.childOs === v) return;
+        captureSegRect('cas-os');
+        st.modal.childOs = v === 'ps' ? 'ps' : 'posix';
+        const g = $('#cas-connect-guide');
+        if (g) st.modal.connectGuideOpen = g.open;
+        renderModalLayer({ animateBody: false, segKey: 'cas-os', focusSel: '[data-act="cas-os:' + st.modal.childOs + '"]' });
+      }
+      else if (k === 'cas-issue-cert') {
+        const pubEl = $('#cas-child-pub');
+        const pubVal = (pubEl && pubEl.value.trim()) || (st.modal.childPub || '').trim();
+        if (!pubVal) { shakeEl(pubEl); toast('请粘贴目标终端输出的 64 位公钥'); return; }
+        const targetEl = $('#cas-child-target');
+        const isPassive = st.modal.mode === 'connect';
+        const targetAddr = (targetEl && targetEl.value.trim()) || (st.modal.childTarget || '').trim();
+        if (!targetAddr || targetAddr.includes('<')) {
+          shakeEl(targetEl);
+          toast(isPassive ? '请填写下级被动监听地址（如 0.0.0.0:9009）' : '请将连接地址中的占位符改为下级可达的父节点 IP:端口');
+          return;
+        }
+        const g = $('#cas-connect-guide');
+        if (g) st.modal.connectGuideOpen = true;
+        const mRef = st.modal;
+        mRef.childPub = pubVal;
+        mRef.childTarget = targetAddr;
+        mRef.certBusy = true;
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const payload = {
+            node_pubkey: pubVal,
+            ttl_secs: 2592000,
+            scopes: ['relay'],
+            scene: 'raw',
+            tls_enable: !!mRef.childTls
+          };
+          if (isPassive) payload.listen_addr = targetAddr;
+          else payload.connect_addr = targetAddr;
+          const res = await apiFetch('/api/v1/fleet/issue-cert', { method: 'POST', json: payload });
+          if (seq === modalReqSeq && st.modal === mRef) {
+            mRef.childCert = res;
+            mRef.childPasteSh = '';
+            mRef.childPastePs = '';
+            mRef.childDelivered = false;
+            mRef.certBusy = false;
+            renderModalLayer({ animateBody: true, focusSel: '[data-act="cas-copy-paste"]' });
+          }
+          toast('下级 V3 证书与配置已签发');
+        }, () => { mRef.certBusy = false; renderModalLayer({ animateBody: false }); });
+      }
+      else if (k === 'cas-copy-paste') {
+        const mRef = st.modal;
+        const osKey = mRef.childOs === 'ps' ? 'ps' : 'posix';
+        const existing = osKey === 'ps' ? mRef.childPastePs : mRef.childPasteSh;
+        if (existing) {
+          await copyText(existing, el);
+          return;
+        }
+        if (!mRef.childCert || !mRef.childCert.bundle_delivery_id || !mRef.childCert.config_delivery_id) {
+          toast('请先签发下级证书包');
+          return;
+        }
+        const g = $('#cas-connect-guide');
+        if (g) mRef.connectGuideOpen = true;
+        mRef.pasteBusy = true;
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const [bRes, cRes] = await Promise.all([
+            fetch('/api/v1/deliveries/' + encodeURIComponent(mRef.childCert.bundle_delivery_id), { credentials: 'same-origin' }),
+            fetch('/api/v1/deliveries/' + encodeURIComponent(mRef.childCert.config_delivery_id), { credentials: 'same-origin' })
+          ]);
+          if (!bRes.ok || !cRes.ok) {
+            throw new Error('单次交付已被下载或已过期，请点击「重新签发」生成新凭证');
+          }
+          const bTxt = (await bRes.text()).trim();
+          const cTxt = (await cRes.text()).trim();
+          const bName = String(mRef.childCert.bundle_filename || 'node.bundle').replace(/[^a-zA-Z0-9._-]/g, '');
+          const mark = '__UNDERTOW_EOF__';
+          if (bTxt.includes(mark) || cTxt.includes(mark) || bTxt.includes("'@") || cTxt.includes("'@")) {
+            throw new Error('凭证内容含保留分隔符，请直接下载文件部署');
+          }
+          const shCmd = [
+            '(umask 077',
+            `cat <<'${mark}' > ${bName}`,
+            bTxt,
+            mark,
+            `cat <<'${mark}' > node.toml`,
+            cTxt,
+            mark,
+            `chmod 600 node.id ${bName} node.toml`,
+            'undertow-node --daemon)'
+          ].join('\n');
+          const psCmd = [
+            `$b = @'\n${bTxt}\n'@`,
+            `$c = @'\n${cTxt}\n'@`,
+            `Set-Content -Encoding Ascii -Path .\\${bName} -Value $b`,
+            `Set-Content -Encoding Ascii -Path .\\node.toml -Value $c`,
+            `icacls .\\${bName} /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null`,
+            `icacls .\\node.toml /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null`,
+            `.\\undertow-node.exe --daemon`
+          ].join('\n');
+          if (seq === modalReqSeq && st.modal === mRef) {
+            mRef.childPasteSh = shCmd;
+            mRef.childPastePs = psCmd;
+            mRef.childDelivered = true;
+            mRef.pasteBusy = false;
+            const outCmd = osKey === 'ps' ? psCmd : shCmd;
+            await copyText(outCmd);
+            renderModalLayer({ animateBody: true, focusSel: '[data-act="cas-copy-paste"]' });
+          }
+        }, () => { mRef.pasteBusy = false; renderModalLayer({ animateBody: false }); });
+      }
       else if (k === 'cas-mode') {
         if (st.modal.mode === v) return;
         captureSegRect('cas-mode');
@@ -3607,6 +3909,11 @@
           if ($('#cas-user')) st.modal.sshUser = $('#cas-user').value;
         }
         st.modal.mode = v;
+        st.modal.childTarget = undefined;
+        st.modal.childCert = null;
+        st.modal.childPasteSh = '';
+        st.modal.childPastePs = '';
+        st.modal.childDelivered = false;
         renderModalLayer({ animateBody: true, segKey: 'cas-mode', focusSel: '[data-act="cas-mode:' + v + '"]' });
       }
       else if (k === 'cas-submit') {
@@ -3630,11 +3937,28 @@
           const seq = modalReqSeq;
           const nid = encodeURIComponent(mRef.nodeId);
           const autoRestore = $('#cas-auto') ? !!$('#cas-auto').checked : (mRef.auto !== false);
+          const addrVal = ($('#cas-addr') && $('#cas-addr').value.trim()) || '';
           if (mRef.mode === 'listen') {
             const method = Number(($('#cas-method') && $('#cas-method').value) || 0);
-            await apiFetch('/api/v1/nodes/' + nid + '/listen', { method: 'POST', json: { method, addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '', auto_restore: method === 0 && autoRestore } });
+            await apiFetch('/api/v1/nodes/' + nid + '/listen', { method: 'POST', json: { method, addr: addrVal, auto_restore: method === 0 && autoRestore } });
+            if (seq === modalReqSeq && st.modal === mRef) {
+              mRef.listenAddr = addrVal;
+              mRef.listenMethod = method;
+              mRef.auto = autoRestore;
+              mRef.done = true;
+              mRef.busy = false;
+              mRef.childTarget = undefined;
+              mRef.childCert = null;
+              mRef.childPasteSh = '';
+              mRef.childPastePs = '';
+              mRef.childDelivered = false;
+              renderModalLayer({ animateBody: true, focusSel: '#cas-child-pub' });
+            }
+            toast('监听已开启，请按指引启动下级节点');
+            await refreshAll(false);
+            return;
           } else if (mRef.mode === 'connect') {
-            await apiFetch('/api/v1/nodes/' + nid + '/connect', { method: 'POST', json: { addr: ($('#cas-addr') && $('#cas-addr').value.trim()) || '', auto_restore: autoRestore } });
+            await apiFetch('/api/v1/nodes/' + nid + '/connect', { method: 'POST', json: { addr: addrVal, auto_restore: autoRestore } });
           } else {
             await apiFetch('/api/v1/nodes/' + nid + '/sshtunnel', { method: 'POST', json: { ssh_addr: $('#cas-ssh').value.trim(), agent_port: $('#cas-port').value.trim(), username: $('#cas-user').value.trim(), password: $('#cas-pass').value } });
           }

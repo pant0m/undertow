@@ -771,6 +771,70 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     .await;
     assert_eq!(st_del_cas, 200);
 
+    // Invalid cascade listen method (> 2) must be rejected with 400 (0=normal, 1=iptables, 2=SO_REUSEPORT).
+    let (st_bad_method, _, _) = http_req(
+        port,
+        "POST",
+        &format!("/api/v1/nodes/{node_uuid}/listen"),
+        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        br#"{"method":3,"addr":"127.0.0.1:9999","auto_restore":false}"#,
+    )
+    .await;
+    assert_eq!(st_bad_method, 400, "listen method > 2 must return 400");
+
+    // Passive child node offline V3 cert issuance (`listen_addr`) generates passive `node.toml`.
+    let passive_kp = undertow_transport::IdentityKeyPair::generate().unwrap();
+    let passive_pub = passive_kp.public_key_hex();
+    let (st_pas_ic, _, pas_ic_body) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/issue-cert",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        serde_json::json!({
+            "node_pubkey": passive_pub,
+            "ttl_secs": 3600,
+            "scopes": ["relay"],
+            "scene": "raw",
+            "listen_addr": "0.0.0.0:9009",
+            "tls_enable": false
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(st_pas_ic, 201, "passive issue-cert failed: {pas_ic_body}");
+    let pas_ic: Value = serde_json::from_str(&pas_ic_body).unwrap();
+    let pas_cfg_id = pas_ic["config_delivery_id"].as_str().expect("passive config_delivery_id");
+    let (st_pas_cfg, _, pas_cfg_txt) = http_req(
+        port,
+        "GET",
+        &format!("/api/v1/deliveries/{pas_cfg_id}"),
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
+    assert_eq!(st_pas_cfg, 200);
+    assert!(pas_cfg_txt.contains("listen = \"0.0.0.0:9009\""), "{pas_cfg_txt}");
+    assert!(!pas_cfg_txt.contains("connect ="), "{pas_cfg_txt}");
+    assert!(!pas_cfg_txt.contains("tls_enable = true"), "{pas_cfg_txt}");
+
+    // Both connect_addr and listen_addr together must be rejected with 400 without burning a cert serial.
+    let (st_both_ic, _, _) = http_req(
+        port,
+        "POST",
+        "/api/v1/fleet/issue-cert",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        serde_json::json!({
+            "node_pubkey": passive_pub,
+            "connect_addr": "10.0.0.1:9009",
+            "listen_addr": "0.0.0.0:9009"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(st_both_ic, 400, "connect_addr + listen_addr together must return 400");
+
     // 4f) ICMP Ping-tunnel onboarding config generation (`up = "icmp"`, zero TLS)
     let (st_icmp_tok, _, icmp_tok_body) = http_req(
         port,

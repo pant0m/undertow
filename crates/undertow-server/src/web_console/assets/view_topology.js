@@ -335,7 +335,10 @@ window.UTViews.topologyDrawer = function (st, h) {
               <span class="mono xs">${esc(c.addr)}</span>
               <span class="tag ${stCls}">${esc(stLabel)}</span>
             </div>
-            ${canManage ? `<button class="btn danger-outline sm ${st.armedAct === armKey ? 'armed' : ''}" data-act="${esc(armKey)}" data-label="移除" data-armed-label="确认移除">${st.armedAct === armKey ? '确认移除' : '移除'}</button>` : ''}
+            <div class="row gap-xs">
+              <button class="btn link sm" data-act="open-cascade-guide:${esc(c.id)}">接入命令</button>
+              ${canManage ? `<button class="btn danger-outline sm ${st.armedAct === armKey ? 'armed' : ''}" data-act="${esc(armKey)}" data-label="移除" data-armed-label="确认移除">${st.armedAct === armKey ? '确认移除' : '移除'}</button>` : ''}
+            </div>
           </div>`;
         }).join('')}
       </div>

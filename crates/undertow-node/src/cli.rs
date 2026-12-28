@@ -44,6 +44,10 @@ pub struct NodeArgs {
     #[arg(long = "tls-enable", default_value_t = false)]
     pub tls_enable: bool,
 
+    /// Optional explicit TLS override for downstream cascade links (default: only when `--down` implies TLS or matches `--up`)
+    #[arg(long = "down-tls")]
+    pub down_tls: Option<bool>,
+
     /// Require standard WebPKI TLS verification + hostname check on active TLS connections
     #[arg(long = "tls-webpki", default_value_t = false)]
     pub tls_webpki: bool,
@@ -366,6 +370,11 @@ pub fn parse_loaded_args(raw_os: Vec<std::ffi::OsString>) -> Result<LoadedNodeAr
             if let Some(v) = net.tls_enable {
                 if !has("tls-enable") {
                     args.tls_enable = v;
+                }
+            }
+            if let Some(v) = net.down_tls {
+                if !has("down-tls") {
+                    args.down_tls = Some(v);
                 }
             }
             if let Some(v) = net.tls_webpki {

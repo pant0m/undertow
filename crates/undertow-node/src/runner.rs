@@ -112,7 +112,7 @@ pub async fn build_node_config(
     };
     let downstream = EndpointConfig {
         wire_mode: WireMode::parse(&args.down),
-        tls_enable: args.tls_enable || WireMode::implies_tls(&args.down),
+        tls_enable: resolve_downstream_tls(&args.up, &args.down, args.tls_enable, args.down_tls),
         domain,
         secret,
         proxy: UpstreamProxy::Direct,
@@ -203,7 +203,7 @@ pub async fn build_node_config(
         upstream.tls_webpki = use_webpki;
         downstream.tls_webpki = use_webpki;
         upstream.tls_enable = args.tls_enable || use_webpki;
-        downstream.tls_enable = args.tls_enable || use_webpki;
+        downstream.tls_enable = args.down_tls.unwrap_or(args.tls_enable || use_webpki);
     }
 
     if (args.daemon || args.daemon_child) && !explicit.contains("reconnect") {
@@ -631,4 +631,37 @@ async fn run_inner(
         return Err(e);
     }
     Ok(())
+}
+
+pub(crate) fn resolve_downstream_tls(
+    up: &str,
+    down: &str,
+    tls_enable: bool,
+    down_tls: Option<bool>,
+) -> bool {
+    match down_tls {
+        Some(v) => v,
+        None => {
+            WireMode::implies_tls(down)
+                || (tls_enable && WireMode::parse(up) == WireMode::parse(down))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_downstream_tls;
+
+    #[test]
+    fn downstream_tls_does_not_leak_from_wss_or_grpcs_to_raw_cascade() {
+        assert!(!resolve_downstream_tls("ws", "raw", true, None));
+        assert!(!resolve_downstream_tls("wss", "raw", true, None));
+        assert!(!resolve_downstream_tls("grpc", "raw", true, None));
+        assert!(!resolve_downstream_tls("grpcs", "raw", true, None));
+        // Homogeneous raw+TLS or explicit downstream TLS still enables TLS.
+        assert!(resolve_downstream_tls("raw", "raw", true, None));
+        assert!(resolve_downstream_tls("ws", "wss", false, None));
+        assert!(resolve_downstream_tls("ws", "raw", false, Some(true)));
+        assert!(!resolve_downstream_tls("raw", "wss", true, Some(false)));
+    }
 }

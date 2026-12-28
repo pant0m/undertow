@@ -76,6 +76,8 @@ pub struct IssueCertReq {
     #[serde(default)]
     pub connect_addr: Option<String>,
     #[serde(default)]
+    pub listen_addr: Option<String>,
+    #[serde(default)]
     pub connect_endpoints: Vec<String>,
     #[serde(default)]
     pub scene: Option<String>,
@@ -353,6 +355,7 @@ pub async fn post_issue_cert(
     let eff_bin_url = validate_optional_bin_url(req.bin_url.as_deref())?.or_else(env_default_bin_url);
     struct CertCfgDraft {
         connect_target: String,
+        listen_target: Option<String>,
         up_wire: &'static str,
         tls_enable: bool,
         domain: Option<String>,
@@ -361,7 +364,47 @@ pub async fn post_issue_cert(
         profile_block: String,
     }
     let mut cfg_toml_opt: Option<CertCfgDraft> = None;
-    if let Some(raw_conn) = req.connect_addr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let raw_conn_opt = req.connect_addr.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let raw_listen_opt = req.listen_addr.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if raw_conn_opt.is_some() && raw_listen_opt.is_some() {
+        return Err(ApiError::bad_request("connect_addr 与 listen_addr 不能同时填写。"));
+    }
+    if let Some(raw_listen) = raw_listen_opt {
+        if raw_listen
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'"' | b'\''))
+        {
+            return Err(ApiError::bad_request(
+                "被动节点监听地址不能包含空格或控制字符，请填写 ip:port 或端口。",
+            ));
+        }
+        let scene_norm = req.scene.as_deref().unwrap_or("raw").trim().to_ascii_lowercase();
+        let up_wire = match scene_norm.as_str() {
+            "quic" => "quic",
+            "ws" | "wss" => "ws",
+            "grpc" | "grpcs" => "grpc",
+            "http" | "https" => "http",
+            _ => "raw",
+        };
+        let tls_enable = req.tls_enable.unwrap_or(matches!(
+            scene_norm.as_str(),
+            "wss" | "grpcs" | "quic" | "https" | "raw_tls"
+        ));
+        let mut net_extra = String::new();
+        if tls_enable && up_wire != "quic" {
+            net_extra.push_str("tls_enable = true\n");
+        }
+        cfg_toml_opt = Some(CertCfgDraft {
+            connect_target: String::new(),
+            listen_target: Some(raw_listen.to_string()),
+            up_wire,
+            tls_enable,
+            domain: None,
+            ws_path: None,
+            net_extra,
+            profile_block: String::new(),
+        });
+    } else if let Some(raw_conn) = raw_conn_opt {
         if raw_conn
             .bytes()
             .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'"' | b'\''))
@@ -442,6 +485,7 @@ pub async fn post_issue_cert(
         }
         cfg_toml_opt = Some(CertCfgDraft {
             connect_target: raw_conn.to_string(),
+            listen_target: None,
             up_wire,
             tls_enable,
             domain: domain_opt,
@@ -474,10 +518,39 @@ pub async fn post_issue_cert(
         .map_err(delivery_put_err)?;
 
     let (config_delivery_id, bootstrap_delivery_id) = if let Some(d) = cfg_toml_opt {
-        let node_toml = format!(
-            "version = 2\n\n[network]\nconnect = {:?}\nup = {:?}\n{}reconnect = 3\n\n[security]\nserver_pubkey = {:?}\nid_file = \"node.id\"\n\n[fleet]\nbundle_file = {:?}\n\n[lifecycle]\nreconnect_base_secs = 3\nreconnect_max_secs = 30\n{}",
-            d.connect_target, d.up_wire, d.net_extra, summary.server_pubkey, bundle_filename, d.profile_block
-        );
+        let (node_toml, b_id) = if let Some(listen_target) = &d.listen_target {
+            (
+                format!(
+                    "version = 2\n\n[network]\nlisten = {:?}\nup = {:?}\n{}\n[security]\nserver_pubkey = {:?}\nid_file = \"node.id\"\n\n[fleet]\nbundle_file = {:?}\n",
+                    listen_target, d.up_wire, d.net_extra, summary.server_pubkey, bundle_filename
+                ),
+                None,
+            )
+        } else {
+            let nt = format!(
+                "version = 2\n\n[network]\nconnect = {:?}\nup = {:?}\n{}reconnect = 3\n\n[security]\nserver_pubkey = {:?}\nid_file = \"node.id\"\n\n[fleet]\nbundle_file = {:?}\n\n[lifecycle]\nreconnect_base_secs = 3\nreconnect_max_secs = 30\n{}",
+                d.connect_target, d.up_wire, d.net_extra, summary.server_pubkey, bundle_filename, d.profile_block
+            );
+            let (bid, _grant_tok) = store_bootstrap_delivery(
+                &st,
+                &p.actor,
+                &BootstrapContext {
+                    node_toml: &nt,
+                    cred_filename: &bundle_filename,
+                    cred_content: &bundle_body,
+                    is_bundle: true,
+                    custom_bin_url: eff_bin_url.as_deref(),
+                    connect_target: &d.connect_target,
+                    up_wire: d.up_wire,
+                    tls_enable: d.tls_enable,
+                    domain: d.domain.as_deref(),
+                    ws_path: d.ws_path.as_deref(),
+                    ttl_secs: req.ttl_secs.unwrap_or(3600),
+                },
+            )
+            .await?;
+            (nt, Some(bid))
+        };
         let c_id = st
             .deliveries
             .put(
@@ -487,25 +560,7 @@ pub async fn post_issue_cert(
                 node_toml.as_bytes().to_vec(),
             )
             .map_err(delivery_put_err)?;
-        let (b_id, _grant_tok) = store_bootstrap_delivery(
-            &st,
-            &p.actor,
-            &BootstrapContext {
-                node_toml: &node_toml,
-                cred_filename: &bundle_filename,
-                cred_content: &bundle_body,
-                is_bundle: true,
-                custom_bin_url: eff_bin_url.as_deref(),
-                connect_target: &d.connect_target,
-                up_wire: d.up_wire,
-                tls_enable: d.tls_enable,
-                domain: d.domain.as_deref(),
-                ws_path: d.ws_path.as_deref(),
-                ttl_secs: req.ttl_secs.unwrap_or(3600),
-            },
-        )
-        .await?;
-        (Some(c_id), Some(b_id))
+        (Some(c_id), b_id)
     } else {
         (None, None)
     };
