@@ -1205,7 +1205,8 @@
       const showWs = proto === 'ws' || proto === 'wss';
       const isGrpc = proto === 'grpc' || proto === 'grpcs';
       const showPath = showWs || isGrpc;
-      const showDomain = proto === 'raw_tls' || showPath || proto === 'quic';
+      const isDns = proto === 'dns' || proto === 'doh';
+      const showDomain = proto === 'raw_tls' || showPath || proto === 'quic' || isDns;
       const covertOn = showWs && !!m.covert;
       const cAuth = m.covertAuth || 'cookie';
       const cDecoy = m.covertDecoy || 'static';
@@ -1263,7 +1264,7 @@
             <div class="details-body">
               <div class="field"><label for="ls-name">显示名称（留空自动命名）</label><input id="ls-name" class="input" value="${esc(m.nameDraft || '')}" placeholder="例如 公网 WSS 入口"></div>
               ${showPath ? `<div class="field"><label for="ls-wspath">${isGrpc ? 'gRPC 服务路径（可选）' : 'WebSocket 路径（可选）'}</label><input id="ls-wspath" class="input mono" value="${esc(m.wsPathDraft || '')}" placeholder="${isGrpc ? '/undertow.v1.Tunnel/Stream' : '/api/v1/stream'}"></div>` : ''}
-              ${showDomain ? `<div class="field"><label for="ls-domain">TLS SNI / Host 域名（可选）</label><input id="ls-domain" class="input mono" value="${esc(m.domainDraft || '')}" placeholder="edge.example.com"></div>` : ''}
+              ${showDomain ? `<div class="field"><label for="ls-domain">${isDns ? 'DNS Zone 域名（可选，默认 t.undertow.internal）' : 'TLS SNI / Host 域名（可选）'}</label><input id="ls-domain" class="input mono" value="${esc(m.domainDraft || '')}" placeholder="${isDns ? 't.example.com' : 'edge.example.com'}"></div>` : ''}
             </div>
           </details>
         `}`;
@@ -1395,7 +1396,7 @@
       const autoPort = m.autoPort !== false;
       const strat = m.strategy || 'lowest_rtt';
       const selectedSet = new Set(m.members || []);
-      const canDirect = hasCap('proxy_acl_admin');
+      const canDirect = h.hasCap('proxy_acl_admin');
       const liveCount = (st.nodes || []).filter((n) => selectedSet.has(n.id)).length;
       title = '新建多节点代理池（SOCKS5 / HTTP）';
       body = `<div class="notice">单一本地入口自动调度至多个在线节点；主节点离线时按策略瞬时无缝切换，同端口兼容 SOCKS5 与 HTTP CONNECT。</div>

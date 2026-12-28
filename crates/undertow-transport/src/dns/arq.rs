@@ -208,7 +208,6 @@ struct ServerSession {
     tx_shared: Arc<Mutex<SharedWriteQueue>>,
     rx_tx: Option<mpsc::Sender<Bytes>>,
     closed_tx: watch::Sender<bool>,
-    client_fin: bool,
     last_seen: Instant,
 }
 
@@ -281,7 +280,6 @@ impl ServerSession {
 
         // Half-close on client FIN: close upstream rx_tx only, keep draining queued downstream data!
         if (pkt.flags & FLAG_FIN) != 0 && pkt.seq == self.expect_client_seq {
-            self.client_fin = true;
             self.rx_tx.take();
         }
 
@@ -477,7 +475,6 @@ impl DnsSessionTable {
             tx_shared,
             rx_tx: Some(rx_tx),
             closed_tx,
-            client_fin: false,
             last_seen: now,
         };
         let (reply, done) = sess.handle_packet(pkt);
