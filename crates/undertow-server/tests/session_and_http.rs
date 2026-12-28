@@ -59,6 +59,18 @@ async fn shell_multihop_runs_commands_stderr_and_exits() {
         .await
         .expect("stderr merged into SHELLRESULT stream");
 
+    #[cfg(unix)]
+    {
+        ctrl.shell_resize(target, 132, 43)
+            .await
+            .expect("shell_resize over 3-hop PTY");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        handle.send_line("stty size").await.unwrap();
+        collect_session_until(&handle, "43 132", Duration::from_secs(10))
+            .await
+            .expect("PTY must apply SHELL_RESIZE to 43 rows x 132 cols");
+    }
+
     handle.send_line("exit").await.unwrap();
     expect_session_exit(&handle, Duration::from_secs(15))
         .await

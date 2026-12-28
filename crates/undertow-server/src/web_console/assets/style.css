@@ -355,7 +355,16 @@ body.is-resizing{cursor:col-resize !important;user-select:none !important}
 .modal-body a.btn{white-space:normal;text-align:center;overflow-wrap:anywhere}
 .modal-foot{padding:14px 20px;border-top:1px solid var(--line-soft);background:var(--subtle);display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
 
-.term-out{background:var(--code-bg);color:var(--code-ink);font:12.5px/1.6 var(--mono);padding:14px 16px;border-radius:8px;min-height:260px;max-height:380px;overflow-y:auto;white-space:pre-wrap;word-break:break-all}
+.term-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.term-out{background:var(--code-bg);color:var(--code-ink);font:12.5px/1.6 var(--mono);padding:14px 16px;border-radius:8px;min-height:280px;max-height:420px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;border:1px solid var(--code-line);cursor:text}
+.term-out.is-raw:focus{outline:2px solid var(--blue);outline-offset:1px}
+.ansi-b{font-weight:700}.ansi-dim{opacity:.68}
+.ansi-fg-30{color:#64748b}.ansi-fg-31{color:#f87171}.ansi-fg-32{color:#4ade80}.ansi-fg-33{color:#facc15}
+.ansi-fg-34{color:#60a5fa}.ansi-fg-35{color:#c084fc}.ansi-fg-36{color:#22d3ee}.ansi-fg-37{color:#e2e8f0}
+.ansi-fg-90{color:#94a3b8}.ansi-fg-91{color:#fca5a5}.ansi-fg-92{color:#86efac}.ansi-fg-93{color:#fde047}
+.ansi-fg-94{color:#93c5fd}.ansi-fg-95{color:#d8b4fe}.ansi-fg-96{color:#67e8f9}.ansi-fg-97{color:#ffffff}
+.ansi-bg-40{background:#1e293b}.ansi-bg-41{background:#7f1d1d}.ansi-bg-42{background:#14532d}.ansi-bg-43{background:#713f12}
+.ansi-bg-44{background:#1e3a8a}.ansi-bg-45{background:#581c87}.ansi-bg-46{background:#164e63}.ansi-bg-47{background:#334155}
 .term-in{flex:1;min-width:0;background:var(--code-bg);color:var(--code-ink);border:1px solid var(--code-line);border-radius:8px;padding:8px 12px;font:12.5px var(--mono);transition:border-color var(--dur-micro) var(--ease-inout)}
 .term-in:focus{outline:none;border-color:var(--blue)}
 .code-wrap .copy-btn:focus-visible,.term-in:focus-visible{outline:2px solid #96c1ff;outline-offset:2px}

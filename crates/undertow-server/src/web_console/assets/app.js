@@ -289,8 +289,59 @@
     return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
   }
 
+  function renderAnsi(raw) {
+    let text = String(raw || '');
+    const clrIdx = Math.max(text.lastIndexOf('\x1b[2J'), text.lastIndexOf('\x1b[3J'));
+    if (clrIdx >= 0) text = text.slice(clrIdx + 4);
+    text = text.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '').replace(/\r\n/g, '\n');
+    text = text.split('\n').map((ln) => {
+      const idx = ln.lastIndexOf('\r');
+      return idx >= 0 ? ln.slice(idx + 1) : ln;
+    }).join('\n');
+    const re = /\x1b\[([0-9;?]*)([A-Za-z])/g;
+    let out = '';
+    let last = 0;
+    let bold = false, dim = false, fg = '', bg = '';
+    const openSpan = () => {
+      const cls = [];
+      if (bold) cls.push('ansi-b');
+      if (dim) cls.push('ansi-dim');
+      if (fg) cls.push('ansi-fg-' + fg);
+      if (bg) cls.push('ansi-bg-' + bg);
+      return cls.length ? ('<span class="' + cls.join(' ') + '">') : '';
+    };
+    let spanOpen = false;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) out += esc(text.slice(last, m.index));
+      last = re.lastIndex;
+      if (m[2] !== 'm') continue;
+      if (spanOpen) { out += '</span>'; spanOpen = false; }
+      const codes = (m[1] || '0').split(';').map((x) => parseInt(x || '0', 10));
+      for (const c of codes) {
+        if (c === 0) { bold = false; dim = false; fg = ''; bg = ''; }
+        else if (c === 1) bold = true;
+        else if (c === 2) dim = true;
+        else if (c === 22) { bold = false; dim = false; }
+        else if ((c >= 30 && c <= 37) || (c >= 90 && c <= 97)) fg = String(c);
+        else if (c === 39) fg = '';
+        else if (c >= 40 && c <= 47) bg = String(c);
+        else if (c === 49) bg = '';
+      }
+      const tag = openSpan();
+      if (tag) { out += tag; spanOpen = true; }
+    }
+    if (last < text.length) out += esc(text.slice(last));
+    if (spanOpen) out += '</span>';
+    return out;
+  }
+
+  let termResizeObs = null;
+  let termResizeTimer = null;
+
   const h = {
     esc,
+    renderAnsi,
     hasCap(name) {
       return !!(st.session && (st.session.capabilities || []).some((c) => c.name === name && c.allowed));
     },
@@ -2058,11 +2109,94 @@
     setTimeout(finish, closeDur);
   }
 
+  function sendRawTermBytes(data) {
+    if (!data || !termWs || termWs.readyState !== 1 || !st.terminal || !st.terminal.connected) return;
+    termWs.send(JSON.stringify({ type: 'input', data }));
+  }
+
+  function sendTermResizeNow() {
+    const out = $('#term-out');
+    if (!out || !st.terminal || !termWs || termWs.readyState !== 1) return;
+    const rect = out.getBoundingClientRect();
+    if (rect.width < 60 || rect.height < 60) return;
+    const cols = Math.max(40, Math.min(240, Math.floor((rect.width - 34) / 7.5)));
+    const rows = Math.max(10, Math.min(80, Math.floor((rect.height - 28) / 20)));
+    if (cols === st.terminal.cols && rows === st.terminal.rows) return;
+    st.terminal.cols = cols;
+    st.terminal.rows = rows;
+    const lbl = $('#term-size-lbl');
+    if (lbl) lbl.textContent = cols + '×' + rows;
+    try { termWs.send(JSON.stringify({ type: 'resize', cols, rows })); } catch (_) {}
+  }
+
+  function scheduleTermResize() {
+    clearTimeout(termResizeTimer);
+    termResizeTimer = setTimeout(sendTermResizeNow, 120);
+  }
+
   function bindTermInput() {
+    const out = $('#term-out');
+    if (out && out.dataset.bound !== '1') {
+      out.dataset.bound = '1';
+      out.addEventListener('keydown', (e) => {
+        if (!st.terminal || !st.terminal.connected || st.terminal.rawMode === false) return;
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.metaKey) return;
+        if (e.ctrlKey && !e.altKey) {
+          const k = e.key.toLowerCase();
+          if (k === 'v') return;
+          if (k === 'c' && window.getSelection && String(window.getSelection()).length > 0) return;
+          if (k.length === 1 && k >= 'a' && k <= 'z') {
+            e.preventDefault();
+            e.stopPropagation();
+            sendRawTermBytes(String.fromCharCode(k.charCodeAt(0) - 96));
+            return;
+          }
+        }
+        const keyMap = {
+          Enter: '\r',
+          Backspace: '\x7f',
+          Tab: '\t',
+          Escape: '\x1b',
+          ArrowUp: '\x1b[A',
+          ArrowDown: '\x1b[B',
+          ArrowRight: '\x1b[C',
+          ArrowLeft: '\x1b[D',
+          Home: '\x1b[H',
+          End: '\x1b[F',
+          Delete: '\x1b[3~',
+          PageUp: '\x1b[5~',
+          PageDown: '\x1b[6~'
+        };
+        if (keyMap[e.key]) {
+          e.preventDefault();
+          e.stopPropagation();
+          sendRawTermBytes(keyMap[e.key]);
+          return;
+        }
+        if (e.key.length === 1 && !e.ctrlKey && !e.altKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          sendRawTermBytes(e.key);
+        }
+      });
+      out.addEventListener('paste', (e) => {
+        if (!st.terminal || !st.terminal.connected || st.terminal.rawMode === false) return;
+        const txt = e.clipboardData && e.clipboardData.getData('text');
+        if (txt) {
+          e.preventDefault();
+          sendRawTermBytes(txt.replace(/\r?\n/g, '\r'));
+        }
+      });
+      if (typeof ResizeObserver !== 'undefined') {
+        if (termResizeObs) termResizeObs.disconnect();
+        termResizeObs = new ResizeObserver(scheduleTermResize);
+        termResizeObs.observe(out);
+      }
+    }
     const termIn = $('#term-in');
     if (!termIn || termIn.dataset.bound === '1') return;
     termIn.dataset.bound = '1';
-    if (!termIn.disabled) termIn.focus();
     termIn.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') { e.preventDefault(); sendTerminalInput(); }
@@ -2083,7 +2217,7 @@
     const out = $('#term-out');
     if (!out || !st.terminal) return;
     const nearBottom = (out.scrollHeight - out.scrollTop - out.clientHeight) <= 36;
-    out.textContent = st.terminal.output;
+    out.innerHTML = renderAnsi(st.terminal.output);
     if (nearBottom) out.scrollTop = out.scrollHeight;
   }
 
@@ -2118,7 +2252,8 @@
         const out = $('#term-out');
         if (out) out.scrollTop = out.scrollHeight;
         bindTermInput();
-        focusDialogDefault(curModal, st.terminal.awaitingSsh ? '#ssh-addr' : (st.terminal.connected ? '#term-in' : '[data-act="term:close"]'));
+        focusDialogDefault(curModal, st.terminal.awaitingSsh ? '#ssh-addr' : (st.terminal.connected ? (st.terminal.rawMode !== false ? '#term-out' : '#term-in') : '[data-act="term:close"]'));
+        if (st.terminal.connected) scheduleTermResize();
         return;
       }
     }
@@ -2134,7 +2269,8 @@
         const out = $('#term-out');
         if (out) out.scrollTop = out.scrollHeight;
         bindTermInput();
-        focusDialogDefault(modalEl, st.terminal.awaitingSsh ? '#ssh-addr' : (st.terminal.connected ? '#term-in' : '[data-act="term:close"]'));
+        focusDialogDefault(modalEl, st.terminal.awaitingSsh ? '#ssh-addr' : (st.terminal.connected ? (st.terminal.rawMode !== false ? '#term-out' : '#term-in') : '[data-act="term:close"]'));
+        if (st.terminal.connected) scheduleTermResize();
       });
     });
   }
@@ -3308,6 +3444,9 @@
       nodeLabel: nd ? ('#' + nd.numeric_id + ' ' + (nd.hostname || nd.id)) : nodeId,
       connected: false,
       error: false,
+      rawMode: true,
+      cols: 80,
+      rows: 24,
       statusMsg: mode === 'ssh' ? '请填写目标 SSH 登录信息' : '正在连接远端 Shell…',
       output: ''
     };
@@ -3351,6 +3490,8 @@
   }
 
   function closeTerminal() {
+    clearTimeout(termResizeTimer);
+    if (termResizeObs) { termResizeObs.disconnect(); termResizeObs = null; }
     if (termWs) {
       if (termWs.readyState === 1) {
         try { termWs.send(JSON.stringify({ type: 'close' })); } catch (_) {}
@@ -4527,6 +4668,13 @@
       else if (k === 'open-term') { openTerminal(v, v2 || 'shell'); }
       else if (k === 'term') {
         if (v === 'send') sendTerminalInput();
+        else if (v === 'ctrlc') { sendRawTermBytes('\x03'); const o = $('#term-out'); if (o) o.focus(); }
+        else if (v === 'ctrld') { sendRawTermBytes('\x04'); const o = $('#term-out'); if (o) o.focus(); }
+        else if (v === 'tab') { sendRawTermBytes('\t'); const o = $('#term-out'); if (o) o.focus(); }
+        else if (v === 'mode' && st.terminal) {
+          st.terminal.rawMode = st.terminal.rawMode === false;
+          renderTermLayer(false);
+        }
         else if (v === 'ssh-connect') submitSshConnect();
         else if (v === 'reconnect' && st.terminal) {
           if (st.terminal.kind === 'ssh') {

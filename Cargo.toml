@@ -42,6 +42,7 @@ indicatif = "0.17"
 nix = { version = "0.31", default-features = false }
 rustix = { version = "1.1", default-features = false }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+portable-pty = "0.9"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = { version = "0.10", features = ["thread_rng"] }
 rcgen = "0.13"

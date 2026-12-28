@@ -181,6 +181,7 @@ struct InteractiveSessionEntry {
     id: u64,
     stdin_tx: mpsc::Sender<Vec<u8>>,
     cancel_tx: watch::Sender<bool>,
+    resize_tx: Option<watch::Sender<(u16, u16)>>,
 }
 
 /// Unified single-slot lifecycle manager for node-side interactive Shell and SSH sessions.
@@ -229,8 +230,31 @@ impl NodeSessionRegistry {
                 id,
                 stdin_tx,
                 cancel_tx,
+                resize_tx: None,
             });
         (id, stdin_rx, cancel_rx)
+    }
+
+    pub fn set_resize_tx(&self, kind: NodeSessionKind, id: u64, tx: watch::Sender<(u16, u16)>) {
+        if let Some(entry) = self.slot(kind).lock().unwrap().as_mut() {
+            if entry.id == id {
+                entry.resize_tx = Some(tx);
+            }
+        }
+    }
+
+    pub fn send_resize(&self, kind: NodeSessionKind, cols: u16, rows: u16) {
+        let cols = cols.clamp(10, 500);
+        let rows = rows.clamp(4, 200);
+        let tx = self
+            .slot(kind)
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|e| e.resize_tx.clone());
+        if let Some(tx) = tx {
+            let _ = tx.send_replace((cols, rows));
+        }
     }
 
     pub fn send_input(&self, kind: NodeSessionKind, data: Vec<u8>) {
