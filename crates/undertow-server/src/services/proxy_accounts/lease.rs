@@ -145,6 +145,10 @@ impl AccountRuntime {
         self.allowed_nodes.iter().any(|id| !id.starts_with("pool_"))
     }
 
+    pub(super) fn has_explicit_pool_rules(&self) -> bool {
+        self.allowed_nodes.iter().any(|id| id.starts_with("pool_"))
+    }
+
     pub(super) fn permits_entry(
         &self,
         node_uuid: Option<&str>,
@@ -158,12 +162,20 @@ impl AccountRuntime {
             return self.allowed_nodes.contains(u);
         }
         if let Some(pid) = pool_id {
+            if self.has_explicit_pool_rules() && !self.allowed_nodes.contains(pid) {
+                return false;
+            }
             if self.has_explicit_node_rules() {
                 return pool_members.iter().any(|m| self.allowed_nodes.contains(m));
             }
             return self.allowed_nodes.contains(pid);
         }
         false
+    }
+
+    pub(super) fn permits_direct(&self, pool_id: &str) -> bool {
+        self.allowed_nodes.is_empty()
+            || (!self.has_explicit_node_rules() && self.allowed_nodes.contains(pool_id))
     }
 
     pub(super) fn permits_egress_node(
@@ -236,6 +248,15 @@ impl ProxyAccountLease {
         self.registry
             .telemetry
             .record_account_deny(AccountDenyReason::Scope);
+    }
+
+    pub(crate) fn check_direct(&self, pool_id: &str) -> bool {
+        if self.runtime.permits_direct(pool_id) {
+            true
+        } else {
+            self.record_scope_denied();
+            false
+        }
     }
 
     pub(crate) fn check_egress_node(

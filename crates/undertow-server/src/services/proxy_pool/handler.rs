@@ -260,6 +260,14 @@ pub(crate) async fn handle_pool_connection(
             finish_early(&rt, &user_traffic);
         }
         RouteAction::Direct => {
+            if let Some(ref lease) = account_lease {
+                if !lease.check_direct(&rt.pool_id) {
+                    rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
+                    send_client_denied(&mut conn, req.is_socks()).await;
+                    finish_early(&rt, &user_traffic);
+                    return;
+                }
+            }
             rt.direct_hits.fetch_add(1, Ordering::Relaxed);
             handle_direct_route(&inner, &rt, conn, req, user_traffic, account_lease).await;
         }

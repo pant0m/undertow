@@ -10,7 +10,10 @@ use tokio::net::{TcpListener, TcpStream};
 use undertow_node::{spawn_node, NodeConfig, NodeMode};
 use undertow_server::operators::{OperatorRegistry, OperatorRole};
 use undertow_server::web_console::{spawn_web_console_v4, WebConsoleMode, WebConsoleOptions};
-use undertow_server::{Controller, ControllerConfig, ControllerMode, PoolStrategy, ProxyPoolSpec};
+use undertow_server::{
+    Controller, ControllerConfig, ControllerMode, PoolStrategy, ProxyPoolSpec, RouteAction,
+    RoutingRuleSpec,
+};
 use undertow_transport::endpoint::WireMode;
 use undertow_transport::IdentityKeyPair;
 
@@ -350,6 +353,53 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
         "explicit node allowlist must restrict pool egress even when pool_id is listed"
     );
 
+    // 5c. NEW-P1-1 regression: explicit pool rule blocks unauthorized second pool AND explicit node rule blocks Direct egress!
+    let direct_pool = ctrl
+        .create_proxy_pool(ProxyPoolSpec {
+            name: "direct-pool".into(),
+            listen_addr: "127.0.0.1:0".into(),
+            members: vec![n1_uuid.clone()],
+            strategy: PoolStrategy::Failover,
+            rules: vec![RoutingRuleSpec {
+                matcher: "127.0.0.0/8".into(),
+                action: RouteAction::Direct,
+            }],
+            username: String::new(),
+            password: String::new(),
+            max_conns: 16,
+            bandwidth_limit_bps: 0,
+            auto_restore: false,
+        })
+        .await
+        .unwrap();
+    let direct_pool_addr: SocketAddr = direct_pool.listen_addr.parse().unwrap();
+    // alice has allowed_nodes=[n1_uuid, pool.id] -> must be denied on direct_pool (not in explicit pool list)!
+    assert_eq!(
+        http_connect_echo(direct_pool_addr, echo_addr, Some(("alice", &alice_pw)), b"hi").await,
+        Err(403),
+        "explicit pool allowlist must deny entry into another pool sharing a member"
+    );
+    // node_only has allowed_nodes=[n1_uuid] -> can enter direct_pool, but RouteAction::Direct MUST be denied!
+    let create_node_only = serde_json::json!({
+        "username": "node_only_no_direct",
+        "password": "nodeonlypassword123",
+        "allowed_nodes": [n1_uuid],
+    })
+    .to_string();
+    let (c_no, _) = api_req(web.local_addr, "POST", "/api/v1/proxy-accounts", adm_tok, Some(&create_node_only)).await;
+    assert_eq!(c_no, 201);
+    assert_eq!(
+        http_connect_echo(
+            direct_pool_addr,
+            echo_addr,
+            Some(("node_only_no_direct", "nodeonlypassword123")),
+            b"hi"
+        )
+        .await,
+        Err(403),
+        "explicit node allowlist must never allow controller-host Direct egress"
+    );
+
     // 6. Persistence across restart: flush, stop controller, restart with same server.id -> accounts & policy survive!
     n1.shutdown();
     ctrl.shutdown();
@@ -360,7 +410,7 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
     let ctrl2 = Controller::start(cfg2).await.unwrap();
     assert!(ctrl2.proxy_accounts_require_auth());
     let loaded = ctrl2.list_proxy_accounts();
-    assert_eq!(loaded.len(), 4);
+    assert_eq!(loaded.len(), 5);
     assert!(loaded.iter().any(|a| a.username == "alice"));
     ctrl2.shutdown();
 }

@@ -4478,10 +4478,10 @@
 
   // Periodically refresh live telemetry trend chart while viewing Security tab (P2-9).
   setInterval(async () => {
-    if (st.booted && st.tab === 'security' && !isUserInteracting() && !document.hidden && !refreshInFlight) {
+    if (st.booted && st.tab === 'security' && !isUserInteracting() && !document.hidden && !refreshInFlight && !st.armedAct && !document.querySelector('#ut-main .is-busy')) {
       try {
         const nextTel = await apiFetch('/api/v1/telemetry/series');
-        if (nextTel && st.tab === 'security' && !isUserInteracting()) {
+        if (nextTel && st.tab === 'security' && !isUserInteracting() && !st.armedAct && !document.querySelector('#ut-main .is-busy')) {
           st.telemetry = nextTel;
           renderMain({});
         }
