@@ -9,6 +9,8 @@ Hard guarantees enforced by this script:
    (no dynamic loader or libc runtime dependency required on target machines).
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import os

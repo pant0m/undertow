@@ -25,11 +25,11 @@ graph TD
 | Crate | 核心职责 |
 | :--- | :--- |
 | **`undertow-crypto`** | AES-256-GCM 随机 Nonce 认证加密、Gzip 流压缩、MD5 16 字节预认证令牌派生 |
-| **`undertow-protocol`** | 大端序强类型二进制帧编解码器（覆盖 `0..=53` 共 54 种控制与数据帧）、最大帧长/路由长度安全边界、中继零解密 `Forward` 透传帧模型 |
+| **`undertow-protocol`** | 大端序强类型二进制帧编解码器（覆盖 `0..=57` 共 58 种控制与数据帧，含 `MyInfo` 可选 OS/Arch/多网卡内网 IP 尾缀与 `SHELL_RESIZE`）、最大帧长/路由长度安全边界、中继零解密 `Forward` 透传帧模型 |
 | **`undertow-core`** | 无上限多根节点森林拓扑与 `O(1)` 根祖先路由表自动重算（含环路保护与跨断线元数据恢复）、基于 `Seq (u64)` 的无队头阻塞并发流复用表 `StreamMux`、256 KiB 缓冲分片文件读写器、流式增量 GBK↔UTF-8 解码器 `GbkStreamDecoder` |
-| **`undertow-transport`** | `tokio::io::split` 读写分离与单写协程串行原子发帧通道、TCP `NODELAY` + Keepalive 半开死链探测、`rustls` + `rcgen` 动态自签 TLS、`raw` / `ws` / `http` 三种线级封装、上游 SOCKS5（无认证/账密）与 HTTP `CONNECT` 代理拨号、`SO_REUSEADDR`/`SO_REUSEPORT` 端口复用与非协议流量透明回退代理 |
-| **`undertow-node`** | 节点端主动连接/被动监听/端口复用接入、自动断线重连与级联上下线通知、多级零解密帧转发、远端 RFC 1928 SOCKS5（TCP + UDP ASSOCIATE）、正向转发、反向映射、受控交互式 Shell、纯 Rust `russh` SSH 会话与 `SSHTunnel` 跨跳桥接、带落盘同步屏障的分片文件传输 |
-| **`undertow-server`** | 服务端多根并发接入与 `RootLinkRegistry` 代际连接抢占、多目标主动连接（`ActiveList`）、常驻守护进程（`--daemon`）与双通道安全控制面（`attach` over Unix Socket `0600` / PreAuth TCP）、本地 SOCKS5/正向/反向服务监听器、`rustyline` 跨平台交互控制台及 `--exec` / 管道批处理引擎 |
+| **`undertow-transport`** | `tokio::io::split` 读写分离与单写协程串行原子发帧通道、TCP `NODELAY` + Keepalive、`rustls` + `rcgen` TLS 1.3、`raw` / `ws` / `wss` / `grpc` / `grpcs` / `quic` / `icmp`(v4/v6) / `dns` / `doh` / `http` 线级封装、Covert `WireProfile` 伪装站回退与 Padding、上游 SOCKS5/HTTP/NTLMv2/多级代理链拨号、`SO_REUSEPORT` 端口复用 |
+| **`undertow-node`** | 节点端主动/被动/端口复用接入、自动断线重连与多网关故障切换（`connect_endpoints`）、多级零解密帧转发、多网卡内网 IP 与 OS/Arch 上报、RFC 1928 SOCKS5（TCP + UDP）与正反向转发、跨平台原生 PTY 交互式 Shell（支持 `SHELL_RESIZE` 与管道降级）、纯 Rust `russh` SSH 与 `SSHTunnel`、分片文件传输 |
+| **`undertow-server`** | 服务端多根并发接入与 `RootLinkRegistry` 代际抢占、动态多协议监听与主动拨号、常驻守护（`--daemon`）与 `attach` 控制面、单端口 SOCKS5+HTTP 代理与多节点代理池、L3 TUN 虚拟网卡路由、多租户代理账号与入口敲门加白、Prometheus `/metrics` 与 Webhook 告警、HA 主备同步、严格 CSP + RBAC Web 控制台 V4（含服务端托管一键安装与节点程序直推、在线 `operators.toml` 管理） |
 
 ---
 
@@ -54,9 +54,13 @@ graph TD
 
 每一跳链路的上下行（`--up` / `--down`）可独立选择封装模式：
 - **`raw`**：原始二进制帧流直传，开销最低。
-- **`ws`**：连接建立阶段完成 HTTP `101 Switching Protocols` WebSocket Upgrade 握手，适配反向代理与网关穿透。
-- **`http`**：每帧自动包裹标准 `POST` HTTP/1.1 请求头与 `Content-Length`，穿透基于 HTTP 特征检测的中间网关。
-- **`--tls-enable`**：基于 `tokio-rustls` 动态生成自签证书建立 TLS 加密信道（同一密钥域内建议全链路统一开启或关闭）。
+- **`ws` / `wss`**：标准 RFC 6455 WebSocket 握手（支持 Covert `WireProfile` 伪装站回退与 Padding），适配 CDN 与反代穿透。
+- **`grpc` / `grpcs`**：标准 HTTP/2 双向流（`application/grpc`，ALPN `h2`），适配 Cloudflare gRPC / Envoy / Nginx。
+- **`quic`**：UDP + TLS 1.3 低延迟多路传输。
+- **`icmp`**：IPv4 / IPv6 ICMP Echo 隧道，适用于禁 TCP/UDP 仅通 Ping 的隔离内网（需 `root` / `CAP_NET_RAW`）。
+- **`dns` / `doh`**：UDP DNS（Base32 QNAME / TXT）与 RFC 8484 DNS-over-HTTPS 兜底隧道。
+- **`http`**：兼容每帧标准 `POST` HTTP/1.1 封装。
+- **`--tls-enable`**：基于 `tokio-rustls` 建立 TLS 1.3 加密信道（支持自签、WebPKI 与 SHA-256 指纹钉扎）。
 
 ---
 

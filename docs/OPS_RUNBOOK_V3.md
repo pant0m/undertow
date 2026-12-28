@@ -13,7 +13,7 @@
 | 节点身份 | 支持**每节点独立证书 `NodeCert`**（默认 7 天 TTL），同时保留 legacy PSK 兼容 |
 | Legacy PSK | 库默认兼容；一旦使用 `--node-bundle` / `--enroll-token-file` 或 `--require-cert`，节点端默认拒绝 PSK 回退（除非显式 `--allow-legacy-psk`）；`--require-cert` 服务端强制拒绝一切 PSK 握手，永不回退明文 |
 | 管理面 | 本机优先 Unix Domain Socket（目录 `0700`、socket `0600`）；TCP 管理口需外层独立 `--admin-token` PSK，配置了 `--operators-file` 后还要求会话内 `login token=...` |
-| 本地 Web 控制台 | **默认不启动**；`--web-console` 显式启动后**严格只读**（非读请求一律 405），只绑 `127.0.0.1`（非回环需显式 `--web-allow-nonloopback`） |
+| 本地 Web 控制台 | **默认不启动**；`--web-console` 默认只读模式，加 `--web-manage` 启用基于 `operators.toml` 的 RBAC 管理（共享 `web.token` 永远降级为只读 `viewer`），加 `--web-allow-exec` 仅向具名 `admin` 开放原生 PTY Web 终端；默认只绑 `127.0.0.1`（非回环强制配 `--web-tls-cert`/`--web-tls-key`） |
 | `restore_listeners` | 默认 **`off`**（重启不恢复运行期动态监听）；`saved` 只存模板不自动绑；`auto` 必须持有效服务端签名 TTL 授权 |
 | 隐藏/守护模式凭据 | `--daemon` 禁止命令行出现 `-s/--secret/--socks5-proxyp`，必须走 `secret_file` / TOML |
 | TLS 校验 | `--tls-webpki` 使用系统根证书并严格校验域名/SNI，绝不回退自签；证书钉扎用 `--tls-pin-sha256` |
@@ -381,22 +381,24 @@ undertow-server operator-token --name carol --role viewer --out /secure/carol.to
 
 ---
 
-## 7. 本地只读 Web 控制台
+## 7. Web 控制台 V4（RBAC 管理、托管分发与企业级观测）
 
-启动（推荐只绑本机回环）：
+启动（推荐默认仅绑本机回环 + 经 SSH 隧道访问，或绑定公网时提供 HTTPS 证书）：
 ```bash
-undertow-server ... --web-console --web-bind 127.0.0.1:7070 --web-token-file /var/lib/undertow/web.token
+undertow-server ... --web-console --web-manage --web-allow-exec \
+  --web-bind 127.0.0.1:7070 --operators-file /etc/undertow/operators.toml \
+  --node-bins-dir /etc/undertow/node-bins
 ```
-- 启动后 token 文件自动生成为 `0600`（若已存在则读取现有 `0600` 文件），stdout 只打印监听地址与 token 文件路径，**不打印 token 内容**；
-- 浏览器打开 `http://127.0.0.1:7070` → 跳转 `/login` → 输入 token 文件内容登录（`POST /login` 表单，**不走 URL query**），服务端下发 `HttpOnly; SameSite=Strict; Path=/` Cookie；API 调试也可直接用 `Authorization: Bearer <token>`。
-
-安全设计（均有自动化测试覆盖）：
-1. **严格只读**：页面只提供节点列表、根链路状态（`/api/status`、`/api/nodes`、`/api/tunnels`）。任何 `POST`（除 `/login`）/`PUT`/`DELETE`/`PATCH` 请求——即便携带有效登录 Cookie——一律返回 **`405 Method Not Allowed`**；未认证写请求或未知路由也不会触发任何隧道操作。无 Web Shell。
-2. **反 DNS Rebinding**：每个请求都强制校验 `Host` 头（主机名必须是 `127.0.0.1`/`localhost`/`[::1]` 且端口等于监听端口），用 `evil.example` 指向 127.0.0.1 的请求直接返回 `403`。
-3. **反 CSRF**：`/login` 校验 `Origin`（若提供必须匹配本机回环监听源）和 `Sec-Fetch-Site`（拒绝 `cross-site`）；API 拒绝带 `Sec-Fetch-Site: cross-site` 的请求且不发送任何 CORS 放行头；Cookie `SameSite=Strict` 双保险。
-4. **严格 CSP 与安全头**：`default-src 'none'; script-src 'self'; style-src 'self'...`（HTML 内零内联脚本、零内联样式，全部外置 `/app.js`、`/style.css`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store`。
-5. **不泄露凭据**：`/api/tunnels` 只输出监听地址、目标地址与连接计数，**绝不序列化 SOCKS 用户名/密码**；HTML 响应里不包含访问令牌。
-6. 非回环绑定默认拒绝启动，只有显式传 `--web-allow-nonloopback` 才允许（仅限可信隔离管理网）。
+- **分层权限与防误触**：
+  - 默认（不带 `--web-manage`）：严格只读（任何非 `/login` 写请求返回 `405`）。
+  - `--web-manage`：仅具名 `operators.toml` 账号（`operator`/`admin`）可写，共享 `web.token` 永久锁定只读；所有变更接口强校验同源 `Origin` / `Sec-Fetch-Site` 与会话级 `X-Undertow-CSRF` 令牌。
+  - `--web-allow-exec`：仅具名 `admin` 可开启 WebSocket 交互式终端（原生 PTY + `SHELL_RESIZE` 自适应窗口，输入输出绝不落盘审计日志，且与 CLI REPL 互斥防静默抢占）。
+  - 非回环绑定强制要求原生 HTTPS（`--web-tls-cert` + `--web-tls-key`），自动启用 `__Host-ut_session` `Secure; HttpOnly; SameSite=Strict` Cookie 与 HSTS。
+- **V4 / P1-P3 核心后台能力**：
+  - **节点接入与级联闭环**：服务端配置 `--node-bins-dir` 后，自动在 `ws`/`wss` 端口通过短时效 `_utb` 令牌托管跨平台一键下载安装脚本与双重 SHA-256 校验（非法令牌与普通探测完全不可区分）；支持在拓扑详情/级联引导中查看节点上报的 **OS/Arch 与多网卡内网 IP 一键速选**，并可直接经隧道把托管 `undertow-node` 程序**一键推送至任意在线中继节点**。
+  - **代理池、L3 TUN 与多租户治理**：单端口同时兼容 SOCKS5/HTTP CONNECT；支持多节点代理池与域名/CIDR 分流、L3 TUN 虚拟网卡子网路由、多租户独立代理账号（PBKDF2 哈希、并发/限速/流量配额/有效期/节点与 CIDR 白名单）、目标出口 ACL 防 SSRF，以及 OpenResty 兼容的入口动态 IP 敲门加白（`/api/v1/allowlist/knock` 使用与登录令牌严格隔离的 `api_key_sha256`）。
+  - **监控、告警、HA 与在线账号管理**：内置 Prometheus `/metrics`（Bearer 鉴权）与 10 分钟吞吐趋势图；支持飞书/钉钉/Telegram/Slack/通用 HTTPS 告警 Webhook（严格防 SSRF 与 DNS 重绑定）；支持 Primary/Standby 热备状态同步与一键升主；管理员可在「安全与集群 → 操作员账号与访问令牌」在线创建操作员、轮换登录令牌/API Key 与删除账号（原子 `0600` 写入 `operators.toml`，立即吊销目标会话，禁止自删或删除最后一名管理员）。
+- **严格 CSP 与浏览器安全**：全站零内联脚本与零内联样式（`script-src 'self'; style-src 'self'`），`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、凭据响应头 `Cache-Control: no-store`。
 
 ---
 
