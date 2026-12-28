@@ -8,6 +8,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, timeout_at, Instant};
 
+#[cfg(feature = "dns")]
+use crate::dns::{DnsListener, DnsStream};
 #[cfg(feature = "icmp")]
 use crate::icmp::{IcmpListener, IcmpStream};
 use crate::preauth::{validate_m1_prefix, HANDSHAKE_M1_LEN};
@@ -29,6 +31,8 @@ pub enum TransportListener {
     Quic(QuicListener),
     #[cfg(feature = "icmp")]
     Icmp(IcmpListener),
+    #[cfg(feature = "dns")]
+    Dns(DnsListener),
 }
 
 pub enum AcceptedConn {
@@ -37,6 +41,8 @@ pub enum AcceptedConn {
     Quic(QuicBiStream, SocketAddr),
     #[cfg(feature = "icmp")]
     Icmp(IcmpStream, SocketAddr),
+    #[cfg(feature = "dns")]
+    Dns(DnsStream, SocketAddr),
 }
 
 impl AcceptedConn {
@@ -47,6 +53,8 @@ impl AcceptedConn {
             Self::Quic(_, addr) => *addr,
             #[cfg(feature = "icmp")]
             Self::Icmp(_, addr) => *addr,
+            #[cfg(feature = "dns")]
+            Self::Dns(_, addr) => *addr,
         }
     }
 }
@@ -59,6 +67,8 @@ impl TransportListener {
             Self::Quic(q) => Ok(q.local_addr()),
             #[cfg(feature = "icmp")]
             Self::Icmp(i) => Ok(i.local_addr()),
+            #[cfg(feature = "dns")]
+            Self::Dns(d) => Ok(d.local_addr()),
         }
     }
 
@@ -78,6 +88,11 @@ impl TransportListener {
                 let (s, addr) = i.accept().await?;
                 Ok(AcceptedConn::Icmp(s, addr))
             }
+            #[cfg(feature = "dns")]
+            Self::Dns(d) => {
+                let (s, addr) = d.accept().await?;
+                Ok(AcceptedConn::Dns(s, addr))
+            }
         }
     }
 
@@ -88,6 +103,8 @@ impl TransportListener {
             Self::Quic(_) => None,
             #[cfg(feature = "icmp")]
             Self::Icmp(_) => None,
+            #[cfg(feature = "dns")]
+            Self::Dns(_) => None,
         }
     }
 }

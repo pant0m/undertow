@@ -9,11 +9,12 @@ rust-version.workspace = true
 workspace = true
 
 [features]
-default = ["ws", "quic", "grpc", "icmp"]
+default = ["ws", "quic", "grpc", "icmp", "dns"]
 ws = ["dep:tokio-tungstenite", "dep:futures-util"]
 quic = ["dep:quinn"]
 grpc = ["dep:h2", "dep:http"]
 icmp = []
+dns = []
 
 [dependencies]
 base64.workspace = true

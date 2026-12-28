@@ -25,6 +25,7 @@ pub struct ControllerConfig {
     pub tls_enable: bool,
     pub domain: String,
     pub ws_path: Option<String>,
+    pub dns_zone: String,
     pub tls_webpki: bool,
     pub wire_profile: Option<undertow_transport::profile::WireProfile>,
     pub tls_cert_path: Option<PathBuf>,
@@ -75,6 +76,7 @@ impl ControllerConfig {
             tls_enable: false,
             domain: "localhost".to_string(),
             ws_path: None,
+            dns_zone: "t.undertow.local".to_string(),
             tls_webpki: false,
             wire_profile: None,
             tls_cert_path: None,
@@ -171,6 +173,7 @@ impl ControllerConfig {
             secret: self.secret.clone(),
             proxy: self.proxy.clone(),
             ws_path: self.ws_path.clone(),
+            dns_zone: self.dns_zone.clone(),
             tls_webpki: self.tls_webpki,
             wire_profile: self.wire_profile.clone(),
             ticket_verifier,
@@ -199,10 +202,13 @@ impl ControllerConfig {
     ) -> EndpointConfig {
         let mut ep = self.endpoint_with_security(connect_addr, server_identity, keyring);
         ep.wire_mode = wire_mode;
-        ep.tls_enable = tls_enable || wire_mode == WireMode::Quic;
+        ep.tls_enable = tls_enable || matches!(wire_mode, WireMode::Quic | WireMode::Doh);
         ep.ws_path = ws_path;
         if let Some(d) = domain_override {
             ep.domain = d.to_string();
+            if matches!(wire_mode, WireMode::Dns | WireMode::Doh) && !d.trim().is_empty() {
+                ep.dns_zone = d.to_string();
+            }
         }
         if wire_mode == WireMode::Ws {
             if let Some(p) = wire_profile_override {

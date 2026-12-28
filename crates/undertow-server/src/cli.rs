@@ -44,7 +44,7 @@ pub struct CliArgs {
     #[arg(long = "proxy", default_value = "")]
     pub proxy: String,
 
-    /// Downstream wire mode: raw, ws, wss, grpc, grpcs, quic, icmp, or http (legacy)
+    /// Downstream wire mode: raw, ws, wss, grpc, grpcs, quic, icmp, dns, doh, or http (legacy)
     #[arg(long = "down", default_value = "raw")]
     pub down: String,
 
@@ -76,9 +76,13 @@ pub struct CliArgs {
     #[arg(long = "tls-pin-sha256")]
     pub tls_pin_sha256: Option<String>,
 
-    /// Custom WebSocket upgrade path or gRPC service path (e.g. /undertow.v1.Tunnel/Stream)
+    /// Custom WebSocket upgrade path, gRPC service path, or DoH path (e.g. /dns-query)
     #[arg(long = "ws-path")]
     pub ws_path: Option<String>,
+
+    /// DNS tunnel zone suffix for `dns` / `doh` transport modes
+    #[arg(long = "dns-zone", default_value = "t.undertow.local")]
+    pub dns_zone: String,
 
     /// Persistent server Ed25519 identity file (0600); generated if missing
     #[arg(long = "id-file", alias = "identity-file")]

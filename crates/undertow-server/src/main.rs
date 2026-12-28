@@ -212,6 +212,7 @@ async fn main() -> Result<()> {
         })
     });
     config.ws_path = args.ws_path.clone();
+    config.dns_zone = args.dns_zone.clone();
     config.tls_cert_path = args.tls_cert.clone();
     config.tls_key_path = args.tls_key.clone();
     config.tls_pin_sha256 = args.tls_pin_sha256.clone();

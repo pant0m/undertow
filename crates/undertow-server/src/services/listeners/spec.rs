@@ -172,11 +172,13 @@ pub(super) fn normalize_protocol(raw: &str, tls_flag: bool) -> Result<(String, W
         "grpcs" => ("grpcs", WireMode::Grpc, true),
         "quic" => ("quic", WireMode::Quic, true),
         "icmp" => ("icmp", WireMode::Icmp, false),
+        "dns" => ("dns", WireMode::Dns, false),
+        "doh" => ("doh", WireMode::Doh, true),
         other => bail!(
-            "unsupported listener protocol {other:?} (use raw, ws, wss, grpc, grpcs, quic, or icmp)"
+            "unsupported listener protocol {other:?} (use raw, ws, wss, grpc, grpcs, quic, icmp, dns, or doh)"
         ),
     };
-    let tls = if wm == WireMode::Icmp {
+    let tls = if matches!(wm, WireMode::Icmp | WireMode::Dns) {
         false
     } else {
         tls_flag || implied_tls

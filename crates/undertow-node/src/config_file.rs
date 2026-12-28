@@ -25,6 +25,7 @@ pub struct NodeNetworkSection {
     pub up: Option<String>,
     pub down: Option<String>,
     pub ws_path: Option<String>,
+    pub dns_zone: Option<String>,
     pub domain: Option<String>,
     pub tls_enable: Option<bool>,
     pub tls_webpki: Option<bool>,
@@ -179,7 +180,7 @@ pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
         for mode in [&net.up, &net.down].into_iter().flatten() {
             if !matches!(
                 mode.to_ascii_lowercase().as_str(),
-                "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic" | "icmp" | "http" | "https"
+                "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic" | "icmp" | "dns" | "doh" | "http" | "https"
             ) {
                 bail!("unsupported up/down mode {mode:?} in node --config");
             }

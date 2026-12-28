@@ -2,6 +2,8 @@ pub mod cert_hs;
 pub mod channel;
 #[cfg(feature = "ws")]
 pub mod cover;
+#[cfg(feature = "dns")]
+pub mod dns;
 pub mod endpoint;
 pub mod envelope;
 #[cfg(feature = "grpc")]
@@ -74,6 +76,8 @@ pub enum TransportError {
     Grpc(String),
     #[error("ICMP transport error: {0}")]
     Icmp(String),
+    #[error("DNS transport error: {0}")]
+    Dns(String),
     #[error("HTTP framing error: {0}")]
     HttpFraming(String),
     #[error("transport feature `{0}` is disabled in this build")]

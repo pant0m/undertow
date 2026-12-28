@@ -152,6 +152,8 @@ impl ServerListenerRegistry {
             (WireMode::Grpc, false) => "grpc",
             (WireMode::Quic, _) => "quic",
             (WireMode::Icmp, _) => "icmp",
+            (WireMode::Dns, _) => "dns",
+            (WireMode::Doh, _) => "doh",
             (WireMode::Http, true) => "https",
             (WireMode::Http, false) => "http",
         };

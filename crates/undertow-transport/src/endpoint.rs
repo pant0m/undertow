@@ -12,6 +12,8 @@ use crate::channel::{
     spawn_frame_channel_with_security, ChannelSecurity, FrameReader, FrameSender,
 };
 use crate::envelope::EnvelopeKeyResolver;
+#[cfg(feature = "dns")]
+use crate::dns::{dns_connect_doh, dns_connect_udp, DnsListener};
 #[cfg(feature = "grpc")]
 use crate::grpc::{grpc_client_upgrade, grpc_server_upgrade};
 #[cfg(feature = "icmp")]
@@ -78,6 +80,31 @@ impl EndpointConfig {
             {
                 let _ = (spec, reuse_port);
                 return Err(TransportError::UnsupportedFeature("icmp"));
+            }
+        }
+        if matches!(self.wire_mode, WireMode::Dns | WireMode::Doh) {
+            #[cfg(feature = "dns")]
+            {
+                let dl = if self.wire_mode == WireMode::Dns {
+                    DnsListener::bind_udp(spec, &self.dns_zone).await?
+                } else {
+                    DnsListener::bind_doh(
+                        spec,
+                        &self.dns_zone,
+                        self.ws_path.as_deref(),
+                        &self.domain,
+                        self.tls_enable,
+                        self.tls_cert_path.as_deref(),
+                        self.tls_key_path.as_deref(),
+                    )
+                    .await?
+                };
+                return Ok(TransportListener::Dns(dl));
+            }
+            #[cfg(not(feature = "dns"))]
+            {
+                let _ = (spec, reuse_port);
+                return Err(TransportError::UnsupportedFeature("dns"));
             }
         }
         let tl = bind_reuse_tcp_listener(spec, reuse_port).await?;
@@ -209,6 +236,41 @@ impl EndpointConfig {
             {
                 let _ = (target_addr, local_uuid, client_tls);
                 return Err(TransportError::UnsupportedFeature("icmp"));
+            }
+        }
+
+        if matches!(self.wire_mode, WireMode::Dns | WireMode::Doh) {
+            #[cfg(feature = "dns")]
+            {
+                let mut stream = if self.wire_mode == WireMode::Dns {
+                    dns_connect_udp(target_addr, &self.dns_zone).await?
+                } else {
+                    dns_connect_doh(self, target_addr).await?
+                };
+                let outcome = match hs_choice {
+                    HsChoice::Legacy => {
+                        crate::preauth::active_handshake(
+                            &mut stream,
+                            &self.secret,
+                            &self.handshake_auth,
+                        )
+                        .await?
+                    }
+                    HsChoice::Cert => {
+                        crate::cert_hs::active_cert_handshake(&mut stream, &self.handshake_auth)
+                            .await?
+                    }
+                    HsChoice::Auto => {
+                        active_handshake_auto(&mut stream, &self.secret, &self.handshake_auth)
+                            .await?
+                    }
+                };
+                return Ok(self.spawn_channel_with_outcome(stream, &local_uuid, outcome));
+            }
+            #[cfg(not(feature = "dns"))]
+            {
+                let _ = (target_addr, local_uuid, client_tls);
+                return Err(TransportError::UnsupportedFeature("dns"));
             }
         }
 
@@ -535,6 +597,13 @@ impl EndpointConfig {
                     passive_handshake_auto(&mut boxed, &self.secret, &self.handshake_auth).await?;
                 Ok(self.spawn_channel_with_outcome(boxed, &local_uuid, outcome))
             }
+            #[cfg(feature = "dns")]
+            AcceptedConn::Dns(stream, _) => {
+                let mut boxed: BoxStream = Box::new(stream);
+                let outcome =
+                    passive_handshake_auto(&mut boxed, &self.secret, &self.handshake_auth).await?;
+                Ok(self.spawn_channel_with_outcome(boxed, &local_uuid, outcome))
+            }
         }
     }
 
@@ -640,6 +709,30 @@ impl EndpointConfig {
             {
                 let _ = target_addr;
                 return Err(TransportError::UnsupportedFeature("icmp"));
+            }
+        }
+
+        if matches!(self.wire_mode, WireMode::Dns | WireMode::Doh) {
+            #[cfg(feature = "dns")]
+            {
+                let mut stream = if self.wire_mode == WireMode::Dns {
+                    dns_connect_udp(target_addr, &self.dns_zone).await?
+                } else {
+                    dns_connect_doh(self, target_addr).await?
+                };
+                return active_enroll(
+                    &mut stream,
+                    identity,
+                    &token.to_bytes(),
+                    &trust_roots,
+                    self.handshake_auth.expected_peer_pubkey.as_ref(),
+                )
+                .await;
+            }
+            #[cfg(not(feature = "dns"))]
+            {
+                let _ = target_addr;
+                return Err(TransportError::UnsupportedFeature("dns"));
             }
         }
 

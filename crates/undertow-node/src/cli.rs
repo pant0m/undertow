@@ -52,17 +52,21 @@ pub struct NodeArgs {
     #[arg(long = "profile")]
     pub profile: Option<String>,
 
-    /// Upstream transport mode: raw, ws, wss, grpc, grpcs, quic, icmp or http
+    /// Upstream transport mode: raw, ws, wss, grpc, grpcs, quic, icmp, dns, doh, or http
     #[arg(long = "up", default_value = "raw")]
     pub up: String,
 
-    /// Downstream transport mode: raw, ws, wss, grpc, grpcs, quic, icmp or http
+    /// Downstream transport mode: raw, ws, wss, grpc, grpcs, quic, icmp, dns, doh, or http
     #[arg(long = "down", default_value = "raw")]
     pub down: String,
 
-    /// WebSocket upgrade path or gRPC service path when using `ws`/`wss`/`grpc`/`grpcs`
+    /// WebSocket upgrade path, gRPC service path, or DoH path (default /dns-query)
     #[arg(long = "ws-path")]
     pub ws_path: Option<String>,
+
+    /// DNS tunnel zone suffix for `dns` / `doh` transport modes
+    #[arg(long = "dns-zone", default_value = "t.undertow.local")]
+    pub dns_zone: String,
 
     /// SNI domain name for TLS / QUIC
     #[arg(long = "domain", default_value = "")]
@@ -347,6 +351,11 @@ pub fn parse_loaded_args(raw_os: Vec<std::ffi::OsString>) -> Result<LoadedNodeAr
             if let Some(v) = &net.ws_path {
                 if !has("ws-path") {
                     args.ws_path = Some(v.clone());
+                }
+            }
+            if let Some(v) = &net.dns_zone {
+                if !has("dns-zone") {
+                    args.dns_zone = v.clone();
                 }
             }
             if let Some(v) = &net.domain {

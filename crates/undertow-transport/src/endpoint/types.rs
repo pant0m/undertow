@@ -19,6 +19,8 @@ pub enum WireMode {
     Quic,
     Grpc,
     Icmp,
+    Dns,
+    Doh,
 }
 
 impl WireMode {
@@ -33,17 +35,22 @@ impl WireMode {
             Self::Quic
         } else if s.eq_ignore_ascii_case("icmp") {
             Self::Icmp
+        } else if s.eq_ignore_ascii_case("dns") {
+            Self::Dns
+        } else if s.eq_ignore_ascii_case("doh") {
+            Self::Doh
         } else {
             Self::Raw
         }
     }
 
-    /// Returns `true` when the wire mode name explicitly requests TLS (`wss` / `https` / `grpcs`),
-    /// ensuring `--down wss` or `--down grpcs` never silently downgrades to plaintext TCP.
+    /// Returns `true` when the wire mode name explicitly requests TLS (`wss` / `https` / `grpcs` / `doh`),
+    /// ensuring `--down wss`, `--down grpcs`, or `--down doh` never silently downgrades to plaintext TCP.
     pub fn implies_tls(s: &str) -> bool {
         s.eq_ignore_ascii_case("wss")
             || s.eq_ignore_ascii_case("https")
             || s.eq_ignore_ascii_case("grpcs")
+            || s.eq_ignore_ascii_case("doh")
     }
 
     pub fn as_str(self) -> &'static str {
@@ -54,6 +61,8 @@ impl WireMode {
             Self::Quic => "quic",
             Self::Grpc => "grpc",
             Self::Icmp => "icmp",
+            Self::Dns => "dns",
+            Self::Doh => "doh",
         }
     }
 
@@ -164,6 +173,8 @@ pub struct EndpointConfig {
     pub secret: String,
     pub proxy: UpstreamProxy,
     pub ws_path: Option<String>,
+    /// DNS tunnel zone suffix for `dns` and `doh` wire modes (default `"t.undertow.local"`).
+    pub dns_zone: String,
     pub tls_webpki: bool,
     pub wire_profile: Option<crate::profile::WireProfile>,
     pub ticket_verifier: Option<crate::ticket::TicketVerifier>,
@@ -214,6 +225,7 @@ impl Default for EndpointConfig {
             secret: String::new(),
             proxy: UpstreamProxy::Direct,
             ws_path: None,
+            dns_zone: "t.undertow.local".into(),
             tls_webpki: false,
             wire_profile: None,
             ticket_verifier: None,

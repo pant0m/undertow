@@ -51,6 +51,7 @@ pub struct NetworkSection {
     pub tls_enable: Option<bool>,
     pub tls_webpki: Option<bool>,
     pub ws_path: Option<String>,
+    pub dns_zone: Option<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub tls_pin_sha256: Option<String>,
@@ -121,10 +122,10 @@ pub fn load_server_config_file(path: &Path) -> anyhow::Result<ServerFileConfig> 
         if let Some(down) = &net.down {
             if !matches!(
                 down.to_ascii_lowercase().as_str(),
-                "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic" | "icmp" | "http" | "https"
+                "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic" | "icmp" | "dns" | "doh" | "http" | "https"
             ) {
                 bail!(
-                    "unsupported network.down {down:?} in --config (expected raw, ws, wss, grpc, grpcs, quic, icmp, http, or https)"
+                    "unsupported network.down {down:?} in --config (expected raw, ws, wss, grpc, grpcs, quic, icmp, dns, doh, http, or https)"
                 );
             }
         }
@@ -343,6 +344,11 @@ impl ServerFileConfig {
             if let Some(w) = &net.ws_path {
                 if !has("ws-path") {
                     args.ws_path = Some(w.clone());
+                }
+            }
+            if let Some(z) = &net.dns_zone {
+                if !has("dns-zone") {
+                    args.dns_zone = z.clone();
                 }
             }
             if let Some(p) = &net.tls_cert {

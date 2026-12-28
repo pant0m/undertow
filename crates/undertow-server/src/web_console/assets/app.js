@@ -1208,7 +1208,7 @@
       const covertOn = showWs && !!m.covert;
       const cAuth = m.covertAuth || 'cookie';
       const cDecoy = m.covertDecoy || 'static';
-      const defPort = proto === 'raw' ? '9000' : proto === 'quic' ? '8443' : proto === 'grpc' ? '50051' : proto === 'icmp' ? '0' : '9443';
+      const defPort = proto === 'raw' ? '9000' : proto === 'quic' ? '8443' : proto === 'grpc' ? '50051' : proto === 'icmp' ? '0' : proto === 'dns' ? '5353' : '9443';
       const defBind = m.bindDraft !== undefined ? m.bindDraft : ((proto === 'icmp' ? '0.0.0.0:' : '127.0.0.1:') + defPort);
       const scope = /^0\.0\.0\.0:/.test(defBind.trim()) ? 'all' : /^127\.0\.0\.1:/.test(defBind.trim()) ? 'loop' : 'custom';
       title = '新增控制端监听端口';
@@ -1223,6 +1223,8 @@
             <option value="grpcs" ${proto === 'grpcs' ? 'selected' : ''}>grpcs — gRPC + TLS 1.3 (ALPN h2 · 适合 Cloudflare / CDN)</option>
             <option value="quic" ${proto === 'quic' ? 'selected' : ''}>quic — UDP + TLS 1.3（抗弱网低延迟）</option>
             <option value="icmp" ${proto === 'icmp' ? 'selected' : ''}>icmp — ICMP Echo 隧道（穿透禁 TCP/UDP 仅通 Ping 内网 · 需 root）</option>
+            <option value="dns" ${proto === 'dns' ? 'selected' : ''}>dns — UDP DNS 兜底隧道（Base32 QNAME / TXT · 极端受限内网）</option>
+            <option value="doh" ${proto === 'doh' ? 'selected' : ''}>doh — DNS-over-HTTPS (RFC 8484 TLS 1.3 · 过企业代理与防火墙)</option>
           </select>
         </div>
         <div class="field">
@@ -2651,7 +2653,7 @@
       if ($('#ls-domain')) st.modal.domainDraft = $('#ls-domain').value;
       if ($('#ls-auto')) st.modal.auto = $('#ls-auto').checked;
       if (!st.modal.bindUserEdited) {
-        const defPort = el.value === 'raw' ? '9000' : el.value === 'quic' ? '8443' : el.value === 'grpc' ? '50051' : el.value === 'icmp' ? '0' : '9443';
+        const defPort = el.value === 'raw' ? '9000' : el.value === 'quic' ? '8443' : el.value === 'grpc' ? '50051' : el.value === 'icmp' ? '0' : el.value === 'dns' ? '5353' : '9443';
         st.modal.bindDraft = (el.value === 'icmp' ? '0.0.0.0:' : '127.0.0.1:') + defPort;
       } else if ($('#ls-bind')) {
         st.modal.bindDraft = $('#ls-bind').value;
