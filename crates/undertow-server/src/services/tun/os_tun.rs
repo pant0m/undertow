@@ -31,11 +31,14 @@ pub fn validate_iface_name(raw: &str) -> Result<Option<String>> {
     if s.len() > 15 {
         bail!("TUN interface name {s:?} exceeds 15 characters (IFNAMSIZ limit)");
     }
-    if !s
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    if s.starts_with('-')
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        bail!("TUN interface name {s:?} contains invalid characters (use A-Z, a-z, 0-9, _, -)");
+        bail!(
+            "TUN interface name {s:?} must start with an alphanumeric/'_' and contain only A-Z, a-z, 0-9, _, -"
+        );
     }
     Ok(Some(s.to_string()))
 }
@@ -74,8 +77,8 @@ pub(super) fn open_os_tun(
         loop {
             tokio::select! {
                 biased;
-                _ = stop_r.changed() => {
-                    if *stop_r.borrow() {
+                res = stop_r.changed() => {
+                    if res.is_err() || *stop_r.borrow() {
                         break;
                     }
                 }
@@ -99,8 +102,8 @@ pub(super) fn open_os_tun(
         loop {
             tokio::select! {
                 biased;
-                _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
                         break;
                     }
                 }

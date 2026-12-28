@@ -92,6 +92,14 @@ struct ManagedTun {
     _os_handle: Option<OsTunHandle>,
 }
 
+#[cfg(feature = "tun")]
+impl Drop for ManagedTun {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        self.stack_task.abort();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TunRegistry {
     op_lock: tokio::sync::Mutex<()>,
@@ -212,6 +220,14 @@ pub(crate) async fn create_os_tun(
         stop_rx.clone(),
     )?;
     let actual_name = os_handle.actual_name.clone();
+    {
+        let g = inner.tun.ifaces.lock().unwrap();
+        if g.contains_key(&actual_name) {
+            let _ = stop_tx.send(true);
+            drop(os_handle);
+            bail!("TUN interface {actual_name:?} already exists");
+        }
+    }
     let metrics = Arc::new(TunMetrics::default());
 
     let stack_task = tokio::spawn(run_tun_stack(
@@ -332,12 +348,18 @@ pub(crate) async fn delete_tun(inner: &Arc<ControllerInner>, name: &str) -> Resu
     #[cfg(feature = "tun")]
     {
         let removed = inner.tun.ifaces.lock().unwrap().remove(name);
-        let Some(managed) = removed else {
+        let Some(mut managed) = removed else {
             return Ok(false);
         };
         let _ = managed.stop_tx.send(true);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), managed.stack_task).await;
-        drop(managed._os_handle);
+        let abort = managed.stack_task.abort_handle();
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut managed.stack_task)
+            .await
+            .is_err()
+        {
+            abort.abort();
+        }
+        drop(managed);
         inner.bump_epoch();
         inner.audit_event(
             AuditEvent::new(AuditAction::TunnelClosed, AuditOutcome::Success)
@@ -361,11 +383,16 @@ pub(crate) async fn stop_all_tuns(inner: &ControllerInner) {
             let mut g = inner.tun.ifaces.lock().unwrap();
             g.drain().map(|(_, m)| m).collect()
         };
-        for managed in drained {
+        for mut managed in drained {
             let _ = managed.stop_tx.send(true);
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(2), managed.stack_task).await;
-            drop(managed._os_handle);
+            let abort = managed.stack_task.abort_handle();
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut managed.stack_task)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
+            drop(managed);
         }
     }
     #[cfg(not(feature = "tun"))]

@@ -178,6 +178,15 @@ pub(crate) async fn handle_pool_connection(
     let (host, port) = req.target();
     let is_udp_assoc = matches!(&req, ClientRequest::Socks5 { cmd: 0x03, .. });
 
+    // Refuse SOCKS5 UDP ASSOCIATE when pool enforces Reject rules or bandwidth caps so UDP
+    // cannot bypass pool rules or bandwidth limits (normal unconstrained pools still allow UDP).
+    if is_udp_assoc && (rt.router.has_reject_rules() || rt.throttle.is_some()) {
+        rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
+        send_client_denied(&mut conn, true).await;
+        finish_early(&rt, &user_traffic);
+        return;
+    }
+
     // Destination SSRF / ACL check BEFORE routing (applies to Node, Pool, AND Direct!).
     if !is_udp_assoc {
         if let Err(reason) = inner.proxy_acl.check_target(host, port) {
@@ -296,13 +305,14 @@ async fn handle_direct_route(
     user_traffic: Option<(Arc<ProxyAllowlistRegistry>, String)>,
 ) {
     let (host, port) = req.target();
-    let addrs: Vec<SocketAddr> = match timeout(
-        DIRECT_CONNECT_TIMEOUT,
+    let deadline = tokio::time::Instant::now() + DIRECT_CONNECT_TIMEOUT;
+    let addrs: Vec<SocketAddr> = match tokio::time::timeout_at(
+        deadline,
         tokio::net::lookup_host((host, port)),
     )
     .await
     {
-        Ok(Ok(iter)) => iter.collect(),
+        Ok(Ok(iter)) => iter.take(8).collect(),
         _ => {
             send_client_bad_gateway(&mut conn, req.is_socks()).await;
             finish_early(rt, &user_traffic);
@@ -314,10 +324,25 @@ async fn handle_direct_route(
         finish_early(rt, &user_traffic);
         return;
     }
-    // Defense-in-depth against DNS rebinding: re-check EVERY resolved IP against proxy_acl!
-    if inner.proxy_acl.is_enabled() {
-        for sa in &addrs {
-            if let Err(reason) = inner.proxy_acl.check_target(&sa.ip().to_string(), sa.port()) {
+    // Defense-in-depth against DNS rebinding:
+    // 1) Re-evaluate pool routing rules on EVERY resolved IP (reject if any maps to Reject or non-Direct).
+    // 2) Re-check EVERY resolved IP against proxy_acl SSRF/deny rules (without breaking domain allow_rules).
+    for sa in &addrs {
+        let ip_str = sa.ip().to_string();
+        if !matches!(rt.router.evaluate(&ip_str), RouteAction::Direct) {
+            rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
+            inner.audit_event(
+                AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
+                    .with_subject(sa.to_string())
+                    .with_detail(&format!("proxy_pool_direct_rebind_denied:{}", rt.pool_id)),
+            );
+            send_client_denied(&mut conn, req.is_socks()).await;
+            finish_early(rt, &user_traffic);
+            return;
+        }
+        if inner.proxy_acl.is_enabled() {
+            if let Err(reason) = inner.proxy_acl.check_resolved_ip(sa.ip(), sa.port()) {
+                rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
                 inner.audit_event(
                     AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
                         .with_subject(sa.to_string())
@@ -332,8 +357,11 @@ async fn handle_direct_route(
 
     let mut upstream = None;
     for sa in addrs {
-        if let Ok(Ok(s)) = timeout(DIRECT_CONNECT_TIMEOUT, TcpStream::connect(sa)).await {
+        if let Ok(Ok(s)) = tokio::time::timeout_at(deadline, TcpStream::connect(sa)).await {
             upstream = Some(s);
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
             break;
         }
     }

@@ -124,6 +124,28 @@ pub fn ntowfv2(password: &str, user: &str, domain: &str) -> [u8; 16] {
     res
 }
 
+fn extract_target_info_timestamp(target_info: &[u8]) -> Option<u64> {
+    let mut pos = 0usize;
+    while pos + 4 <= target_info.len() {
+        let av_id = u16::from_le_bytes([target_info[pos], target_info[pos + 1]]);
+        let av_len = u16::from_le_bytes([target_info[pos + 2], target_info[pos + 3]]) as usize;
+        pos += 4;
+        if av_id == 0 {
+            break;
+        }
+        if pos + av_len > target_info.len() {
+            break;
+        }
+        if av_id == 0x0007 && av_len == 8 {
+            return Some(u64::from_le_bytes(
+                target_info[pos..pos + 8].try_into().ok()?,
+            ));
+        }
+        pos += av_len;
+    }
+    None
+}
+
 /// Builds an MS-NLMP Type 3 (AUTHENTICATE_MESSAGE) carrying NTLMv2 + LMv2 responses.
 #[allow(clippy::too_many_arguments)]
 pub fn build_authenticate_type3(
@@ -136,6 +158,7 @@ pub fn build_authenticate_type3(
     filetime: u64,
 ) -> Vec<u8> {
     let mut resp_key = ntowfv2(password, user, domain);
+    let effective_time = extract_target_info_timestamp(&challenge.target_info).unwrap_or(filetime);
 
     // NTLMv2 client blob (§2.2.2.7 NTLMv2_CLIENT_CHALLENGE)
     let ti = if challenge.target_info.is_empty() {
@@ -146,7 +169,7 @@ pub fn build_authenticate_type3(
     let mut blob = Vec::with_capacity(28 + ti.len() + 4);
     blob.extend_from_slice(&[0x01, 0x01, 0x00, 0x00]); // RespType=1, HiRespType=1, Reserved1=0
     blob.extend_from_slice(&[0u8; 4]); // Reserved2
-    blob.extend_from_slice(&filetime.to_le_bytes());
+    blob.extend_from_slice(&effective_time.to_le_bytes());
     blob.extend_from_slice(&client_challenge);
     blob.extend_from_slice(&[0u8; 4]); // Reserved3
     blob.extend_from_slice(ti);
@@ -368,6 +391,7 @@ pub fn md5(input: &[u8]) -> [u8; 16] {
     out[4..8].copy_from_slice(&b0.to_le_bytes());
     out[8..12].copy_from_slice(&c0.to_le_bytes());
     out[12..16].copy_from_slice(&d0.to_le_bytes());
+    msg.zeroize();
     out
 }
 
@@ -375,8 +399,9 @@ pub fn md5(input: &[u8]) -> [u8; 16] {
 pub fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
-        let hashed = md5(key);
+        let mut hashed = md5(key);
         k_block[..16].copy_from_slice(&hashed);
+        hashed.zeroize();
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
@@ -389,13 +414,18 @@ pub fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
     let mut inner = Vec::with_capacity(64 + data.len());
     inner.extend_from_slice(&ipad);
     inner.extend_from_slice(data);
-    let inner_hash = md5(&inner);
+    let mut inner_hash = md5(&inner);
 
     let mut outer = [0u8; 80];
     outer[..64].copy_from_slice(&opad);
     outer[64..80].copy_from_slice(&inner_hash);
     let res = md5(&outer);
     k_block.zeroize();
+    ipad.zeroize();
+    opad.zeroize();
+    inner.zeroize();
+    inner_hash.zeroize();
+    outer.zeroize();
     res
 }
 

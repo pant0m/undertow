@@ -11,7 +11,7 @@ use bytes::Bytes;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
-use smoltcp::time::Instant as SmolInstant;
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
     HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, IpProtocol, IpVersion, Ipv4Packet,
     Ipv6Cidr, Ipv6Packet, TcpPacket, UdpPacket,
@@ -166,7 +166,9 @@ pub(super) async fn run_tun_stack(
 
     let mut phy = MemoryPhy::new(mtu as usize);
     let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
-    cfg.random_seed = 0x5554_5455_4E31_0001;
+    let mut seed_bytes = [0u8; 8];
+    let _ = undertow_transport::fill_random(&mut seed_bytes);
+    cfg.random_seed = u64::from_le_bytes(seed_bytes);
     let mut iface = Interface::new(cfg, &mut phy, now_smol(start));
     iface.set_any_ip(true);
     iface.update_ip_addrs(|addrs| {
@@ -212,14 +214,16 @@ pub(super) async fn run_tun_stack(
             let ts = now_smol(start);
             iface.poll(ts, &mut phy, &mut sockets);
             let progressed = pump_tcp_flows(&mut sockets, &mut tcp_flows, &metrics);
-            flush_phy_tx(&mut phy, &bridge.out_tx, &metrics).await;
+            flush_phy_tx(&mut phy, &bridge.out_tx, &metrics);
             if !progressed && phy.rx_queue.is_empty() {
                 break;
             }
         }
 
         let now_std = StdInstant::now();
-        udp_sessions.retain(|_, s| now_std.saturating_duration_since(s.last_used) < UDP_SESSION_IDLE);
+        udp_sessions.retain(|_, s| {
+            !s.tx.is_closed() && now_std.saturating_duration_since(s.last_used) < UDP_SESSION_IDLE
+        });
         metrics
             .active_udp
             .store(udp_sessions.len() as u64, Ordering::Relaxed);
@@ -231,8 +235,8 @@ pub(super) async fn run_tun_stack(
 
         tokio::select! {
             biased;
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }
@@ -422,6 +426,9 @@ fn maybe_accept_tcp_syn(
         TcpSocketBuffer::new(vec![0u8; TCP_RING_BYTES]),
         TcpSocketBuffer::new(vec![0u8; TCP_RING_BYTES]),
     );
+    // Bound half-open SYN floods and idle/stalled flows so socket slots cannot leak indefinitely.
+    sock.set_timeout(Some(SmolDuration::from_secs(30)));
+    sock.set_keep_alive(Some(SmolDuration::from_secs(15)));
     let ep = IpListenEndpoint {
         addr: Some(to_smol_ip(dst_ip)),
         port: dst_port,
@@ -474,6 +481,7 @@ fn pump_tcp_flows(
         let sock = sockets.get_mut::<TcpSocket>(flow.handle);
 
         if sock.can_recv() {
+            let mut up_closed = false;
             if let Some(ref up_tx) = flow.up_tx {
                 let mut sent_any = false;
                 let _ = sock.recv(|data| {
@@ -486,12 +494,21 @@ fn pump_tcp_flows(
                             sent_any = true;
                             (take, ())
                         }
-                        Err(_) => (0, ()),
+                        Err(mpsc::error::TrySendError::Full(_)) => (0, ()),
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            up_closed = true;
+                            (0, ())
+                        }
                     }
                 });
                 if sent_any {
                     progressed = true;
                 }
+            }
+            if up_closed {
+                flow.up_tx.take();
+                flow.remote_closed = true;
+                progressed = true;
             }
         }
         if matches!(
@@ -535,9 +552,17 @@ fn pump_tcp_flows(
             }
         }
 
-        if flow.remote_closed && flow.down_pos >= flow.pending_down.len() && sock.may_send() {
-            sock.close();
-            progressed = true;
+        if flow.remote_closed && flow.down_pos >= flow.pending_down.len() {
+            if sock.state() == TcpState::SynReceived {
+                sock.abort();
+                progressed = true;
+            } else if sock.may_send() {
+                sock.close();
+                progressed = true;
+            } else if flow.up_tx.is_none() && sock.state() == TcpState::FinWait2 {
+                sock.abort();
+                progressed = true;
+            }
         }
 
         if !sock.is_active() {
@@ -556,14 +581,15 @@ fn pump_tcp_flows(
     progressed
 }
 
-async fn flush_phy_tx(
+fn flush_phy_tx(
     phy: &mut MemoryPhy,
     out_tx: &mpsc::Sender<Vec<u8>>,
     metrics: &TunMetrics,
 ) {
+    // Non-blocking L3 packet transmit: drop under TX backpressure rather than stalling the stack.
     while let Some(pkt) = phy.tx_queue.pop_front() {
         let len = pkt.len() as u64;
-        if out_tx.send(pkt).await.is_ok() {
+        if out_tx.try_send(pkt).is_ok() {
             metrics.tx_packets.fetch_add(1, Ordering::Relaxed);
             metrics.tx_bytes.fetch_add(len, Ordering::Relaxed);
         }
@@ -633,8 +659,8 @@ async fn drive_tun_tcp_bridge(
     loop {
         tokio::select! {
             biased;
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }

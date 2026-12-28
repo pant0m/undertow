@@ -67,11 +67,12 @@ pub fn parse_proxy_uri(raw: &str) -> Result<ProxyHop, TransportError> {
         Some((s, r)) => (s.to_ascii_lowercase(), r),
         None => ("http".to_string(), trimmed),
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let (userinfo_opt, hostport) = match authority.rsplit_once('@') {
+    // Split userinfo `@` BEFORE `/` so `ntlm://DOMAIN/user:pass@host:8080` works cleanly.
+    let (userinfo_opt, host_and_path) = match rest.rsplit_once('@') {
         Some((u, h)) => (Some(u), h),
-        None => (None, authority),
+        None => (None, rest),
     };
+    let hostport = host_and_path.split('/').next().unwrap_or("");
 
     let hostport = validate_proxy_hostport(hostport, &scheme)?;
     let (user_raw, pass_raw) = match userinfo_opt {
@@ -147,31 +148,56 @@ fn validate_proxy_hostport(raw: &str, scheme: &str) -> Result<String, TransportE
     if raw.is_empty() {
         return Err(TransportError::Proxy("proxy URI missing host:port".into()));
     }
-    let has_port = if let Some(rest) = raw.strip_prefix('[') {
-        rest.contains("]:")
-    } else {
-        raw.contains(':')
+    let def_port = match scheme {
+        "socks5" | "socks5h" | "socks" => 1080,
+        _ => 8080,
     };
-    let hp = if has_port {
-        raw.to_string()
-    } else {
-        let def_port = match scheme {
-            "socks5" | "socks5h" | "socks" => 1080,
-            _ => 8080,
+    let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let Some((h, tail)) = rest.split_once(']') else {
+            return Err(TransportError::Proxy(format!(
+                "unclosed IPv6 bracket in proxy URI {raw:?}"
+            )));
         };
-        format!("{raw}:{def_port}")
+        if h.is_empty() {
+            return Err(TransportError::Proxy("empty IPv6 host in proxy URI".into()));
+        }
+        let port = if tail.is_empty() {
+            def_port
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .map_err(|_| TransportError::Proxy(format!("invalid proxy port in {raw:?}")))?
+        } else {
+            return Err(TransportError::Proxy(format!(
+                "invalid IPv6 proxy host:port {raw:?}"
+            )));
+        };
+        (format!("[{h}]"), port)
+    } else {
+        let colons = raw.matches(':').count();
+        if colons > 1 {
+            return Err(TransportError::Proxy(format!(
+                "unbracketed IPv6 host in proxy URI {raw:?}: wrap in [ipv6]:port"
+            )));
+        }
+        if let Some((h, p_str)) = raw.rsplit_once(':') {
+            if h.is_empty() {
+                return Err(TransportError::Proxy(format!(
+                    "empty host in proxy URI {raw:?}"
+                )));
+            }
+            let p = p_str
+                .parse::<u16>()
+                .map_err(|_| TransportError::Proxy(format!("invalid proxy port in {raw:?}")))?;
+            (h.to_string(), p)
+        } else {
+            (raw.to_string(), def_port)
+        }
     };
-    let port_str = hp
-        .rsplit_once(':')
-        .map(|(_, p)| p)
-        .ok_or_else(|| TransportError::Proxy(format!("invalid proxy host:port {raw:?}")))?;
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| TransportError::Proxy(format!("invalid proxy port in {raw:?}")))?;
     if port == 0 {
         return Err(TransportError::Proxy("proxy port must be 1..=65535".into()));
     }
-    Ok(hp)
+    Ok(format!("{host}:{port}"))
 }
 
 fn percent_decode(s: &str) -> Result<String, TransportError> {
@@ -227,14 +253,23 @@ pub fn extract_host(target_addr: &str) -> &str {
     }
 }
 
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
 /// Checks whether `target_addr` matches a comma/semicolon-separated `NO_PROXY` / `ProxyOverride`
-/// exclusion list (supports `*`, exact host, `.suffix` / `*.suffix`, exact IP, and IPv4/IPv6 CIDR).
+/// exclusion list (supports `*`, exact host, `.suffix` / `*.suffix`, exact IP, optional `:port`, and IPv4/IPv6 CIDR).
 pub fn matches_no_proxy(target_addr: &str, no_proxy: &str) -> bool {
-    let host = extract_host(target_addr).to_ascii_lowercase();
+    let host = extract_host(target_addr)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host.is_empty() {
         return false;
     }
-    let target_ip = host.parse::<IpAddr>().ok();
+    let target_ip = host.parse::<IpAddr>().ok().map(canonical_ip);
     for raw_rule in no_proxy.split([',', ';']).map(str::trim) {
         if raw_rule.is_empty() {
             continue;
@@ -249,21 +284,31 @@ pub fn matches_no_proxy(target_addr: &str, no_proxy: &str) -> bool {
             }
             continue;
         }
-        if let (Some(ip), Some((net_str, plen_str))) = (target_ip, rule.split_once('/')) {
+        if let (Some(ip), Some((net_raw, plen_str))) = (target_ip, rule.split_once('/')) {
+            let net_str = net_raw.trim_start_matches('[').trim_end_matches(']');
             if ip_in_cidr(ip, net_str, plen_str) {
                 return true;
             }
             continue;
         }
-        let clean = rule
+        let rule_host = extract_host(&rule)
             .trim_start_matches("*.")
             .trim_start_matches('.')
             .trim_start_matches('[')
-            .trim_end_matches(']');
-        if clean.is_empty() {
+            .trim_end_matches(']')
+            .trim_end_matches('.');
+        if rule_host.is_empty() {
             continue;
         }
-        if host == clean || host.ends_with(&format!(".{clean}")) {
+        if let Some(t_ip) = target_ip {
+            if let Ok(r_ip) = rule_host.parse::<IpAddr>() {
+                if canonical_ip(r_ip) == t_ip {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if host == rule_host || host.ends_with(&format!(".{rule_host}")) {
             return true;
         }
     }
@@ -274,8 +319,11 @@ fn ip_in_cidr(ip: IpAddr, net_str: &str, plen_str: &str) -> bool {
     let Ok(plen) = plen_str.parse::<u8>() else {
         return false;
     };
-    match (ip, net_str.parse::<IpAddr>()) {
-        (IpAddr::V4(t), Ok(IpAddr::V4(net))) if plen <= 32 => {
+    let Ok(raw_net) = net_str.parse::<IpAddr>() else {
+        return false;
+    };
+    match (canonical_ip(ip), raw_net) {
+        (IpAddr::V4(t), IpAddr::V4(net)) if plen <= 32 => {
             let mask = if plen == 0 {
                 0u32
             } else {
@@ -283,7 +331,15 @@ fn ip_in_cidr(ip: IpAddr, net_str: &str, plen_str: &str) -> bool {
             };
             (u32::from(t) & mask) == (u32::from(net) & mask)
         }
-        (IpAddr::V6(t), Ok(IpAddr::V6(net))) if plen <= 128 => {
+        (IpAddr::V4(t), IpAddr::V6(net6)) if (96..=128).contains(&plen) => {
+            let Some(net4) = net6.to_ipv4_mapped() else {
+                return false;
+            };
+            let p4 = plen - 96;
+            let mask = if p4 == 0 { 0u32 } else { !0u32 << (32 - p4) };
+            (u32::from(t) & mask) == (u32::from(net4) & mask)
+        }
+        (IpAddr::V6(t), IpAddr::V6(net)) if plen <= 128 => {
             let mask = if plen == 0 {
                 0u128
             } else {
@@ -505,6 +561,21 @@ mod tests {
                 },
             }
         );
+        // Support `ntlm://DOMAIN/user:pass@host:8080` and reject malformed host/port specs
+        assert_eq!(
+            parse_proxy_uri("ntlm://CORP/dave:pw@10.1.2.4:8080").unwrap(),
+            ProxyHop::HttpConnect {
+                proxy_addr: "10.1.2.4:8080".into(),
+                auth: HttpProxyAuth::Ntlm {
+                    domain: "CORP".into(),
+                    username: "dave".into(),
+                    password: "pw".into(),
+                },
+            }
+        );
+        assert!(parse_proxy_uri("http://:8080").is_err());
+        assert!(parse_proxy_uri("http://[::1").is_err());
+        assert!(parse_proxy_uri("http://::1").is_err());
         // Reject CRLF injection in credentials or proxy address
         assert!(parse_proxy_uri("http://u:p%0d%0aInjected@1.2.3.4:8080").is_err());
         assert!(parse_proxy_uri("http://1.2.3.4:8080\r\nX").is_err());
@@ -517,6 +588,11 @@ mod tests {
     #[test]
     fn matches_no_proxy_and_os_system_proxy_parsers() {
         assert!(matches_no_proxy("10.20.30.40:443", "localhost,10.0.0.0/8,.corp.local"));
+        assert!(matches_no_proxy("[::ffff:10.20.30.40]:443", "10.0.0.0/8"));
+        assert!(matches_no_proxy("[0:0:0:0:0:0:0:1]:443", "::1"));
+        assert!(matches_no_proxy("127.0.0.1:443", "127.0.0.1:8080"));
+        assert!(matches_no_proxy("api.corp.local.:443", ".corp.local"));
+        assert!(!matches_no_proxy("192.168.1.1:443", "1.1"));
         assert!(matches_no_proxy("api.corp.local:443", ".corp.local"));
         assert!(!matches_no_proxy("evilcorp.local:443", ".corp.local"));
         assert!(matches_no_proxy("intranet:443", "<local>"));

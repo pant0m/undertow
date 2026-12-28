@@ -355,6 +355,40 @@ impl ProxyAclRegistry {
         }
         Ok(())
     }
+
+    /// Checks a post-DNS-resolution IP against SSRF/deny protections WITHOUT re-requiring
+    /// domain-only `allow_rules` (the original hostname already satisfied `check_target`).
+    pub fn check_resolved_ip(&self, ip: IpAddr, _port: u16) -> Result<(), String> {
+        let g = self.policy.read().unwrap();
+        if g.load_error.is_some() {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            return Err("proxy_acl_load_failed".to_string());
+        }
+        if !g.raw.enabled {
+            return Ok(());
+        }
+        let canon = canonical_ip(ip);
+        let ip_str = canon.to_string();
+        if g.raw.block_cloud_metadata && is_cloud_metadata(&ip_str, Some(canon)) {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            return Err("blocked_cloud_metadata".to_string());
+        }
+        if g.raw.block_loopback && is_loopback_target(&ip_str, Some(canon)) {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            return Err("blocked_loopback".to_string());
+        }
+        if g.raw.block_private_lan && is_private_lan(Some(canon)) {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            return Err("blocked_private_lan".to_string());
+        }
+        for rule in &g.deny {
+            if rule.matches(&ip_str, Some(canon)) {
+                self.denied_count.fetch_add(1, Ordering::Relaxed);
+                return Err(format!("denied_by_rule:{}", rule.label()));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {

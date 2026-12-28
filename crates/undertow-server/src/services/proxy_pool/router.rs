@@ -73,7 +73,7 @@ impl CompiledMatcher {
             let prefix: u8 = prefix_str
                 .parse()
                 .map_err(|_| format!("invalid CIDR prefix in routing rule {raw:?}"))?;
-            return match canonical_ip(ip) {
+            return match ip {
                 IpAddr::V4(v4) => {
                     if prefix > 32 {
                         return Err(format!("IPv4 CIDR prefix > 32 in {raw:?}"));
@@ -91,6 +91,19 @@ impl CompiledMatcher {
                 IpAddr::V6(v6) => {
                     if prefix > 128 {
                         return Err(format!("IPv6 CIDR prefix > 128 in {raw:?}"));
+                    }
+                    if let Some(v4) = v6.to_ipv4_mapped() {
+                        if prefix < 96 {
+                            return Err(format!(
+                                "IPv4-mapped IPv6 CIDR prefix must be 96..=128 in {raw:?}"
+                            ));
+                        }
+                        let p4 = prefix - 96;
+                        let mask = if p4 == 0 { 0 } else { u32::MAX << (32 - p4) };
+                        return Ok(Self::CidrV4 {
+                            net: u32::from(v4) & mask,
+                            mask,
+                        });
                     }
                     let mask = if prefix == 0 {
                         0
@@ -184,6 +197,13 @@ impl PoolRouter {
             });
         }
         Ok(Self { rules })
+    }
+
+    /// Returns `true` if any rule uses `RouteAction::Reject`.
+    pub fn has_reject_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|r| matches!(r.action, RouteAction::Reject))
     }
 
     /// Evaluates ordered routing rules for `host`; defaults to `RouteAction::Pool` if none match.
@@ -290,22 +310,30 @@ impl AsyncTokenBucket {
         if bytes == 0 {
             return;
         }
-        let wait = {
-            let mut st = self.state.lock().await;
-            let now = Instant::now();
-            let elapsed = now.saturating_duration_since(st.last_refill).as_secs_f64();
-            st.last_refill = now;
-            st.tokens = (st.tokens + elapsed * self.rate_bps).min(self.burst_bytes);
-            st.tokens -= bytes as f64;
-            if st.tokens >= 0.0 {
-                Duration::ZERO
-            } else {
-                let secs = (-st.tokens) / self.rate_bps;
-                // Cap single sleep so dropped tasks never wedge the bucket indefinitely.
-                Duration::from_secs_f64(secs.min(5.0))
-            }
-        };
-        if !wait.is_zero() {
+        // Loop-wait for replenishment before deducting if already in deficit so high concurrency
+        // never drives unbounded negative debt (prevents both cap bypass and post-burst starvation).
+        let need = bytes as f64;
+        loop {
+            let wait = {
+                let mut st = self.state.lock().await;
+                let now = Instant::now();
+                let elapsed = now.saturating_duration_since(st.last_refill).as_secs_f64();
+                st.last_refill = now;
+                st.tokens = (st.tokens + elapsed * self.rate_bps).min(self.burst_bytes);
+                if st.tokens >= 0.0 {
+                    st.tokens -= need;
+                    if st.tokens >= 0.0 {
+                        return;
+                    }
+                    let secs = (-st.tokens) / self.rate_bps;
+                    return {
+                        drop(st);
+                        tokio::time::sleep(Duration::from_secs_f64(secs.min(5.0))).await;
+                    };
+                }
+                let recover_secs = ((-st.tokens) / self.rate_bps).clamp(0.005, 1.0);
+                Duration::from_secs_f64(recover_secs)
+            };
             tokio::time::sleep(wait).await;
         }
     }

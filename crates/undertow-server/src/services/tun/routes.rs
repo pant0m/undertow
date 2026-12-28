@@ -50,12 +50,14 @@ impl CompiledPrefix {
         let prefix: u8 = pref_str
             .parse()
             .map_err(|_| format!("invalid CIDR prefix {pref_str:?}"))?;
-        // Safety guardrail: forbid /0 default-route takeover to prevent accidental host lockout.
-        if prefix == 0 {
-            return Err("refusing /0 default route on TUN interface; specify a narrower subnet (e.g. /8, /16, /24)".to_string());
-        }
-        match canonical_ip(ip) {
+        match ip {
             IpAddr::V4(v4) => {
+                // Forbid /0../3 (including /1 pairs) to prevent accidental global route takeover.
+                if prefix < 4 {
+                    return Err(format!(
+                        "refusing overly broad IPv4 route /{prefix} on TUN interface (minimum prefix is /4)"
+                    ));
+                }
                 if prefix > 32 {
                     return Err(format!("IPv4 CIDR prefix {prefix} > 32"));
                 }
@@ -67,6 +69,23 @@ impl CompiledPrefix {
             IpAddr::V6(v6) => {
                 if prefix > 128 {
                     return Err(format!("IPv6 CIDR prefix {prefix} > 128"));
+                }
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    if prefix < 100 {
+                        return Err(format!(
+                            "IPv4-mapped IPv6 CIDR prefix must be 100..=128 in {raw:?}"
+                        ));
+                    }
+                    let p4 = prefix - 96;
+                    let mask = u32::MAX << (32 - p4);
+                    let net = u32::from(v4) & mask;
+                    let norm = format!("{}/{p4}", Ipv4Addr::from(net));
+                    return Ok((Self::V4 { net, mask, prefix: p4 }, norm, p4));
+                }
+                if prefix < 16 {
+                    return Err(format!(
+                        "refusing overly broad IPv6 route /{prefix} on TUN interface (minimum prefix is /16)"
+                    ));
                 }
                 let mask = u128::MAX << (128 - prefix);
                 let net = u128::from(v6) & mask;
@@ -214,6 +233,41 @@ mod tests {
                 },
             })
             .is_err());
+        assert!(tbl
+            .add_route(TunRouteSpec {
+                cidr: "0.0.0.0/1".into(),
+                target: TunRouteTarget::Node {
+                    node_uuid: "node-a".into(),
+                },
+            })
+            .is_err());
+        assert!(tbl
+            .add_route(TunRouteSpec {
+                cidr: "::/1".into(),
+                target: TunRouteTarget::Node {
+                    node_uuid: "node-a".into(),
+                },
+            })
+            .is_err());
+        assert!(tbl
+            .add_route(TunRouteSpec {
+                cidr: "::ffff:10.0.0.0/8".into(),
+                target: TunRouteTarget::Node {
+                    node_uuid: "node-a".into(),
+                },
+            })
+            .is_err());
+        assert_eq!(
+            tbl.add_route(TunRouteSpec {
+                cidr: "::ffff:172.16.0.0/108".into(),
+                target: TunRouteTarget::Node {
+                    node_uuid: "node-m".into(),
+                },
+            })
+            .unwrap()
+            .cidr,
+            "172.16.0.0/12"
+        );
 
         tbl.add_route(TunRouteSpec {
             cidr: "10.0.0.0/8".into(),

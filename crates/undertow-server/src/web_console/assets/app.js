@@ -399,7 +399,7 @@
       l: (s.listeners || []).map((l) => [l.id, l.local_addr, l.protocol]),
       d: (s.active_dials || []).map((d) => [d.id, d.target_addr, d.protocol]),
       p: (s.proxy_pools || []).map((p) => [p.id, p.listen_addr, p.strategy]),
-      tn: (s.tun_interfaces || []).map((t) => [t.name, t.cidr, (t.routes || []).map((r) => r.id)]),
+      tn: (s.tun_interfaces || []).map((t) => [t.name, t.cidr, (t.routes || []).map((r) => [r.id, r.cidr, r.kind, r.node_uuid || r.pool_id || ''])]),
       al: [!!a.enforced, (a.items || []).map((i) => [i.ip, i.owner])],
       c: caps
     });
@@ -1449,7 +1449,7 @@
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="tun-submit" ${m.busy ? 'disabled' : ''}>创建网卡</button>`;
     } else if (m.type === 'tun_route') {
       const pools = (st.snapshot && st.snapshot.proxy_pools) || [];
-      title = '添加 TUN 子网路由 · ' + esc(m.ifaceName || '');
+      title = '添加 TUN 子网路由 · ' + (m.ifaceName || '');
       body = `<div class="notice">匹配此 CIDR 的 L3 TCP / UDP 流量将经控制端用户态协议栈透明转入所选节点或代理池（安全限制：禁止 /0 全局劫持）。</div>
         <div class="field"><label for="tr-cidr">目标内网 CIDR</label><input id="tr-cidr" class="input mono" value="${esc(m.cidrDraft || '')}" placeholder="例如 10.20.0.0/16 或 172.16.1.0/24"></div>
         <div class="field"><label for="tr-target">转发出口（节点或代理池）</label>
@@ -3078,7 +3078,8 @@
     const parts = act.split(':');
     const k = parts[0], v = parts[1], v2 = parts[2];
     const modalActions = new Set([
-      'sk-portmode', 'sk-submit', 'mm-portmode', 'mm-kind', 'mm-submit',
+      'sk-portmode', 'sk-submit', 'pl-portmode', 'pl-submit', 'tun-submit', 'tun-route-submit',
+      'mm-portmode', 'mm-kind', 'mm-submit',
       'cas-mode', 'cas-submit', 'ls-scope', 'ls-submit', 'dl-submit',
       'acl-submit', 'ic-submit', 'ob-mode', 'ob-cdn-proto', 'ob-issue',
       'rev-confirm', 'shutdown-confirm', 'rg-submit', 'sn-preview', 'sn-import'
@@ -3158,7 +3159,10 @@
         if ($('#pl-name')) st.modal.nameDraft = $('#pl-name').value;
         if ($('#pl-bind')) st.modal.bindDraft = $('#pl-bind').value;
         if ($('#pl-user')) st.modal.userDraft = $('#pl-user').value;
+        if ($('#pl-pass')) st.modal.passDraft = $('#pl-pass').value;
         if ($('#pl-rules')) st.modal.rulesDraft = $('#pl-rules').value;
+        if ($('#pl-maxconns')) st.modal.maxConns = Number($('#pl-maxconns').value || 256);
+        if ($('#pl-bps')) st.modal.kbpsDraft = Number($('#pl-bps').value || 0);
         if ($('#pl-auto')) st.modal.auto = $('#pl-auto').checked;
         st.modal.autoPort = (v === 'auto');
         if (!st.modal.autoPort && st.modal.bindDraft === undefined) st.modal.bindDraft = '127.0.0.1:10880';

@@ -52,14 +52,26 @@ pub fn normalize_dns_zone(raw: &str) -> Result<String, String> {
     Ok(labels.join("."))
 }
 
-/// Computes the maximum binary payload bytes that fit safely in one DNS QNAME under `zone`.
-pub fn max_upstream_chunk_for_zone(zone: &str) -> usize {
+/// Computes the exact maximum tunnel **payload** bytes (AFTER reserving the 15-byte tunnel
+/// header, Base32 expansion, per-label length octets, 8-char nonce label, and `zone`) that fit
+/// strictly within the 255-byte RFC 1035 wire QNAME ceiling.
+pub fn max_upstream_payload_for_zone(zone: &str, tunnel_hdr_len: usize) -> usize {
     let norm = normalize_dns_zone(zone).unwrap_or_else(|_| DEFAULT_DNS_ZONE.to_string());
-    // Reserve: zone wire len + 1 leading len byte + 1 trailing root 0 + 9 bytes for 8-char nonce label + 4 len bytes for data labels.
-    let overhead = norm.len() + 2 + 9 + 6;
-    let avail_chars = MAX_QNAME_WIRE_LEN.saturating_sub(overhead);
-    let max_bytes = (avail_chars * 5) / 8;
-    max_bytes.clamp(16, 110)
+    // Zone wire bytes: each label contributes (1 + len) = norm.len() + 1; plus 1 root zero + 9 bytes for 8-char nonce label.
+    let fixed_wire = norm.len() + 1 + 1 + 9;
+    let mut best = 16usize;
+    for payload_len in 1..=110usize {
+        let raw_len = payload_len + tunnel_hdr_len;
+        let b32_chars = (raw_len * 8).div_ceil(5);
+        let label_count = b32_chars.div_ceil(DATA_LABEL_CHUNK);
+        let total_wire = fixed_wire + b32_chars + label_count;
+        if total_wire <= MAX_QNAME_WIRE_LEN + 2 {
+            best = payload_len;
+        } else {
+            break;
+        }
+    }
+    best
 }
 
 /// Encodes arbitrary bytes into DNS-safe lowercase RFC 4648 Base32 (no padding).

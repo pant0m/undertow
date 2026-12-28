@@ -189,6 +189,11 @@ pub(super) fn spawn_session_driver(args: SessionDriverArgs) -> IcmpStream {
 }
 
 fn compute_sack_bits(next_rx_seq: u32, ooo: &BTreeMap<u32, Bytes>) -> u32 {
+    // When local RX is backpressured (`next_rx_seq` is already buffered in `ooo`),
+    // suppress SACK bits so the peer does not mistake local backpressure for a missing hole.
+    if ooo.contains_key(&next_rx_seq) {
+        return 0;
+    }
     let mut mask: u32 = 0;
     for bit in 0..32u32 {
         let target = next_rx_seq.wrapping_add(1 + bit);
@@ -579,9 +584,12 @@ async fn run_arq_session(
                     let mut rtt_sample: Option<Duration> = None;
                     tx_window.retain(|&seq, entry| {
                         if seq_lt(seq, ack_seq) {
-                            newly_acked += 1;
-                            if entry.retries == 0 {
-                                rtt_sample = Some(now_ack.duration_since(entry.first_sent_at));
+                            // Never double-count or sample delayed RTT for packets already SACKed.
+                            if !entry.sacked {
+                                newly_acked += 1;
+                                if entry.retries == 0 {
+                                    rtt_sample = Some(now_ack.duration_since(entry.first_sent_at));
+                                }
                             }
                             return false;
                         }

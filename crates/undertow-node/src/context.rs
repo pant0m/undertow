@@ -446,7 +446,8 @@ impl NodeContext {
         self.forward_mux.clear_all();
         self.backward.reset_all(&self.backward_mux);
         self.socks_tcp_mux.clear_all();
-        self.socks.clear_udp_sessions();
+        self.socks
+            .reset_with_credentials(String::new(), String::new());
         self.files.reset_all();
     }
 

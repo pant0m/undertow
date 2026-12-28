@@ -176,10 +176,21 @@ pub(super) async fn read_http_request(
     let head_str = std::str::from_utf8(head_bytes).ok()?;
     let mut lines = head_str.split("\r\n");
     let req_line = lines.next()?.trim();
+    if req_line.contains('\n') || req_line.contains('\r') || req_line.contains('\0') {
+        return None;
+    }
     let mut parts = req_line.split_whitespace();
     let method = parts.next()?;
     let target_raw = parts.next()?;
     let version = parts.next().unwrap_or("HTTP/1.1");
+    if parts.next().is_some()
+        || !method
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b == b'-')
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
+        return None;
+    }
 
     let has_creds = !username.is_empty() || !password.is_empty();
     let mut proxy_auth_header: Option<&str> = None;
@@ -188,6 +199,10 @@ pub(super) async fn read_http_request(
     for line in lines {
         if line.is_empty() {
             continue;
+        }
+        // Reject bare CR/LF/NUL to defeat HTTP header/request smuggling on LF-tolerant upstreams.
+        if line.contains('\n') || line.contains('\r') || line.contains('\0') {
+            return None;
         }
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();

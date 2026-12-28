@@ -62,12 +62,16 @@ pub(super) fn handle_ipv4_udp(
 
     let key = (src_ip, src_port, node_uuid.clone());
     if let Some(sess) = udp_sessions.get_mut(&key) {
-        sess.last_used = StdInstant::now();
-        let _ = sess.tx.try_send((
-            SocketAddr::new(IpAddr::V4(dst_ip), dst_port),
-            Bytes::from(payload),
-        ));
-        return;
+        if !sess.tx.is_closed() {
+            sess.last_used = StdInstant::now();
+            let _ = sess.tx.try_send((
+                SocketAddr::new(IpAddr::V4(dst_ip), dst_port),
+                Bytes::from(payload),
+            ));
+            return;
+        }
+        // Task exited (node disconnect / setup failure / idle timeout) -> evict and respawn cleanly.
+        udp_sessions.remove(&key);
     }
     if udp_sessions.len() >= MAX_TUN_UDP_SESSIONS {
         return;
@@ -118,6 +122,7 @@ async fn drive_tun_udp_session(
     let (node_user, node_pass) = inner.socks.node_wire_creds(&node_uuid);
     let seq = inner.next_global_seq();
     let rx = inner.socks_tcp_mux.register_stream(seq, &node_uuid, 128);
+    let mut close_rx = inner.socks_tcp_mux.close_watch(seq);
     let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<Bytes>(128);
     inner.fin_tracker.register(seq);
     inner
@@ -126,7 +131,7 @@ async fn drive_tun_udp_session(
     inner.socks.install_virtual_udp_sink(seq, udp_in_tx);
 
     let zero_addr = [0x01u8, 0, 0, 0, 0, 0, 0];
-    let ok = match drive_node_socks5_request(
+    let _tcp_control_rx = match drive_node_socks5_request(
         &tx,
         rx,
         &node_uuid,
@@ -140,22 +145,28 @@ async fn drive_tun_udp_session(
     )
     .await
     {
-        Ok((_tcp_rx, _, reply)) => reply.get(1).copied().unwrap_or(1) == 0x00,
-        Err(_) => false,
+        Ok((tcp_rx, _, reply)) if reply.get(1).copied().unwrap_or(1) == 0x00 => tcp_rx,
+        _ => {
+            cleanup_tun_seq(&inner, seq, &node_uuid, &route, &tx).await;
+            return;
+        }
     };
-    if !ok {
-        cleanup_tun_seq(&inner, seq, &node_uuid, &route, &tx).await;
-        return;
-    }
 
     loop {
         tokio::select! {
             biased;
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }
+            _ = async {
+                if let Some(w) = close_rx.as_mut() {
+                    undertow_core::wait_closed(w).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => break,
             maybe_out = tokio::time::timeout(UDP_SESSION_IDLE, out_dgram_rx.recv()) => {
                 match maybe_out {
                     Ok(Some((dst, payload))) => {
@@ -185,7 +196,12 @@ async fn drive_tun_udp_session(
                 match maybe_in {
                     Some(dgram) => {
                         if let Ok((src_socks, payload)) = socks5::decode_udp_datagram(&dgram) {
-                            if let Ok(IpAddr::V4(remote_v4)) = src_socks.host_string().parse::<IpAddr>() {
+                            let parsed_v4 = match src_socks.host_string().parse::<IpAddr>() {
+                                Ok(IpAddr::V4(v4)) => Some(v4),
+                                Ok(IpAddr::V6(v6)) => v6.to_ipv4_mapped(),
+                                Err(_) => None,
+                            };
+                            if let Some(remote_v4) = parsed_v4 {
                                 if let Some(raw_ip) = build_ipv4_udp_packet(
                                     remote_v4,
                                     src_socks.port,
@@ -194,7 +210,7 @@ async fn drive_tun_udp_session(
                                     payload,
                                 ) {
                                     let len = raw_ip.len() as u64;
-                                    if tun_out_tx.send(raw_ip).await.is_ok() {
+                                    if tun_out_tx.try_send(raw_ip).is_ok() {
                                         metrics.tx_packets.fetch_add(1, Ordering::Relaxed);
                                         metrics.tx_bytes.fetch_add(len, Ordering::Relaxed);
                                     }

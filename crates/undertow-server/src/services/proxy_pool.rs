@@ -430,6 +430,11 @@ pub(crate) async fn create_pool(
         if st.pools.len() >= MAX_PROXY_POOLS {
             bail!("proxy pool limit ({MAX_PROXY_POOLS}) reached");
         }
+        if spec.auto_restore && st.load_error.is_some() {
+            bail!(
+                "pools_state.json 存在加载错误，暂不能持久化 auto_restore=true 代理池；请先修复磁盘文件或将 auto_restore 设为 false"
+            );
+        }
     }
 
     let listener = TcpListener::bind(&bind_addr)
@@ -562,9 +567,10 @@ fn spawn_pool_listener(
 
 pub(crate) async fn stop_pool(inner: &Arc<ControllerInner>, pool_id: &str) -> Result<bool> {
     let _op = inner.proxy_pools.op_lock.lock().await;
-    let removed = {
+    let (removed, removed_failed) = {
         let mut st = inner.proxy_pools.state.lock().unwrap();
         let entry = st.pools.remove(pool_id);
+        let prev_failed = st.failed_restore.clone();
         let had_failed = st.failed_restore.iter().any(|p| p.id == pool_id);
         st.failed_restore.retain(|p| p.id != pool_id);
         if entry.is_some() || had_failed {
@@ -572,13 +578,18 @@ pub(crate) async fn stop_pool(inner: &Arc<ControllerInner>, pool_id: &str) -> Re
                 if let Some(m) = entry {
                     st.pools.insert(pool_id.to_string(), m);
                 }
+                st.failed_restore = prev_failed;
                 return Err(e).context("failed to persist proxy pool removal");
             }
         }
-        entry
+        (entry, had_failed)
     };
 
     let Some(mut managed) = removed else {
+        if removed_failed {
+            inner.bump_epoch();
+            return Ok(true);
+        }
         return Ok(false);
     };
     teardown_managed_pool(inner, &mut managed).await;

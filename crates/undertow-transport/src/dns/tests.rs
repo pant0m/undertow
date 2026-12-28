@@ -66,6 +66,20 @@ fn malformed_dns_and_compression_pointer_loops_are_safely_rejected() {
     assert!(dec.payload.is_none());
     let nxd = encode_dns_nxdomain(dec.tx_id, dec.flags, dec.raw_question);
     assert_eq!(nxd[3] & 0x0F, 3); // RCODE = NXDOMAIN
+
+    // 5. Long zones (41 chars and 120 chars) must ALWAYS produce valid RFC 1035 QNAMEs (<= 255B).
+    for zone in [
+        "dns-tunnel1.prod-us-east.corp.example.com",
+        "a123456789012345678901234567890.b123456789012345678901234567890.c123456789012345678901234567890.d1234567890123456789012",
+    ] {
+        let max_p = max_upstream_payload_for_zone(zone, 15);
+        assert!(max_p >= 16);
+        let pkt = vec![0x42u8; max_p + 15];
+        let q = encode_dns_query(0x1234, &pkt, 0xAABBCCDD, zone)
+            .unwrap_or_else(|e| panic!("zone len {} failed: {e}", zone.len()));
+        let dec = decode_dns_query(&q, zone).expect("valid query");
+        assert_eq!(dec.payload.as_deref(), Some(pkt.as_slice()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

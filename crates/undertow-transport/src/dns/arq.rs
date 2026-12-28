@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, watch, Notify};
 
 use super::wire::{
     decode_dns_query, decode_dns_txt_response, encode_dns_nxdomain, encode_dns_query,
-    encode_dns_txt_response, max_upstream_chunk_for_zone,
+    encode_dns_txt_response, max_upstream_payload_for_zone,
 };
 
 pub const DNS_TUN_MAGIC: [u8; 2] = *b"UD";
@@ -206,9 +206,16 @@ struct ServerSession {
     server_seq: u16,
     in_flight_down: Option<(u16, Vec<u8>)>,
     tx_shared: Arc<Mutex<SharedWriteQueue>>,
-    rx_tx: mpsc::Sender<Bytes>,
+    rx_tx: Option<mpsc::Sender<Bytes>>,
     closed_tx: watch::Sender<bool>,
+    client_fin: bool,
     last_seen: Instant,
+}
+
+impl Drop for ServerSession {
+    fn drop(&mut self) {
+        self.mark_closed();
+    }
 }
 
 impl ServerSession {
@@ -230,6 +237,7 @@ impl ServerSession {
     }
 
     fn mark_closed(&mut self) {
+        self.rx_tx.take();
         let mut g = self.tx_shared.lock().unwrap();
         g.closed = true;
         if let Some(w) = g.writer_waker.take() {
@@ -263,25 +271,18 @@ impl ServerSession {
         }
 
         // Accept in-order upstream data (idempotent on duplicates).
-        if !pkt.payload.is_empty()
-            && pkt.seq == self.expect_client_seq
-            && self.rx_tx.try_send(Bytes::from(pkt.payload)).is_ok()
-        {
-            self.expect_client_seq = self.expect_client_seq.wrapping_add(1);
+        if !pkt.payload.is_empty() && pkt.seq == self.expect_client_seq {
+            if let Some(ref rx_tx) = self.rx_tx {
+                if rx_tx.try_send(Bytes::from(pkt.payload)).is_ok() {
+                    self.expect_client_seq = self.expect_client_seq.wrapping_add(1);
+                }
+            }
         }
 
+        // Half-close on client FIN: close upstream rx_tx only, keep draining queued downstream data!
         if (pkt.flags & FLAG_FIN) != 0 && pkt.seq == self.expect_client_seq {
-            self.mark_closed();
-            return (
-                TunPacket {
-                    flags: FLAG_FIN | FLAG_ACK,
-                    session_id: pkt.session_id,
-                    seq: self.server_seq,
-                    ack: self.expect_client_seq,
-                    payload: Vec::new(),
-                },
-                true,
-            );
+            self.client_fin = true;
+            self.rx_tx.take();
         }
 
         // Prepare next downstream chunk if previous one was ACKed.
@@ -310,11 +311,11 @@ impl ServerSession {
         if has_more {
             flags |= FLAG_MORE;
         }
-        if fin_ready && self.in_flight_down.is_none() {
+        if (fin_ready || self.client_fin) && self.in_flight_down.is_none() && !has_more {
             flags |= FLAG_FIN;
         }
 
-        let done = (flags & FLAG_FIN) != 0;
+        let done = (flags & FLAG_FIN) != 0 && (self.client_fin || fin_ready);
         if done {
             self.mark_closed();
         }
@@ -355,9 +356,13 @@ impl DnsSessionTable {
 
     pub fn clear_all(&self) {
         let mut g = self.sessions.lock().unwrap();
-        for (_, mut sess) in g.drain() {
-            sess.mark_closed();
-        }
+        g.clear();
+    }
+
+    pub fn reap_idle(&self) {
+        let now = Instant::now();
+        let mut g = self.sessions.lock().unwrap();
+        g.retain(|_, s| now.saturating_duration_since(s.last_seen) < SESSION_IDLE_TIMEOUT);
     }
 
     /// Processes one raw RFC 1035 DNS query from `peer` and returns the raw RFC 1035 DNS response.
@@ -402,14 +407,9 @@ impl DnsSessionTable {
 
         let sid = pkt.session_id;
         if let Some(sess) = g.get_mut(&sid) {
-            if sess.peer_ip != peer.ip() {
-                // Prevent cross-IP session hijacking on predictable/replayed IDs.
-                return Some(encode_dns_nxdomain(
-                    decoded.tx_id,
-                    decoded.flags,
-                    decoded.raw_question,
-                ));
-            }
+            // Update peer_ip seamlessly to support multi-egress recursive DNS resolvers
+            // (session authentication is enforced cryptographically by Undertow's X25519+Ed25519+AEAD layer).
+            sess.peer_ip = peer.ip();
             let (reply, done) = sess.handle_packet(pkt);
             if done {
                 g.remove(&sid);
@@ -473,8 +473,9 @@ impl DnsSessionTable {
             server_seq: 1,
             in_flight_down: None,
             tx_shared,
-            rx_tx,
+            rx_tx: Some(rx_tx),
             closed_tx,
+            client_fin: false,
             last_seen: now,
         };
         let (reply, done) = sess.handle_packet(pkt);
@@ -499,7 +500,12 @@ pub(super) enum ClientCarrier {
 }
 
 impl ClientCarrier {
-    async fn exchange(&mut self, query: &[u8], timeout_dur: Duration) -> io::Result<Vec<u8>> {
+    async fn exchange(
+        &mut self,
+        query: &[u8],
+        expected_tx_id: u16,
+        timeout_dur: Duration,
+    ) -> io::Result<Vec<u8>> {
         match self {
             Self::Udp { sock, target } => {
                 sock.send_to(query, *target).await?;
@@ -507,7 +513,12 @@ impl ClientCarrier {
                 let n = tokio::time::timeout(timeout_dur, async {
                     loop {
                         let (n, from) = sock.recv_from(&mut buf).await?;
-                        if from == *target || from.ip() == target.ip() {
+                        // Require exact peer socket AND matching DNS tx_id so stale delayed
+                        // replies never desynchronize the request/response pipeline.
+                        if from == *target
+                            && n >= 2
+                            && u16::from_be_bytes([buf[0], buf[1]]) == expected_tx_id
+                        {
                             return Ok::<usize, io::Error>(n);
                         }
                     }
@@ -532,7 +543,7 @@ pub(super) async fn connect_dns_stream(
     let session_id = u64::from_be_bytes(rand_bytes[0..8].try_into().unwrap());
     let mut nonce = u32::from_be_bytes(rand_bytes[8..12].try_into().unwrap());
     let mut tx_id = (nonce & 0xFFFF) as u16;
-    let max_up = max_upstream_chunk_for_zone(&zone);
+    let max_up = max_upstream_payload_for_zone(&zone, DNS_TUN_HDR_LEN);
 
     // 1. SYN handshake (up to 6 retries).
     let mut syn_ok = false;
@@ -549,7 +560,7 @@ pub(super) async fn connect_dns_stream(
         let q = encode_dns_query(tx_id, &syn_pkt.encode(), nonce, &zone)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let wait = Duration::from_millis(250 * u64::from(attempt + 1)).min(Duration::from_secs(2));
-        if let Ok(resp) = carrier.exchange(&q, wait).await {
+        if let Ok(resp) = carrier.exchange(&q, tx_id, wait).await {
             if let Some(raw) = decode_dns_txt_response(&resp, tx_id) {
                 if let Some(rp) = TunPacket::decode(&raw) {
                     if rp.session_id == session_id && (rp.flags & (FLAG_SYN | FLAG_ACK)) == (FLAG_SYN | FLAG_ACK) {
@@ -629,11 +640,13 @@ pub(super) async fn connect_dns_stream(
 
             let rto = Duration::from_millis(300 + 150 * u64::from(misses.min(8)));
             let mut active = !pkt.payload.is_empty();
-            match carrier.exchange(&query, rto).await {
+            let mut valid_reply = false;
+            match carrier.exchange(&query, tx_id, rto).await {
                 Ok(resp) => {
                     if let Some(raw) = decode_dns_txt_response(&resp, tx_id) {
                         if let Some(rp) = TunPacket::decode(&raw) {
                             if rp.session_id == session_id {
+                                valid_reply = true;
                                 misses = 0;
                                 if (rp.flags & FLAG_RST) != 0 {
                                     break;
@@ -653,11 +666,21 @@ pub(super) async fn connect_dns_stream(
                                 if (rp.flags & FLAG_MORE) != 0 {
                                     active = true;
                                 }
-                                if sending_fin || (rp.flags & FLAG_FIN) != 0 {
+                                if (rp.flags & FLAG_FIN) != 0 {
                                     break;
                                 }
                             }
                         }
+                    }
+                    if !valid_reply {
+                        // Treat NXDOMAIN / malformed / mismatched replies as misses with backoff
+                        // so a dead/restarted server never causes a 100%-CPU query flood!
+                        misses = misses.saturating_add(1);
+                        if misses >= MAX_CLIENT_CONSECUTIVE_MISSES || sending_fin {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50 * u64::from(misses.min(8)))).await;
+                        continue;
                     }
                 }
                 Err(_) => {
@@ -665,6 +688,8 @@ pub(super) async fn connect_dns_stream(
                     if misses >= MAX_CLIENT_CONSECUTIVE_MISSES || sending_fin {
                         break;
                     }
+                    tokio::time::sleep(Duration::from_millis(50 * u64::from(misses.min(8)))).await;
+                    continue;
                 }
             }
 

@@ -25,6 +25,8 @@ pub use system::{
 };
 
 const PROXY_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const PROXY_CHAIN_TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
+const SYSTEM_PROXY_DETECT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HTTP_CONNECT_HEAD: usize = 16 * 1024;
 const MAX_407_BODY_DRAIN: usize = 64 * 1024;
 
@@ -38,10 +40,32 @@ async fn dial_proxy_tcp(proxy_addr: &str) -> Result<TcpStream, TransportError> {
 fn validate_connect_target(target_addr: &str) -> Result<(), TransportError> {
     if target_addr.is_empty()
         || target_addr.len() > 300
-        || target_addr.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || target_addr.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@')
+        })
     {
         return Err(TransportError::Proxy(format!(
             "invalid CONNECT target {target_addr:?}"
+        )));
+    }
+    // Enforce authority-form `host:port` (or `[ipv6]:port`) with numeric 1..=65535 port.
+    let (host, port_str) = if let Some(rest) = target_addr.strip_prefix('[') {
+        rest.split_once("]:")
+            .ok_or_else(|| TransportError::Proxy(format!("invalid IPv6 CONNECT target {target_addr:?}")))?
+    } else {
+        if target_addr.matches(':').count() != 1 {
+            return Err(TransportError::Proxy(format!(
+                "invalid CONNECT target {target_addr:?}: expected host:port"
+            )));
+        }
+        target_addr.rsplit_once(':').unwrap()
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| TransportError::Proxy(format!("invalid CONNECT port in {target_addr:?}")))?;
+    if host.is_empty() || port == 0 {
+        return Err(TransportError::Proxy(format!(
+            "invalid CONNECT target {target_addr:?}: host must be non-empty and port 1..=65535"
         )));
     }
     Ok(())
@@ -75,13 +99,24 @@ pub async fn dial_via_upstream_proxy(
         UpstreamProxy::HttpConnectAuth { proxy_addr, auth } => {
             dial_via_http_connect_auth(proxy_addr, target_addr, auth).await
         }
-        UpstreamProxy::Auto => match detect_system_proxy(target_addr) {
-            Some(hop) => dial_via_proxy_chain(&[hop], target_addr).await,
-            None => timeout(PROXY_DIAL_TIMEOUT, TcpStream::connect(target_addr))
-                .await
-                .map_err(|_| TransportError::Timeout)?
-                .map_err(Into::into),
-        },
+        UpstreamProxy::Auto => {
+            let tgt = target_addr.to_string();
+            let detected = timeout(
+                SYSTEM_PROXY_DETECT_TIMEOUT,
+                tokio::task::spawn_blocking(move || detect_system_proxy(&tgt)),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten();
+            match detected {
+                Some(hop) => dial_via_proxy_chain(&[hop], target_addr).await,
+                None => timeout(PROXY_DIAL_TIMEOUT, TcpStream::connect(target_addr))
+                    .await
+                    .map_err(|_| TransportError::Timeout)?
+                    .map_err(Into::into),
+            }
+        }
         UpstreamProxy::Chain(hops) => dial_via_proxy_chain(hops, target_addr).await,
     }
 }
@@ -97,29 +132,50 @@ pub async fn dial_via_proxy_chain(
             .map_err(|_| TransportError::Timeout)?
             .map_err(Into::into);
     }
-    let mut conn = dial_proxy_tcp(hops[0].proxy_addr()).await?;
-    for (idx, hop) in hops.iter().enumerate() {
-        let next_target = hops
-            .get(idx + 1)
-            .map(ProxyHop::proxy_addr)
-            .unwrap_or(target_addr);
-        match hop {
-            ProxyHop::Socks5 {
-                username, password, ..
-            } => {
-                let creds = if username.is_empty() && password.is_empty() {
-                    None
-                } else {
-                    Some((username.as_str(), password.as_str()))
-                };
-                negotiate_socks5_over(&mut conn, next_target, creds).await?;
-            }
-            ProxyHop::HttpConnect { auth, .. } => {
-                negotiate_http_connect_over(&mut conn, next_target, auth).await?;
-            }
+    if hops.len() > system::MAX_PROXY_CHAIN_HOPS {
+        return Err(TransportError::Proxy(format!(
+            "proxy chain exceeds maximum {} hops",
+            system::MAX_PROXY_CHAIN_HOPS
+        )));
+    }
+    for pair in hops.windows(2) {
+        if pair[0]
+            .proxy_addr()
+            .eq_ignore_ascii_case(pair[1].proxy_addr())
+        {
+            return Err(TransportError::Proxy(format!(
+                "proxy chain contains consecutive self-loop hop {}",
+                pair[0].proxy_addr()
+            )));
         }
     }
-    Ok(conn)
+    timeout(PROXY_CHAIN_TOTAL_TIMEOUT, async {
+        let mut conn = dial_proxy_tcp(hops[0].proxy_addr()).await?;
+        for (idx, hop) in hops.iter().enumerate() {
+            let next_target = hops
+                .get(idx + 1)
+                .map(ProxyHop::proxy_addr)
+                .unwrap_or(target_addr);
+            match hop {
+                ProxyHop::Socks5 {
+                    username, password, ..
+                } => {
+                    let creds = if username.is_empty() && password.is_empty() {
+                        None
+                    } else {
+                        Some((username.as_str(), password.as_str()))
+                    };
+                    negotiate_socks5_over(&mut conn, next_target, creds).await?;
+                }
+                ProxyHop::HttpConnect { auth, .. } => {
+                    negotiate_http_connect_over(&mut conn, next_target, auth).await?;
+                }
+            }
+        }
+        Ok(conn)
+    })
+    .await
+    .map_err(|_| TransportError::Timeout)?
 }
 
 /// Connects to `target_addr` (`host:port`) through an upstream SOCKS5 proxy.
@@ -158,6 +214,17 @@ where
         if method_resp[0] != SOCKS5_VERSION {
             return Err(TransportError::Proxy("invalid SOCKS5 version".into()));
         }
+        if method_resp[1] == AUTH_NO_ACCEPTABLE {
+            return Err(TransportError::Proxy(
+                "no acceptable SOCKS5 auth method".into(),
+            ));
+        }
+        if method_resp[1] != offered_method {
+            return Err(TransportError::Proxy(format!(
+                "SOCKS5 proxy selected unoffered auth method {:#x} (offered {offered_method:#x})",
+                method_resp[1]
+            )));
+        }
 
         match method_resp[1] {
             AUTH_NO_AUTH => {}
@@ -172,11 +239,6 @@ where
                 if auth_resp != [USERPASS_VERSION, REP_SUCCEEDED] {
                     return Err(TransportError::Proxy("SOCKS5 authentication failed".into()));
                 }
-            }
-            AUTH_NO_ACCEPTABLE => {
-                return Err(TransportError::Proxy(
-                    "no acceptable SOCKS5 auth method".into(),
-                ));
             }
             other => {
                 return Err(TransportError::Proxy(format!(
@@ -354,7 +416,7 @@ where
     if let Some(auth) = proxy_auth {
         payload.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
     }
-    payload.push_str("Content-Length: 0\r\n\r\n");
+    payload.push_str("\r\n");
     conn.write_all(payload.as_bytes()).await?;
     conn.flush().await?;
     Ok(())
@@ -415,22 +477,111 @@ async fn drain_407_body<S>(conn: &mut S, head: &str) -> Result<(), TransportErro
 where
     S: AsyncRead + Unpin,
 {
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
     for line in head.lines().skip(1) {
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
-        if k.trim().eq_ignore_ascii_case("content-length") {
-            let len: usize = v.trim().parse().unwrap_or(0);
-            if len > MAX_407_BODY_DRAIN {
+        let kl = k.trim();
+        let vl = v.trim();
+        if kl.eq_ignore_ascii_case("connection") || kl.eq_ignore_ascii_case("proxy-connection") {
+            if vl
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("close"))
+            {
                 return Err(TransportError::Proxy(
-                    "HTTP 407 response body exceeds drain limit".into(),
+                    "HTTP proxy requested Connection: close during NTLM 407 handshake".into(),
                 ));
             }
-            if len > 0 {
-                let mut sink = vec![0u8; len];
-                conn.read_exact(&mut sink).await?;
+        } else if kl.eq_ignore_ascii_case("transfer-encoding") {
+            if vl
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+            {
+                is_chunked = true;
             }
-            return Ok(());
+        } else if kl.eq_ignore_ascii_case("content-length") {
+            if content_len.is_some() {
+                return Err(TransportError::Proxy(
+                    "duplicate Content-Length header in HTTP 407 response".into(),
+                ));
+            }
+            let len: usize = vl.parse().map_err(|_| {
+                TransportError::Proxy(format!("invalid Content-Length in HTTP 407: {vl:?}"))
+            })?;
+            content_len = Some(len);
+        }
+    }
+
+    if is_chunked {
+        let mut drained = 0usize;
+        loop {
+            let mut size_line = Vec::with_capacity(32);
+            let mut b = [0u8; 1];
+            loop {
+                conn.read_exact(&mut b).await?;
+                size_line.push(b[0]);
+                if size_line.len() > 256 {
+                    return Err(TransportError::Proxy(
+                        "HTTP 407 chunk size line too long".into(),
+                    ));
+                }
+                if size_line.ends_with(b"\r\n") {
+                    break;
+                }
+            }
+            let line_str = std::str::from_utf8(&size_line[..size_line.len() - 2])
+                .map_err(|_| TransportError::Proxy("non-UTF-8 chunk header in 407".into()))?;
+            let hex_part = line_str.split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(hex_part, 16)
+                .map_err(|_| TransportError::Proxy("invalid chunk size in 407".into()))?;
+            if chunk_len == 0 {
+                // Drain optional trailer headers ending in \r\n.
+                let mut trailer_line = Vec::new();
+                loop {
+                    trailer_line.clear();
+                    loop {
+                        conn.read_exact(&mut b).await?;
+                        trailer_line.push(b[0]);
+                        if trailer_line.len() > 1024 {
+                            return Err(TransportError::Proxy("HTTP 407 trailer too long".into()));
+                        }
+                        if trailer_line.ends_with(b"\r\n") {
+                            break;
+                        }
+                    }
+                    if trailer_line == b"\r\n" {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+            drained = drained.saturating_add(chunk_len);
+            if drained > MAX_407_BODY_DRAIN {
+                return Err(TransportError::Proxy(
+                    "HTTP 407 chunked response body exceeds drain limit".into(),
+                ));
+            }
+            let mut sink = vec![0u8; chunk_len + 2];
+            conn.read_exact(&mut sink).await?;
+            if !sink.ends_with(b"\r\n") {
+                return Err(TransportError::Proxy(
+                    "malformed chunk terminator in HTTP 407".into(),
+                ));
+            }
+        }
+    }
+
+    if let Some(len) = content_len {
+        if len > MAX_407_BODY_DRAIN {
+            return Err(TransportError::Proxy(
+                "HTTP 407 response body exceeds drain limit".into(),
+            ));
+        }
+        if len > 0 {
+            let mut sink = vec![0u8; len];
+            conn.read_exact(&mut sink).await?;
         }
     }
     Ok(())

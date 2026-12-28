@@ -70,13 +70,18 @@ impl DnsListener {
 
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
+            let mut reap_tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     biased;
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
                             break;
                         }
+                    }
+                    _ = reap_tick.tick() => {
+                        table_bg.reap_idle();
                     }
                     res = sock.recv_from(&mut buf) => {
                         match res {
@@ -203,7 +208,7 @@ pub async fn dns_connect_doh(
         tls_webpki: cfg.tls_webpki,
         tls_pin_sha256: cfg.tls_pin_sha256.clone(),
         proxy: cfg.proxy.clone(),
-    });
+    })?;
     let stream = connect_dns_stream(ClientCarrier::Doh(Box::new(client)), norm_zone).await?;
     Ok(Box::new(stream))
 }

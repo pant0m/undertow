@@ -441,10 +441,6 @@ impl SocksExitRegistry {
     pub fn remove_udp_session(&self, seq: u64) {
         self.udp_sessions.lock().unwrap().remove(&seq);
     }
-
-    pub fn clear_udp_sessions(&self) {
-        self.udp_sessions.lock().unwrap().clear();
-    }
 }
 
 struct IncomingFileSlot {

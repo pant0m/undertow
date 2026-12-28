@@ -45,8 +45,26 @@ pub(super) struct DohClient {
 }
 
 impl DohClient {
-    pub fn new(cfg: DohClientConfig) -> Self {
-        Self { cfg, stream: None }
+    pub fn new(cfg: DohClientConfig) -> Result<Self, TransportError> {
+        if !cfg.path.starts_with('/')
+            || cfg.path.len() > 256
+            || cfg.path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(TransportError::Dns(format!(
+                "invalid DoH path {:?}",
+                cfg.path
+            )));
+        }
+        if cfg.host_header.is_empty()
+            || cfg.host_header.len() > 255
+            || cfg.host_header.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(TransportError::Dns(format!(
+                "invalid DoH Host header {:?}",
+                cfg.host_header
+            )));
+        }
+        Ok(Self { cfg, stream: None })
     }
 
     async fn ensure_connected(&mut self) -> io::Result<()> {
@@ -78,10 +96,13 @@ impl DohClient {
     }
 
     pub async fn exchange(&mut self, query: &[u8], timeout_dur: Duration) -> io::Result<Vec<u8>> {
-        // Try once on cached keep-alive connection; on EOF/broken pipe reconnect once seamlessly.
+        // Put BOTH connect/TLS-handshake and HTTP exchange strictly inside `timeout_dur`.
         for attempt in 0..2 {
-            self.ensure_connected().await?;
-            let res = timeout(timeout_dur, self.exchange_on_active(query)).await;
+            let res = timeout(timeout_dur, async {
+                self.ensure_connected().await?;
+                self.exchange_on_active(query).await
+            })
+            .await;
             match res {
                 Ok(Ok(body)) => return Ok(body),
                 Ok(Err(e)) => {
@@ -122,29 +143,46 @@ impl DohClient {
         s.write_all(query).await?;
         s.flush().await?;
 
-        let (status, content_len, close_after, mut body) = read_http_message(s, false).await?;
+        let (status, content_len_opt, is_chunked, close_after, mut body) =
+            read_http_response(s).await?;
         if status != 200 {
             self.stream = None;
             return Err(io::Error::other(format!("doh server returned HTTP {status}")));
         }
-        while body.len() < content_len {
-            let need = content_len - body.len();
-            let mut tmp = vec![0u8; need.min(4096)];
-            let n = s.read(&mut tmp).await?;
-            if n == 0 {
+        let final_body = if is_chunked {
+            decode_chunked_body(s, body).await?
+        } else {
+            let Some(content_len) = content_len_opt else {
                 self.stream = None;
                 return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated doh response body",
+                    io::ErrorKind::InvalidData,
+                    "doh response missing Content-Length",
                 ));
+            };
+            while body.len() < content_len {
+                let need = content_len - body.len();
+                let mut tmp = vec![0u8; need.min(4096)];
+                let n = s.read(&mut tmp).await?;
+                if n == 0 {
+                    self.stream = None;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated doh response body",
+                    ));
+                }
+                body.extend_from_slice(&tmp[..n]);
             }
-            body.extend_from_slice(&tmp[..n]);
-        }
-        body.truncate(content_len);
+            if body.len() > content_len {
+                // Unexpected extra pipelined bytes: drop keep-alive socket to prevent desync.
+                self.stream = None;
+                body.truncate(content_len);
+            }
+            body
+        };
         if close_after {
             self.stream = None;
         }
-        Ok(body)
+        Ok(final_body)
     }
 }
 
@@ -171,13 +209,18 @@ pub(super) async fn bind_doh_server(
 
     let task = tokio::spawn(async move {
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DOH_CONNS));
+        let mut reap_tick = tokio::time::interval(Duration::from_secs(10));
+        reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
-                _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
                         break;
                     }
+                }
+                _ = reap_tick.tick() => {
+                    table.reap_idle();
                 }
                 accepted = listener.accept() => {
                     let Ok((tcp, peer)) = accepted else {
@@ -321,31 +364,62 @@ async fn read_doh_request(
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing path"))?
         .to_string();
+    let version = parts.next().unwrap_or("HTTP/1.1");
 
-    let mut content_len: usize = 0;
+    let mut content_len: Option<usize> = None;
     let mut content_type = String::new();
-    let mut close_after = false;
+    let mut close_after = version.eq_ignore_ascii_case("HTTP/1.0");
     for line in lines {
+        if line.contains('\n') || line.contains('\r') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bare CR/LF in doh headers",
+            ));
+        }
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let vl = v.trim();
-            if kl == "content-length" {
-                content_len = vl.parse::<usize>().map_err(|_| {
+            if kl == "transfer-encoding" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "chunked/transfer-encoding rejected on doh endpoint",
+                ));
+            } else if kl == "content-length" {
+                if content_len.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "duplicate content-length in doh request",
+                    ));
+                }
+                let parsed = vl.parse::<usize>().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
                 })?;
-                if content_len > MAX_DNS_MSG_LEN {
+                if parsed > MAX_DNS_MSG_LEN {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "doh body exceeds max DNS message size",
                     ));
                 }
+                content_len = Some(parsed);
             } else if kl == "content-type" {
                 content_type = vl.to_string();
-            } else if kl == "connection" && vl.eq_ignore_ascii_case("close") {
-                close_after = true;
+            } else if kl == "connection" {
+                if vl
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("close"))
+                {
+                    close_after = true;
+                } else if vl
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("keep-alive"))
+                    && version.eq_ignore_ascii_case("HTTP/1.0")
+                {
+                    close_after = false;
+                }
             }
         }
     }
+    let content_len = content_len.unwrap_or(0);
 
     let body_start = head_end + 4;
     let total_needed = body_start + content_len;
@@ -370,10 +444,9 @@ async fn read_doh_request(
     }))
 }
 
-async fn read_http_message(
+async fn read_http_response(
     stream: &mut BoxStream,
-    _is_request: bool,
-) -> io::Result<(u16, usize, bool, Vec<u8>)> {
+) -> io::Result<(u16, Option<usize>, bool, bool, Vec<u8>)> {
     let mut buf = Vec::with_capacity(512);
     let mut tmp = [0u8; 2048];
     let head_end = loop {
@@ -400,34 +473,109 @@ async fn read_http_message(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 response"))?;
     let mut lines = head_str.split("\r\n");
     let status_line = lines.next().unwrap_or("");
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let mut content_len = 0usize;
-    let mut close_after = false;
+    let mut sp = status_line.split_whitespace();
+    let version = sp.next().unwrap_or("HTTP/1.1");
+    let status = sp.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut close_after = version.eq_ignore_ascii_case("HTTP/1.0");
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let vl = v.trim();
-            if kl == "content-length" {
-                content_len = vl.parse::<usize>().map_err(|_| {
+            if kl == "transfer-encoding"
+                && vl
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+            {
+                is_chunked = true;
+            } else if kl == "content-length" {
+                if content_len.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "duplicate response content-length",
+                    ));
+                }
+                let parsed = vl.parse::<usize>().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid response content-length")
                 })?;
-                if content_len > MAX_DNS_MSG_LEN {
+                if parsed > MAX_DNS_MSG_LEN {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "doh response exceeds max DNS message size",
                     ));
                 }
-            } else if kl == "connection" && vl.eq_ignore_ascii_case("close") {
+                content_len = Some(parsed);
+            } else if kl == "connection"
+                && vl
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("close"))
+            {
                 close_after = true;
             }
         }
     }
     let body = buf[head_end + 4..].to_vec();
-    Ok((status, content_len, close_after, body))
+    Ok((status, content_len, is_chunked, close_after, body))
+}
+
+async fn decode_chunked_body(stream: &mut BoxStream, mut buf: Vec<u8>) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 2048];
+    loop {
+        let line_end = loop {
+            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            if buf.len() > 256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "doh chunk size line too long",
+                ));
+            }
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof reading doh chunk header",
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let line = std::str::from_utf8(&buf[..line_end])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size utf8"))?;
+        let hex_sz = line.split(';').next().unwrap_or("").trim();
+        let sz = usize::from_str_radix(hex_sz, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size hex"))?;
+        buf.drain(..line_end + 2);
+        if sz == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(sz) > MAX_DNS_MSG_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "doh chunked body exceeds max DNS message size",
+            ));
+        }
+        while buf.len() < sz + 2 {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated doh chunk",
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        if &buf[sz..sz + 2] != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid doh chunk terminator",
+            ));
+        }
+        out.extend_from_slice(&buf[..sz]);
+        buf.drain(..sz + 2);
+    }
 }
 
 async fn write_http_error(stream: &mut BoxStream, status: &str) -> io::Result<()> {
