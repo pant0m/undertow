@@ -1434,7 +1434,7 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
 
     // Last-admin protection check at registry layer (even when called by a different acting actor).
     assert!(
-        ops.delete_operator("alice", "external-actor").is_err(),
+        ops.delete_operator("alice", "external-actor", |_, _| {}).is_err(),
         "last admin must never be deletable"
     );
 
@@ -1478,13 +1478,27 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
     .await;
     assert_eq!(st, 403);
 
-    // 2) Admin lists full details.
+    // 2) Admin lists full details & opens live SSE stream (must NOT receive auth.expired on create/other-rotate!).
     let (st, _, ab) = http_req(port, "GET", "/api/v1/operators", &[("Cookie", &admin_ck)], &[]).await;
     assert_eq!(st, 200);
     let av: Value = serde_json::from_str(&ab).unwrap();
     assert_eq!(av["scope"].as_str(), Some("full"));
     assert_eq!(av["file_backed"].as_bool(), Some(true));
     assert_eq!(av["items"].as_array().unwrap().len(), 3);
+
+    let mut admin_sse = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let sse_req = format!(
+        "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {admin_ck}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    admin_sse.write_all(sse_req.as_bytes()).await.unwrap();
+    admin_sse.flush().await.unwrap();
+    let mut sse_buf = [0u8; 4096];
+    let n0 = timeout(Duration::from_secs(3), admin_sse.read(&mut sse_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let init_sse = String::from_utf8_lossy(&sse_buf[..n0]);
+    assert!(init_sse.contains("200 OK"), "SSE connect failed: {init_sse}");
 
     // 3) Admin creates `charlie` (operator + isolated API key): 201 + Cache-Control: no-store + 0600 kept!
     let (st, hdrs, cb) = http_req(
@@ -1508,7 +1522,16 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
         assert_eq!(mode, 0o600, "operators.toml must remain 0600 after atomic write");
     }
 
-    // Calling admin AND unaffected bob remain authenticated!
+    // Calling admin AND unaffected bob remain authenticated, AND admin's live SSE receives view.changed (NOT auth.expired)!
+    let n1 = timeout(Duration::from_secs(3), admin_sse.read(&mut sse_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let post_create_sse = String::from_utf8_lossy(&sse_buf[..n1]);
+    assert!(
+        !post_create_sse.contains("auth.expired"),
+        "admin's live SSE must NEVER receive auth.expired after creating an operator: {post_create_sse}"
+    );
     let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &admin_ck)], &[]).await;
     assert_eq!(st, 200, "admin session must survive creating operator");
     let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &op_ck)], &[]).await;
@@ -1571,7 +1594,15 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
     .await;
     assert_eq!(st, 200, "new api_key must work immediately");
 
-    // 5) Rotate charlie's login token -> charlie's session immediately invalidated (401), admin stays logged in!
+    // 5) Rotate charlie's login token -> charlie's open SSE gets auth.expired & session returns 401, admin SSE stays alive!
+    let mut ch_sse = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let ch_sse_req = format!(
+        "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {ch_ck}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    ch_sse.write_all(ch_sse_req.as_bytes()).await.unwrap();
+    ch_sse.flush().await.unwrap();
+    let _ = timeout(Duration::from_secs(3), ch_sse.read(&mut sse_buf)).await;
+
     let (st, _, r2b) = http_req(
         port,
         "POST",
@@ -1584,10 +1615,26 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
     let r2v: Value = serde_json::from_str(&r2b).unwrap();
     let ch_tok2 = r2v["token_once"].as_str().unwrap().to_string();
     assert_eq!(r2v["self_rotated"].as_bool(), Some(false));
+    let mut saw_ch_expired = false;
+    let sse_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < sse_dl {
+        match timeout(Duration::from_millis(400), ch_sse.read(&mut sse_buf)).await {
+            Ok(Ok(n)) if n > 0 => {
+                if String::from_utf8_lossy(&sse_buf[..n]).contains("auth.expired") {
+                    saw_ch_expired = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(saw_ch_expired, "charlie's open SSE must immediately receive auth.expired on login token rotation");
     let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &ch_ck)], &[]).await;
     assert_eq!(st, 401, "rotated operator session must be immediately invalidated");
     let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &admin_ck)], &[]).await;
     assert_eq!(st, 200, "calling admin must remain logged in");
+    drop(admin_sse);
+    drop(ch_sse);
     let (ch_sid2, _) = login_cookie_and_csrf(port, &ch_tok2).await;
     let ch_ck2 = format!("ut_session={ch_sid2}");
 

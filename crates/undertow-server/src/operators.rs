@@ -165,33 +165,12 @@ impl OperatorRegistry {
     /// unhealthy (fail-closed) and bump `revision` on any valid change.
     pub fn refresh_if_changed(&self) {
         let mut guard = self.inner.lock().unwrap();
-        let Some(path) = guard.path.clone() else {
-            return;
-        };
-        match load_entries_from_file(&path) {
-            Ok(loaded) => {
-                let changed = loaded.content_hash != guard.content_hash || !guard.healthy;
-                guard.entries = loaded.entries;
-                guard.mtime = loaded.mtime;
-                guard.len = loaded.len;
-                guard.content_hash = loaded.content_hash;
-                guard.healthy = true;
-                guard.last_error = None;
-                if changed {
-                    guard.revision = guard.revision.saturating_add(1);
-                }
-            }
-            Err(e) => {
-                guard.healthy = false;
-                guard.last_error = Some(e.to_string());
-                guard.revision = guard.revision.saturating_add(1);
-            }
-        }
+        refresh_if_changed_locked(&mut guard);
     }
 
     pub fn state_snapshot(&self) -> (u64, bool, Option<String>) {
-        self.refresh_if_changed();
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        refresh_if_changed_locked(&mut g);
         (g.revision, g.healthy, g.last_error.clone())
     }
 
@@ -201,8 +180,8 @@ impl OperatorRegistry {
         expected_role: OperatorRole,
         expected_rev: u64,
     ) -> bool {
-        self.refresh_if_changed();
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        refresh_if_changed_locked(&mut g);
         if !g.healthy || g.revision != expected_rev {
             return false;
         }
@@ -219,9 +198,9 @@ impl OperatorRegistry {
         if token.is_empty() {
             return None;
         }
-        self.refresh_if_changed();
         let digest = hash_bytes(token.as_bytes());
-        let guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
+        refresh_if_changed_locked(&mut guard);
         if !guard.healthy {
             return None;
         }
@@ -245,9 +224,9 @@ impl OperatorRegistry {
         if api_key.is_empty() {
             return None;
         }
-        self.refresh_if_changed();
         let digest = hash_bytes(api_key.as_bytes());
-        let guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
+        refresh_if_changed_locked(&mut guard);
         if !guard.healthy {
             return None;
         }
@@ -279,10 +258,9 @@ impl OperatorRegistry {
     }
 
     pub fn list_details(&self) -> Vec<OperatorDetail> {
-        self.refresh_if_changed();
-        self.inner
-            .lock()
-            .unwrap()
+        let mut guard = self.inner.lock().unwrap();
+        refresh_if_changed_locked(&mut guard);
+        guard
             .entries
             .iter()
             .map(|e| OperatorDetail {
@@ -293,18 +271,20 @@ impl OperatorRegistry {
             .collect()
     }
 
-    /// Creates a new named operator, atomically persists `0600` `operators.toml`, and returns
-    /// `(login_token_once, api_key_once, prev_revision, new_revision)`.
+    /// Creates a new named operator, atomically persists `0600` `operators.toml`, invokes
+    /// `on_committed(prev_rev, new_rev)` while holding the registry lock so session revision
+    /// updates are strictly atomic, and returns `(login_token_once, api_key_once)`.
     pub fn create_operator(
         &self,
         name: &str,
         role: OperatorRole,
         with_api_key: bool,
-    ) -> anyhow::Result<(String, Option<String>, u64, u64)> {
+        on_committed: impl FnOnce(u64, u64),
+    ) -> anyhow::Result<(String, Option<String>)> {
         let name = name.trim();
         validate_name(name)?;
-        self.refresh_if_changed();
         let mut guard = self.inner.lock().unwrap();
+        refresh_if_changed_locked(&mut guard);
         if !guard.healthy {
             anyhow::bail!("operators.toml 当前状态异常，已拒绝写入。");
         }
@@ -342,23 +322,26 @@ impl OperatorRegistry {
                 return Err(e);
             }
         };
-        Ok((token, api_key_opt, prev_rev, new_rev))
+        on_committed(prev_rev, new_rev);
+        Ok((token, api_key_opt))
     }
 
-    /// Rotates login token and/or isolated proxy-knock API key for an existing operator.
+    /// Rotates login token and/or isolated proxy-knock API key for an existing operator,
+    /// invoking `on_committed(prev_rev, new_rev)` atomically under the registry lock.
     pub fn rotate_operator(
         &self,
         name: &str,
         rotate_token: bool,
         rotate_api_key: bool,
-    ) -> anyhow::Result<(Option<String>, Option<String>, u64, u64)> {
+        on_committed: impl FnOnce(u64, u64),
+    ) -> anyhow::Result<(Option<String>, Option<String>)> {
         if !rotate_token && !rotate_api_key {
             anyhow::bail!("请至少选择轮换登录令牌或代理敲门 API Key 之一。");
         }
         let name = name.trim();
         validate_name(name)?;
-        self.refresh_if_changed();
         let mut guard = self.inner.lock().unwrap();
+        refresh_if_changed_locked(&mut guard);
         if !guard.healthy {
             anyhow::bail!("operators.toml 当前状态异常，已拒绝轮换。");
         }
@@ -395,18 +378,25 @@ impl OperatorRegistry {
                 return Err(e);
             }
         };
-        Ok((new_token, new_api_key, prev_rev, new_rev))
+        on_committed(prev_rev, new_rev);
+        Ok((new_token, new_api_key))
     }
 
-    /// Deletes a named operator, forbidding self-deletion and last-admin removal.
-    pub fn delete_operator(&self, name: &str, acting_actor: &str) -> anyhow::Result<(u64, u64)> {
+    /// Deletes a named operator, forbidding self-deletion and last-admin removal, and invokes
+    /// `on_committed(prev_rev, new_rev)` atomically under the registry lock.
+    pub fn delete_operator(
+        &self,
+        name: &str,
+        acting_actor: &str,
+        on_committed: impl FnOnce(u64, u64),
+    ) -> anyhow::Result<()> {
         let name = name.trim();
         validate_name(name)?;
         if name == acting_actor {
             anyhow::bail!("禁止删除当前正在登录的管理员自身账号。");
         }
-        self.refresh_if_changed();
         let mut guard = self.inner.lock().unwrap();
+        refresh_if_changed_locked(&mut guard);
         if !guard.healthy {
             anyhow::bail!("operators.toml 当前状态异常，已拒绝删除。");
         }
@@ -436,7 +426,33 @@ impl OperatorRegistry {
                 return Err(e);
             }
         };
-        Ok((prev_rev, new_rev))
+        on_committed(prev_rev, new_rev);
+        Ok(())
+    }
+}
+
+fn refresh_if_changed_locked(guard: &mut OperatorsInner) {
+    let Some(path) = guard.path.clone() else {
+        return;
+    };
+    match load_entries_from_file(&path) {
+        Ok(loaded) => {
+            let changed = loaded.content_hash != guard.content_hash || !guard.healthy;
+            guard.entries = loaded.entries;
+            guard.mtime = loaded.mtime;
+            guard.len = loaded.len;
+            guard.content_hash = loaded.content_hash;
+            guard.healthy = true;
+            guard.last_error = None;
+            if changed {
+                guard.revision = guard.revision.saturating_add(1);
+            }
+        }
+        Err(e) => {
+            guard.healthy = false;
+            guard.last_error = Some(e.to_string());
+            guard.revision = guard.revision.saturating_add(1);
+        }
     }
 }
 
@@ -460,13 +476,7 @@ fn persist_entries_locked(guard: &mut OperatorsInner) -> anyhow::Result<(u64, u6
             out.push_str(&format!("api_key_sha256 = {:?}\n", hex::encode(ak)));
         }
     }
-    let tmp_suffix = &generate_random_hex_32()?[..12];
-    let tmp_path = path.with_extension(format!("toml.tmp.{tmp_suffix}"));
-    undertow_transport::write_private_file(&tmp_path, out.as_bytes())?;
-    if let Err(e) = std::fs::rename(&tmp_path, &path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
+    undertow_transport::write_private_file(&path, out.as_bytes())?;
     let meta = std::fs::metadata(&path)?;
     let prev_rev = guard.revision;
     guard.mtime = meta.modified().ok();

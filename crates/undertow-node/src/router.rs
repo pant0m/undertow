@@ -317,7 +317,13 @@ pub(crate) fn spawn_e2e_and_initial_announcements(ctx: Arc<NodeContext>, is_reco
             }
         }
 
-        let msg = build_my_info_message(&ctx.uuid(), &ctx.memo());
+        let uuid_for_info = ctx.uuid();
+        let memo_for_info = ctx.memo();
+        let msg = tokio::task::spawn_blocking(move || {
+            build_my_info_message(&uuid_for_info, &memo_for_info)
+        })
+        .await
+        .unwrap_or_else(|_| build_my_info_message(&ctx.uuid(), &ctx.memo()));
         if ctx.send_to_controller(&msg).await.is_err() {
             debug!("failed to send MYINFO to controller");
             return;

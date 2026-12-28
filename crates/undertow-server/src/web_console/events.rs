@@ -156,16 +156,19 @@ fn session_still_valid(
     actor: &str,
     role: OperatorRole,
     is_shared: bool,
-    auth_rev: u64,
+    initial_auth_rev: u64,
 ) -> bool {
-    if let Some(sid) = cookie_sid {
-        if st.sessions.lookup(sid, false).is_none() {
+    let live_rev = if let Some(sid) = cookie_sid {
+        let Some(rec) = st.sessions.lookup(sid, false) else {
             return false;
-        }
-    }
+        };
+        rec.auth_revision
+    } else {
+        initial_auth_rev
+    };
     if !is_shared {
         if let Some(reg) = &st.operators {
-            return reg.verify_session_actor(actor, role, auth_rev);
+            return reg.verify_session_actor(actor, role, live_rev);
         }
         return false;
     }

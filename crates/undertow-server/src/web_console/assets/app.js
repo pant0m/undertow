@@ -131,6 +131,7 @@
   };
 
   let es = null;
+  let suppressAuthRedirect = false;
   let termWs = null;
   let toastTimer = null;
   let toastHideTimer = null;
@@ -319,11 +320,16 @@
       if (m[2] !== 'm') continue;
       if (spanOpen) { out += '</span>'; spanOpen = false; }
       const codes = (m[1] || '0').split(';').map((x) => parseInt(x || '0', 10));
-      for (const c of codes) {
+      for (let i = 0; i < codes.length; i++) {
+        const c = codes[i];
         if (c === 0) { bold = false; dim = false; fg = ''; bg = ''; }
         else if (c === 1) bold = true;
         else if (c === 2) dim = true;
         else if (c === 22) { bold = false; dim = false; }
+        else if (c === 38 || c === 48) {
+          if (codes[i + 1] === 5) i += 2;
+          else if (codes[i + 1] === 2) i += 4;
+        }
         else if ((c >= 30 && c <= 37) || (c >= 90 && c <= 97)) fg = String(c);
         else if (c === 39) fg = '';
         else if (c >= 40 && c <= 47) bg = String(c);
@@ -622,7 +628,7 @@
       credentials: 'same-origin'
     });
     if (resp.status === 401) {
-      window.location.href = '/login';
+      if (!suppressAuthRedirect) window.location.href = '/login';
       throw new Error('会话已失效，请重新登录');
     }
     if (resp.status === 204) return null;
@@ -769,8 +775,8 @@
     es.addEventListener('audit.appended', () => { if (!st.auditPaused) scheduleSseRefresh(); });
     es.addEventListener('reset', () => { st.sseState = 'live'; scheduleSseRefresh(); });
     es.addEventListener('auth.expired', () => {
-      if (es) es.close();
-      window.location.href = '/login';
+      if (es) { es.close(); es = null; }
+      if (!suppressAuthRedirect) window.location.href = '/login';
     });
     es.onerror = () => { st.sseState = 'stale'; renderFooterOnly(); };
   }
@@ -2115,6 +2121,7 @@
     st.modal = null;
     syncOverlayInert();
     if (redirectUrl) {
+      suppressAuthRedirect = false;
       window.location.href = redirectUrl;
       return;
     }
@@ -3526,7 +3533,7 @@
       st.terminal.histIdx = hist.length;
     }
     inp.value = '';
-    termWs.send(JSON.stringify({ type: 'input', data: val + '\n' }));
+    termWs.send(JSON.stringify({ type: 'input', data: val + '\r' }));
   }
 
   function closeTerminal() {
@@ -5081,16 +5088,37 @@
         const rotAk = !!($('#op-rot-ak') && $('#op-rot-ak').checked);
         if (!rotTok && !rotAk) { toast('请至少勾选一项要轮换的凭据'); return; }
         const mRef = st.modal;
+        const willSelfRotate = !!(mRef.isCurrent && rotTok);
         mRef.busy = true;
         await withBusy(el, async () => {
           const seq = modalReqSeq;
-          const res = await apiFetch('/api/v1/operators/' + encodeURIComponent(mRef.targetName) + '/rotate', {
-            method: 'POST',
-            json: { rotate_token: rotTok, rotate_api_key: rotAk }
-          });
-          if (res.self_rotated && es) {
-            es.close();
-            es = null;
+          if (willSelfRotate) {
+            suppressAuthRedirect = true;
+            clearTimeout(sseTimer);
+            clearTimeout(sseMaxWaitTimer);
+            sseTimer = null;
+            sseMaxWaitTimer = null;
+            if (es) { es.close(); es = null; }
+          }
+          let res;
+          try {
+            res = await apiFetch('/api/v1/operators/' + encodeURIComponent(mRef.targetName) + '/rotate', {
+              method: 'POST',
+              json: { rotate_token: rotTok, rotate_api_key: rotAk }
+            });
+          } catch (err) {
+            if (willSelfRotate) {
+              suppressAuthRedirect = false;
+              connectSse();
+            }
+            throw err;
+          }
+          if (res.self_rotated) {
+            suppressAuthRedirect = true;
+            if (es) { es.close(); es = null; }
+          } else if (willSelfRotate) {
+            suppressAuthRedirect = false;
+            connectSse();
           }
           toast('令牌轮换成功：' + res.name);
           if (seq === modalReqSeq) {

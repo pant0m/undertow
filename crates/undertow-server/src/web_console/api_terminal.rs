@@ -192,8 +192,17 @@ async fn handle_terminal_ws(
         tokio::select! {
             _ = st.controller.wait_until_shutdown() => break,
             _ = auth_tick.tick() => {
-                let sid_ok = cookie_sid.as_deref().is_none_or(|s| st.sessions.lookup(s, false).is_some());
-                let op_ok = st.operators.as_ref().is_some_and(|reg| reg.verify_session_actor(&actor, role, auth_rev));
+                let (sid_ok, live_rev) = match cookie_sid.as_deref() {
+                    Some(s) => match st.sessions.lookup(s, false) {
+                        Some(rec) => (true, rec.auth_revision),
+                        None => (false, auth_rev),
+                    },
+                    None => (true, auth_rev),
+                };
+                let op_ok = st
+                    .operators
+                    .as_ref()
+                    .is_some_and(|reg| reg.verify_session_actor(&actor, role, live_rev));
                 if !sid_ok || !op_ok {
                     let _ = ws_tx.send(WsMessage::Text(
                         json!({"type":"error","message":"会话已失效或权限已变更，终端会话已自动断开。"}).to_string().into()
@@ -232,7 +241,9 @@ async fn handle_terminal_ws(
                                     }
                                 }
                                 ClientTermMsg::Resize { cols, rows } => {
-                                    let _ = st.controller.shell_resize(&node_id, cols, rows).await;
+                                    if kind == "shell" {
+                                        let _ = st.controller.shell_resize(&node_id, cols, rows).await;
+                                    }
                                 }
                                 ClientTermMsg::Close => break,
                                 ClientTermMsg::SshStart { .. } => {}

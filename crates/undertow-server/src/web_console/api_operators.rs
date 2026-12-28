@@ -92,12 +92,13 @@ pub async fn post_create_operator(
     let role = OperatorRole::parse(&req.role)
         .ok_or_else(|| ApiError::bad_request("角色必须为 viewer、operator 或 admin。"))?;
     let name = req.name.trim().to_string();
-    let (token, api_key, prev_rev, new_rev) = reg
-        .create_operator(&name, role, req.with_api_key)
+    let (token, api_key) = reg
+        .create_operator(&name, role, req.with_api_key, |prev_rev, new_rev| {
+            st.sessions
+                .advance_for_operator_mutation(prev_rev, new_rev, None);
+        })
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    st.sessions
-        .advance_for_operator_mutation(prev_rev, new_rev, None);
     st.next_event_rev();
     st.controller.audit_event(
         AuditEvent::new(AuditAction::OperatorCommand, AuditOutcome::Success)
@@ -130,18 +131,24 @@ pub async fn post_rotate_operator(
         ));
     };
     let target = name.trim().to_string();
-    let (new_tok, new_ak, prev_rev, new_rev) = reg
-        .rotate_operator(&target, req.rotate_token, req.rotate_api_key)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-
-    let self_rotated_login = target == p.actor && req.rotate_token;
     let exclude = if req.rotate_token {
         Some(target.as_str())
     } else {
         None
     };
-    st.sessions
-        .advance_for_operator_mutation(prev_rev, new_rev, exclude);
+    let (new_tok, new_ak) = reg
+        .rotate_operator(
+            &target,
+            req.rotate_token,
+            req.rotate_api_key,
+            |prev_rev, new_rev| {
+                st.sessions
+                    .advance_for_operator_mutation(prev_rev, new_rev, exclude);
+            },
+        )
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let self_rotated_login = target == p.actor && req.rotate_token;
     st.next_event_rev();
     st.controller.audit_event(
         AuditEvent::new(AuditAction::OperatorCommand, AuditOutcome::Success)
@@ -173,11 +180,11 @@ pub async fn delete_operator(
         ));
     };
     let target = name.trim().to_string();
-    let (prev_rev, new_rev) = reg
-        .delete_operator(&target, &p.actor)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    st.sessions
-        .advance_for_operator_mutation(prev_rev, new_rev, Some(&target));
+    reg.delete_operator(&target, &p.actor, |prev_rev, new_rev| {
+        st.sessions
+            .advance_for_operator_mutation(prev_rev, new_rev, Some(&target));
+    })
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
     st.next_event_rev();
     st.controller.audit_event(
         AuditEvent::new(AuditAction::OperatorCommand, AuditOutcome::Success)

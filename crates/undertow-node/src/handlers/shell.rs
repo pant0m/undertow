@@ -16,9 +16,7 @@ use crate::context::{NodeContext, NodeSessionKind};
 fn shell_program_and_args() -> (&'static str, Vec<&'static str>) {
     if cfg!(windows) {
         (r"c:\windows\system32\cmd.exe", Vec::new())
-    } else if cfg!(any(target_arch = "x86_64", target_arch = "x86"))
-        && Path::new("/bin/bash").exists()
-    {
+    } else if Path::new("/bin/bash").exists() {
         ("/bin/bash", vec!["-i"])
     } else {
         ("/bin/sh", vec!["-i"])
@@ -36,46 +34,52 @@ pub fn handle_shell_req(ctx: Arc<NodeContext>) {
 
     let (program, sh_args) = shell_program_and_args();
     let gbk = ctx.config.is_gbk();
-
-    // Prefer native PTY (Unix PTY / Windows ConPTY) for real Tab completion, Ctrl-C,
-    // and dynamic window resize; gracefully fall back to piped stdio in stripped containers.
-    match open_pty_shell(program, &sh_args) {
-        Ok(pty) => {
-            let (id, stdin_rx, cancel_rx) = ctx.sessions.start(NodeSessionKind::Shell);
-            let (resize_tx, resize_rx) = watch::channel((80u16, 24u16));
-            ctx.sessions.set_resize_tx(NodeSessionKind::Shell, id, resize_tx);
-            tokio::spawn(async move {
-                run_pty_shell(ctx, id, pty, stdin_rx, cancel_rx, resize_rx, gbk).await;
-            });
-            return;
-        }
-        Err(e) => {
-            tracing::debug!(error = %e, "PTY unavailable, falling back to piped shell");
-        }
-    }
-
-    let mut cmd = Command::new(program);
-    cmd.args(&sh_args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to spawn shell process");
-            tokio::spawn(async move {
-                let _ = ctx.send_to_controller(&Message::ShellRes { ok: 0 }).await;
-            });
-            return;
-        }
-    };
-
     let (id, stdin_rx, cancel_rx) = ctx.sessions.start(NodeSessionKind::Shell);
+    let (resize_tx, resize_rx) = watch::channel((80u16, 24u16));
+    ctx.sessions.set_resize_tx(NodeSessionKind::Shell, id, resize_tx);
+
     tokio::spawn(async move {
-        run_pipe_shell(ctx.clone(), id, child, stdin_rx, cancel_rx, gbk).await;
+        // Offload PTY creation (openpty/fork/exec or Windows ConPTY) to a blocking thread
+        // so inbound frame routing never stalls; fall back to piped stdio in stripped containers.
+        let pty_res = tokio::task::spawn_blocking(move || open_pty_shell(program, &sh_args)).await;
+        match pty_res {
+            Ok(Ok(pty)) => {
+                run_pty_shell(ctx, id, pty, stdin_rx, cancel_rx, resize_rx, gbk).await;
+                return;
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "PTY unavailable, falling back to piped shell");
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "PTY spawn task aborted, falling back to piped shell");
+            }
+        }
+
+        let (program, sh_args) = shell_program_and_args();
+        let mut cmd = Command::new(program);
+        cmd.args(&sh_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to spawn shell process");
+                let _ = ctx.send_to_controller(&Message::ShellRes { ok: 0 }).await;
+                ctx.sessions.clear_if_current(NodeSessionKind::Shell, id);
+                return;
+            }
+        };
+
+        run_pipe_shell(ctx, id, child, stdin_rx, cancel_rx, gbk).await;
     });
+}
+
+enum PtyCmd {
+    Input(Vec<u8>),
+    Resize(u16, u16),
 }
 
 struct PtyShellHandle {
@@ -137,14 +141,31 @@ async fn run_pty_shell(
         }
     });
 
-    let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(64);
+    // Dedicated blocking task owns both PTY writer and master so neither write nor
+    // ResizePseudoConsole/TIOCSWINSZ ever blocks Tokio async worker threads.
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<PtyCmd>(64);
     let mut writer = pty.writer;
-    let writer_task = tokio::task::spawn_blocking(move || {
-        while let Some(bytes) = in_rx.blocking_recv() {
-            if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
-                break;
+    let master = pty.master;
+    let ctrl_task = tokio::task::spawn_blocking(move || {
+        while let Some(cmd) = cmd_rx.blocking_recv() {
+            match cmd {
+                PtyCmd::Input(bytes) => {
+                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+                PtyCmd::Resize(cols, rows) => {
+                    let _ = master.resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
             }
         }
+        drop(writer);
+        master
     });
 
     let mut decoder = if gbk {
@@ -161,12 +182,7 @@ async fn run_pty_shell(
             }
             Ok(()) = resize_rx.changed() => {
                 let (cols, rows) = *resize_rx.borrow_and_update();
-                let _ = pty.master.resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                });
+                let _ = cmd_tx.try_send(PtyCmd::Resize(cols, rows));
             }
             input = stdin_rx.recv() => {
                 match input {
@@ -176,7 +192,7 @@ async fn run_pty_shell(
                         } else {
                             bytes
                         };
-                        if in_tx.send(payload).await.is_err() {
+                        if cmd_tx.send(PtyCmd::Input(payload)).await.is_err() {
                             notify_exit = true;
                             break;
                         }
@@ -206,17 +222,29 @@ async fn run_pty_shell(
         }
     }
 
-    drop(in_tx);
+    // Drop out_rx FIRST so reader_task unblocks immediately if out_tx was full (prevents
+    // Windows ConPTY ClosePseudoConsole deadlock). Drop cmd_tx next to retrieve master.
+    drop(out_rx);
+    drop(cmd_tx);
+    let master_opt = ctrl_task.await.ok();
     let mut child = pty.child;
-    let master = pty.master;
     let _ = tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        {
+            if let Some(pid) = child.process_id() {
+                if pid > 0 && pid != std::process::id() {
+                    let pgid = nix::unistd::Pid::from_raw(pid as i32);
+                    let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGHUP);
+                    let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+                }
+            }
+        }
         let _ = child.kill();
         let _ = child.wait();
-        drop(master);
+        drop(master_opt);
     })
     .await;
-    reader_task.abort();
-    writer_task.abort();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), reader_task).await;
 
     if notify_exit {
         if let Some(dec) = decoder.as_mut() {

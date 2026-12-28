@@ -52,6 +52,7 @@ struct FileJobEntry {
     staging_path: PathBuf,
     reserved_bytes: u64,
     delete_on_cleanup: bool,
+    finished: bool,
     abort: Option<AbortHandle>,
 }
 
@@ -99,7 +100,7 @@ impl FileJobStore {
             if let Some(old_id) = g
                 .jobs
                 .iter()
-                .filter(|(_, e)| e.abort.is_none())
+                .filter(|(_, e)| e.finished || e.abort.is_none())
                 .min_by_key(|(_, e)| e.view.created_at_ms)
                 .map(|(k, _)| k.clone())
             {
@@ -109,6 +110,12 @@ impl FileJobStore {
                         let _ = std::fs::remove_file(&rm.staging_path);
                     }
                 }
+            } else {
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_active_jobs",
+                    "进行中的文件传输任务已达上限，请等待部分任务完成或取消后再试。",
+                ));
             }
         }
         g.reserved_total = g.reserved_total.saturating_add(entry.reserved_bytes);
@@ -118,7 +125,9 @@ impl FileJobStore {
 
     fn set_abort(&self, id: &str, handle: AbortHandle) {
         if let Some(e) = self.inner.lock().unwrap().jobs.get_mut(id) {
-            e.abort = Some(handle);
+            if !e.finished {
+                e.abort = Some(handle);
+            }
         }
     }
 
@@ -149,6 +158,7 @@ impl FileJobStore {
         let mut guard = self.inner.lock().unwrap();
         let g = &mut *guard;
         let Some(e) = g.jobs.get_mut(id) else { return };
+        e.finished = true;
         e.abort = None;
         g.reserved_total = g.reserved_total.saturating_sub(e.reserved_bytes);
         e.reserved_bytes = 0;
@@ -181,6 +191,7 @@ impl FileJobStore {
         let mut guard = self.inner.lock().unwrap();
         let g = &mut *guard;
         let Some(e) = g.jobs.get_mut(id) else { return };
+        e.finished = true;
         e.abort = None;
         match res {
             Ok(bytes) => {
@@ -217,7 +228,7 @@ impl FileJobStore {
         let expired: Vec<String> = g
             .jobs
             .iter()
-            .filter(|(_, e)| e.abort.is_none() && e.view.expires_at_ms <= now)
+            .filter(|(_, e)| (e.finished || e.abort.is_none()) && e.view.expires_at_ms <= now)
             .map(|(k, _)| k.clone())
             .collect();
         for id in expired {
@@ -368,6 +379,7 @@ pub async fn post_upload_to_node(
             staging_path: staging_path.clone(),
             reserved_bytes: written_bytes,
             delete_on_cleanup: true,
+            finished: false,
             abort: None,
         },
         st.staging_max_bytes,
@@ -447,6 +459,7 @@ pub async fn post_download_from_node(
             staging_path: staging_path.clone(),
             reserved_bytes: 0,
             delete_on_cleanup: true,
+            finished: false,
             abort: None,
         },
         st.staging_max_bytes,
@@ -537,6 +550,7 @@ pub async fn post_cancel_job(
         }
         entry.view.cancel_requested = true;
         if let Some(ab) = entry.abort.take() {
+            entry.finished = true;
             ab.abort();
             entry.view.stage = "取消请求已发出（已中止任务）".to_string();
             entry.view.commit_state = "未提交".to_string();
@@ -649,15 +663,21 @@ pub async fn post_push_node_binary(
 
     let mut remote_path = req.remote_path.trim().to_string();
     if remote_path.is_empty() {
-        let ext = if plat_key.starts_with("windows-") {
-            ".exe"
+        let fallback_name = if plat_key.starts_with("windows-") {
+            format!("undertow-node-{plat_key}.exe")
         } else {
-            ""
+            format!("undertow-node-{plat_key}")
         };
+        let fname = entry
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&fallback_name);
         if node_os.eq_ignore_ascii_case("windows") {
-            remote_path = format!("undertow-node-{plat_key}{ext}");
+            remote_path = fname.to_string();
         } else {
-            remote_path = format!("/tmp/undertow-node-{plat_key}{ext}");
+            remote_path = format!("/tmp/{fname}");
         }
     }
     if remote_path.len() > 512 || remote_path.chars().any(|c| c.is_control() || c == '\0') {
@@ -696,6 +716,7 @@ pub async fn post_push_node_binary(
             staging_path: entry.path.clone(),
             reserved_bytes: 0,
             delete_on_cleanup: false,
+            finished: false,
             abort: None,
         },
         st.staging_max_bytes,

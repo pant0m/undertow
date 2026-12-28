@@ -35,6 +35,9 @@ pub fn system_lan_ips() -> Vec<String> {
 fn collect_unix_ifaddrs(out: &mut Vec<IpAddr>) {
     if let Ok(iter) = nix::ifaddrs::getifaddrs() {
         for ifa in iter {
+            if !ifa.flags.contains(nix::net::if_::InterfaceFlags::IFF_UP) {
+                continue;
+            }
             let Some(addr) = ifa.address else {
                 continue;
             };
@@ -49,7 +52,15 @@ fn collect_unix_ifaddrs(out: &mut Vec<IpAddr>) {
 
 #[cfg(windows)]
 fn collect_windows_ipconfig(out: &mut Vec<IpAddr>) {
-    if let Ok(output) = std::process::Command::new("ipconfig").output() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let ipconfig_exe = std::env::var_os("SystemRoot")
+        .map(|sr| std::path::PathBuf::from(sr).join("System32").join("ipconfig.exe"))
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\ipconfig.exe"));
+    let mut cmd = std::process::Command::new(ipconfig_exe);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Ok(output) = cmd.output() {
         let text = String::from_utf8_lossy(&output.stdout);
         for line in text.lines() {
             if let Some((_, rhs)) = line.split_once(':') {
@@ -60,7 +71,11 @@ fn collect_windows_ipconfig(out: &mut Vec<IpAddr>) {
                     .unwrap_or("")
                     .trim();
                 if let Ok(ip) = token.parse::<IpAddr>() {
-                    out.push(ip);
+                    // Locale-independent ownership check: only keep IPs actually bound to a
+                    // local interface, rejecting Subnet Masks, Default Gateways, DNS & DHCP IPs.
+                    if is_usable_ip(ip) && UdpSocket::bind((ip, 0)).is_ok() {
+                        out.push(ip);
+                    }
                 }
             }
         }
