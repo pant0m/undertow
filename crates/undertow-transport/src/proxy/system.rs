@@ -241,16 +241,28 @@ fn from_hex(b: u8) -> Result<u8, TransportError> {
     }
 }
 
+fn split_host_and_optional_port(spec: &str) -> (&str, Option<u16>) {
+    let t = spec.trim();
+    if let Some(rest) = t.strip_prefix('[') {
+        if let Some((h, tail)) = rest.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (h, port);
+        }
+        return (t, None);
+    }
+    if t.matches(':').count() == 1 {
+        if let Some((h, p)) = t.rsplit_once(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return (h, Some(port));
+            }
+        }
+    }
+    (t, None)
+}
+
 /// Extracts host (stripped of brackets and `:port`) from a `target_addr`.
 pub fn extract_host(target_addr: &str) -> &str {
-    let t = target_addr.trim();
-    if let Some(rest) = t.strip_prefix('[') {
-        rest.split_once(']').map(|(h, _)| h).unwrap_or(t)
-    } else if t.matches(':').count() == 1 {
-        t.rsplit_once(':').map(|(h, _)| h).unwrap_or(t)
-    } else {
-        t
-    }
+    split_host_and_optional_port(target_addr).0
 }
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -263,9 +275,8 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
 /// Checks whether `target_addr` matches a comma/semicolon-separated `NO_PROXY` / `ProxyOverride`
 /// exclusion list (supports `*`, exact host, `.suffix` / `*.suffix`, exact IP, optional `:port`, and IPv4/IPv6 CIDR).
 pub fn matches_no_proxy(target_addr: &str, no_proxy: &str) -> bool {
-    let host = extract_host(target_addr)
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let (raw_host, target_port) = split_host_and_optional_port(target_addr);
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
         return false;
     }
@@ -291,7 +302,13 @@ pub fn matches_no_proxy(target_addr: &str, no_proxy: &str) -> bool {
             }
             continue;
         }
-        let rule_host = extract_host(&rule)
+        let (rule_host_raw, rule_port) = split_host_and_optional_port(&rule);
+        if let Some(rp) = rule_port {
+            if target_port != Some(rp) {
+                continue;
+            }
+        }
+        let rule_host = rule_host_raw
             .trim_start_matches("*.")
             .trim_start_matches('.')
             .trim_start_matches('[')
@@ -590,7 +607,8 @@ mod tests {
         assert!(matches_no_proxy("10.20.30.40:443", "localhost,10.0.0.0/8,.corp.local"));
         assert!(matches_no_proxy("[::ffff:10.20.30.40]:443", "10.0.0.0/8"));
         assert!(matches_no_proxy("[0:0:0:0:0:0:0:1]:443", "::1"));
-        assert!(matches_no_proxy("127.0.0.1:443", "127.0.0.1:8080"));
+        assert!(matches_no_proxy("127.0.0.1:8080", "127.0.0.1:8080"));
+        assert!(!matches_no_proxy("127.0.0.1:443", "127.0.0.1:8080"));
         assert!(matches_no_proxy("api.corp.local.:443", ".corp.local"));
         assert!(!matches_no_proxy("192.168.1.1:443", "1.1"));
         assert!(matches_no_proxy("api.corp.local:443", ".corp.local"));

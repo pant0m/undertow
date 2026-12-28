@@ -206,6 +206,22 @@ impl PoolRouter {
             .any(|r| matches!(r.action, RouteAction::Reject))
     }
 
+    /// Evaluates ONLY explicit IP/CIDR rules (skipping domain and `*` rules) against a resolved IP.
+    /// Returns `Some(action)` if an explicit IP/CIDR rule matched, or `None` if no IP rule applies.
+    pub fn evaluate_ip_rules(&self, ip: IpAddr) -> Option<RouteAction> {
+        let canon = canonical_ip(ip);
+        for rule in &self.rules {
+            if matches!(
+                rule.matcher,
+                CompiledMatcher::CidrV4 { .. } | CompiledMatcher::CidrV6 { .. }
+            ) && rule.matcher.matches("", Some(canon))
+            {
+                return Some(rule.action.clone());
+            }
+        }
+        None
+    }
+
     /// Evaluates ordered routing rules for `host`; defaults to `RouteAction::Pool` if none match.
     pub fn evaluate(&self, host: &str) -> RouteAction {
         let clean = host

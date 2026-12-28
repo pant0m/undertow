@@ -325,6 +325,7 @@ pub fn md4(input: &[u8]) -> [u8; 16] {
     out[4..8].copy_from_slice(&b0.to_le_bytes());
     out[8..12].copy_from_slice(&c0.to_le_bytes());
     out[12..16].copy_from_slice(&d0.to_le_bytes());
+    msg.zeroize();
     out
 }
 

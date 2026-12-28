@@ -325,20 +325,22 @@ async fn handle_direct_route(
         return;
     }
     // Defense-in-depth against DNS rebinding:
-    // 1) Re-evaluate pool routing rules on EVERY resolved IP (reject if any maps to Reject or non-Direct).
+    // 1) Re-evaluate explicit IP/CIDR pool routing rules on EVERY resolved IP (deny if any resolved
+    //    IP explicitly matches Reject / Node / Pool rather than Direct, while preserving domain-based Direct rules!).
     // 2) Re-check EVERY resolved IP against proxy_acl SSRF/deny rules (without breaking domain allow_rules).
     for sa in &addrs {
-        let ip_str = sa.ip().to_string();
-        if !matches!(rt.router.evaluate(&ip_str), RouteAction::Direct) {
-            rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
-            inner.audit_event(
-                AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
-                    .with_subject(sa.to_string())
-                    .with_detail(&format!("proxy_pool_direct_rebind_denied:{}", rt.pool_id)),
-            );
-            send_client_denied(&mut conn, req.is_socks()).await;
-            finish_early(rt, &user_traffic);
-            return;
+        if let Some(ip_act) = rt.router.evaluate_ip_rules(sa.ip()) {
+            if !matches!(ip_act, RouteAction::Direct) {
+                rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
+                inner.audit_event(
+                    AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
+                        .with_subject(sa.to_string())
+                        .with_detail(&format!("proxy_pool_direct_rebind_denied:{}", rt.pool_id)),
+                );
+                send_client_denied(&mut conn, req.is_socks()).await;
+                finish_early(rt, &user_traffic);
+                return;
+            }
         }
         if inner.proxy_acl.is_enabled() {
             if let Err(reason) = inner.proxy_acl.check_resolved_ip(sa.ip(), sa.port()) {

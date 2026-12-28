@@ -311,11 +311,13 @@ impl ServerSession {
         if has_more {
             flags |= FLAG_MORE;
         }
-        if (fin_ready || self.client_fin) && self.in_flight_down.is_none() && !has_more {
+        // Only emit server-side FIN once the server application has actually closed/dropped its
+        // DnsStream (`fin_ready`), preserving half-close request/response flows after client EOF!
+        if fin_ready && self.in_flight_down.is_none() && !has_more {
             flags |= FLAG_FIN;
         }
 
-        let done = (flags & FLAG_FIN) != 0 && (self.client_fin || fin_ready);
+        let done = (flags & FLAG_FIN) != 0;
         if done {
             self.mark_closed();
         }

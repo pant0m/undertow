@@ -150,7 +150,18 @@ impl DohClient {
             return Err(io::Error::other(format!("doh server returned HTTP {status}")));
         }
         let final_body = if is_chunked {
-            decode_chunked_body(s, body).await?
+            if content_len_opt.is_some() {
+                self.stream = None;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ambiguous doh response with both Transfer-Encoding and Content-Length",
+                ));
+            }
+            let (decoded, extra_bytes) = decode_chunked_body(s, body).await?;
+            if extra_bytes {
+                self.stream = None;
+            }
+            decoded
         } else {
             let Some(content_len) = content_len_opt else {
                 self.stream = None;
@@ -355,6 +366,12 @@ async fn read_doh_request(
     let req_line = lines
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty request line"))?;
+    if req_line.contains('\n') || req_line.contains('\r') || req_line.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bare CR/LF/NUL in doh request line",
+        ));
+    }
     let mut parts = req_line.split_whitespace();
     let method = parts
         .next()
@@ -365,6 +382,12 @@ async fn read_doh_request(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing path"))?
         .to_string();
     let version = parts.next().unwrap_or("HTTP/1.1");
+    if parts.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected extra tokens in doh request line",
+        ));
+    }
 
     let mut content_len: Option<usize> = None;
     let mut content_type = String::new();
@@ -519,7 +542,10 @@ async fn read_http_response(
     Ok((status, content_len, is_chunked, close_after, body))
 }
 
-async fn decode_chunked_body(stream: &mut BoxStream, mut buf: Vec<u8>) -> io::Result<Vec<u8>> {
+async fn decode_chunked_body(
+    stream: &mut BoxStream,
+    mut buf: Vec<u8>,
+) -> io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
     let mut tmp = [0u8; 2048];
     loop {
@@ -549,7 +575,35 @@ async fn decode_chunked_body(stream: &mut BoxStream, mut buf: Vec<u8>) -> io::Re
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size hex"))?;
         buf.drain(..line_end + 2);
         if sz == 0 {
-            return Ok(out);
+            // Drain mandatory trailer section terminated by empty `\r\n` (RFC 9112 §7.1).
+            let mut trailer_bytes = 0usize;
+            loop {
+                let tr_end = loop {
+                    if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                        break pos;
+                    }
+                    if trailer_bytes + buf.len() > MAX_HTTP_HEAD_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "doh chunk trailer too large",
+                        ));
+                    }
+                    let n = stream.read(&mut tmp).await?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "eof reading doh chunk trailer",
+                        ));
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                trailer_bytes += tr_end + 2;
+                buf.drain(..tr_end + 2);
+                if tr_end == 0 {
+                    break;
+                }
+            }
+            return Ok((out, !buf.is_empty()));
         }
         if out.len().saturating_add(sz) > MAX_DNS_MSG_LEN {
             return Err(io::Error::new(
