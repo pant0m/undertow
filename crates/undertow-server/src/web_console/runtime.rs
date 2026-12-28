@@ -23,7 +23,7 @@ use crate::web_console::origin::apply_security_headers;
 use crate::web_console::state::SharedWebState;
 use crate::web_console::{
     api_accounts, api_allowlist, api_cascade, api_files, api_fleet, api_ha, api_listeners,
-    api_memo, api_pools, api_read, api_revocations, api_telemetry, api_terminal, api_tun,
+    api_memo, api_operators, api_pools, api_read, api_revocations, api_telemetry, api_terminal, api_tun,
     api_tunnels, assets, auth, events, legacy,
 };
 
@@ -59,6 +59,19 @@ pub fn build_router(state: SharedWebState) -> Router {
         .route(
             "/api/v1/webhooks/{id}/test",
             post(api_telemetry::post_test_webhook),
+        )
+        // P3-D Named Operator Account & Token Rotation Management (Admin only)
+        .route(
+            "/api/v1/operators",
+            get(api_operators::get_operators).post(api_operators::post_create_operator),
+        )
+        .route(
+            "/api/v1/operators/{name}/rotate",
+            post(api_operators::post_rotate_operator),
+        )
+        .route(
+            "/api/v1/operators/{name}",
+            delete(api_operators::delete_operator),
         )
         .route("/api/v1/snapshot", get(api_read::get_snapshot))
         .route("/api/v1/nodes", get(api_read::get_nodes))

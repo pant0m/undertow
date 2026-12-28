@@ -16,6 +16,7 @@ mod api_fleet;
 mod api_ha;
 mod api_listeners;
 mod api_memo;
+mod api_operators;
 mod api_pools;
 mod api_read;
 mod api_revocations;

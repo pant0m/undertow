@@ -19,14 +19,23 @@ window.UTViews.security = function (st, h) {
   const tSum = tel.summary || {};
   const tPts = tel.points || [];
   const wh = st.webhooks || { scope: 'summary_only', count: snap.webhooks_count || 0, enabled_count: 0, load_error: null, items: [] };
+  const ops = st.operators || { configured: !!snap.operators_configured, file_backed: false, scope: 'summary_only', count: 0, items: [] };
   const audit = st.audit || { scope: 'summary_only', health: snap.audit_health || {}, items: [] };
   const health = audit.health || {};
   const canFleet = h.hasCap('fleet_admin');
   const canGrant = h.hasCap('listeners_admin');
+  const canOpsEdit = canGrant && ops.scope === 'full' && ops.file_backed && snap.operators_healthy !== false && ha.role !== 'standby';
+  const adminOpsCount = (ops.items || []).filter((o) => o.role === 'admin').length;
   const canAuditDetail = h.hasCap('audit_detail');
   const byId = Object.fromEntries((st.nodes || []).map((n) => [n.id, n]));
   const originUrl = window.location.origin;
   const metricsCmd = `curl -fsS -H "Authorization: Bearer $(cat <操作员令牌文件>)" ${originUrl}/metrics`;
+
+  const opRoleBadge = (r) => r === 'admin'
+    ? '<span class="tag blue">管理员 (admin)</span>'
+    : r === 'operator'
+      ? '<span class="tag ok">操作员 (operator)</span>'
+      : '<span class="tag">只读 (viewer)</span>';
 
   const chanLabel = (c) => ({
     feishu: '飞书',
@@ -167,6 +176,9 @@ window.UTViews.security = function (st, h) {
     if (d.startsWith('web_proxy_pool_created')) return '新建代理池';
     if (d.startsWith('proxy_pool ')) return '代理池已启动';
     if (d.startsWith('web_node_bin_push_started:')) return '直推节点程序 (' + d.slice(26) + ')';
+    if (d.startsWith('operator_created:')) return '添加操作员 (' + d.slice(17) + ')';
+    if (d.startsWith('operator_rotated:')) return '轮换操作员令牌 (' + d.slice(17) + ')';
+    if (d.startsWith('operator_deleted:')) return '删除操作员 (' + d.slice(17) + ')';
     if (d.startsWith('web_listener_added:')) return '新增监听 (' + d.split(':')[1].toUpperCase() + ')';
     if (d.startsWith('server_listener_started:')) return '启动监听 (' + d.split(':')[1].toUpperCase() + ')';
     if (d.startsWith('web_active_dial_added:')) return '新增主动连入 (' + d.split(':')[1].toUpperCase() + ')';
@@ -307,6 +319,38 @@ window.UTViews.security = function (st, h) {
       </div>` : `<div class="card-body"><p class="sub">${wh.scope === 'summary_only' && wh.count ? `已配置 ${esc(wh.count)} 条告警通道（仅管理员可见详情）。` : '支持飞书、钉钉、Telegram、Slack 与通用 JSON；仅允许公网 HTTPS 并自动防 SSRF。'}</p></div>`}
     </section>
   </div>
+
+  ${ops.configured ? `<section class="card">
+    <div class="card-head">
+      <div class="row wrap">
+        <h2>操作员账号与访问令牌</h2>
+        <span class="xs">${esc(ops.count || 0)} 名操作员${ops.file_backed ? ' · 0600 原子落盘' : ' · 只读内存源'}</span>
+      </div>
+      ${canOpsEdit ? `<button class="btn sm" data-act="open-op-create">+ 添加操作员</button>` : ''}
+    </div>
+    ${ops.scope === 'full' && (ops.items || []).length ? `<div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>操作员</th><th>角色权限</th><th>代理敲门 API Key</th>${canOpsEdit ? '<th>操作</th>' : ''}</tr></thead>
+        <tbody>
+          ${ops.items.map((o) => {
+            const delAct = 'op-del:' + o.name;
+            const delArmed = st.armedAct === delAct;
+            const delBlocked = !!o.is_current || (o.role === 'admin' && adminOpsCount <= 1);
+            const delTip = o.is_current ? '不可删除当前登录账号' : (o.role === 'admin' && adminOpsCount <= 1) ? '至少保留一名管理员' : '';
+            return `<tr>
+              <td><b class="mono">${esc(o.name)}</b>${o.is_current ? ' <span class="tag">当前登录</span>' : ''}</td>
+              <td>${opRoleBadge(o.role)}</td>
+              <td>${o.has_api_key ? '<span class="tag ok">已启用（严格隔离）</span>' : '<span class="xs">未配置</span>'}</td>
+              ${canOpsEdit ? `<td><div class="row gap-sm">
+                <button class="btn sm" data-act="open-op-rotate:${esc(o.name)}">轮换令牌</button>
+                <button class="btn danger-outline sm ${delArmed ? 'armed' : ''}" data-act="${esc(delAct)}" data-label="删除" data-armed-label="再按确认删除" ${delBlocked ? `disabled title="${esc(delTip)}"` : ''}>${delArmed ? '再按确认删除' : '删除'}</button>
+              </div></td>` : ''}
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>` : `<div class="card-body"><p class="sub">${ops.scope === 'summary_only' ? `已配置 ${esc(ops.count || 0)} 名命名操作员（仅管理员可查看与轮换令牌）。` : '当前未加载命名操作员。'}</p></div>`}
+  </section>` : ''}
 
   <div class="two-eq">
     <section class="card">

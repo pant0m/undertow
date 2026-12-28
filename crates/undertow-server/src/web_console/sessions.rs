@@ -140,6 +140,27 @@ impl SessionStore {
             .retain(|_, v| v.is_shared || v.auth_revision == current_rev);
     }
 
+    /// Advances active sessions at `expected_prev_rev` (excluding `exclude_actor`, if any)
+    /// to `new_rev` after an in-app operator mutation, then invalidates remaining older sessions.
+    pub fn advance_for_operator_mutation(
+        &self,
+        expected_prev_rev: u64,
+        new_rev: u64,
+        exclude_actor: Option<&str>,
+    ) {
+        let mut g = self.inner.lock().unwrap();
+        for rec in g.by_sid_hash.values_mut() {
+            if !rec.is_shared
+                && rec.auth_revision == expected_prev_rev
+                && exclude_actor.is_none_or(|ex| rec.actor != ex)
+            {
+                rec.auth_revision = new_rev;
+            }
+        }
+        g.by_sid_hash
+            .retain(|_, v| v.is_shared || v.auth_revision == new_rev);
+    }
+
     pub fn verify_csrf(rec: &SessionRecord, provided: Option<&str>) -> bool {
         provided
             .map(str::trim)

@@ -51,6 +51,13 @@ pub struct OperatorIdentity {
     pub role: OperatorRole,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OperatorDetail {
+    pub name: String,
+    pub role: OperatorRole,
+    pub has_api_key: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OperatorTomlEntry {
@@ -266,6 +273,209 @@ impl OperatorRegistry {
             .map(|e| (e.name.clone(), e.role))
             .collect()
     }
+
+    pub fn is_file_backed(&self) -> bool {
+        self.inner.lock().unwrap().path.is_some()
+    }
+
+    pub fn list_details(&self) -> Vec<OperatorDetail> {
+        self.refresh_if_changed();
+        self.inner
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| OperatorDetail {
+                name: e.name.clone(),
+                role: e.role,
+                has_api_key: e.api_key_hash.is_some(),
+            })
+            .collect()
+    }
+
+    /// Creates a new named operator, atomically persists `0600` `operators.toml`, and returns
+    /// `(login_token_once, api_key_once, prev_revision, new_revision)`.
+    pub fn create_operator(
+        &self,
+        name: &str,
+        role: OperatorRole,
+        with_api_key: bool,
+    ) -> anyhow::Result<(String, Option<String>, u64, u64)> {
+        let name = name.trim();
+        validate_name(name)?;
+        self.refresh_if_changed();
+        let mut guard = self.inner.lock().unwrap();
+        if !guard.healthy {
+            anyhow::bail!("operators.toml 当前状态异常，已拒绝写入。");
+        }
+        if guard.path.is_none() {
+            anyhow::bail!("当前未启用文件持久化 operators.toml，无法在线增删操作员。");
+        }
+        if guard.entries.len() >= 128 {
+            anyhow::bail!("操作员数量已达上限（128），请先清理不再使用的账号。");
+        }
+        if guard.entries.iter().any(|e| e.name == name) {
+            anyhow::bail!("操作员 {name:?} 已存在。");
+        }
+        let token = generate_random_hex_32()?;
+        let hash = hash_bytes(token.as_bytes());
+        let (api_key_opt, api_key_hash) = if with_api_key {
+            let ak = generate_random_hex_32()?;
+            let akh = hash_bytes(ak.as_bytes());
+            if constant_time_eq(&akh, &hash) {
+                anyhow::bail!("CSPRNG collision between login token and API key");
+            }
+            (Some(ak), Some(akh))
+        } else {
+            (None, None)
+        };
+        guard.entries.push(HashEntry {
+            name: name.to_string(),
+            role,
+            hash,
+            api_key_hash,
+        });
+        let (prev_rev, new_rev) = match persist_entries_locked(&mut guard) {
+            Ok(revs) => revs,
+            Err(e) => {
+                guard.entries.pop();
+                return Err(e);
+            }
+        };
+        Ok((token, api_key_opt, prev_rev, new_rev))
+    }
+
+    /// Rotates login token and/or isolated proxy-knock API key for an existing operator.
+    pub fn rotate_operator(
+        &self,
+        name: &str,
+        rotate_token: bool,
+        rotate_api_key: bool,
+    ) -> anyhow::Result<(Option<String>, Option<String>, u64, u64)> {
+        if !rotate_token && !rotate_api_key {
+            anyhow::bail!("请至少选择轮换登录令牌或代理敲门 API Key 之一。");
+        }
+        let name = name.trim();
+        validate_name(name)?;
+        self.refresh_if_changed();
+        let mut guard = self.inner.lock().unwrap();
+        if !guard.healthy {
+            anyhow::bail!("operators.toml 当前状态异常，已拒绝轮换。");
+        }
+        if guard.path.is_none() {
+            anyhow::bail!("当前未启用文件持久化 operators.toml，无法在线轮换令牌。");
+        }
+        let idx = guard
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .ok_or_else(|| anyhow::anyhow!("未找到操作员 {name:?}。"))?;
+        let backup = guard.entries[idx].clone();
+        let mut new_token = None;
+        let mut new_api_key = None;
+        if rotate_token {
+            let tok = generate_random_hex_32()?;
+            guard.entries[idx].hash = hash_bytes(tok.as_bytes());
+            new_token = Some(tok);
+        }
+        if rotate_api_key {
+            let ak = generate_random_hex_32()?;
+            let akh = hash_bytes(ak.as_bytes());
+            if constant_time_eq(&akh, &guard.entries[idx].hash) {
+                guard.entries[idx] = backup;
+                anyhow::bail!("CSPRNG collision between login token and API key");
+            }
+            guard.entries[idx].api_key_hash = Some(akh);
+            new_api_key = Some(ak);
+        }
+        let (prev_rev, new_rev) = match persist_entries_locked(&mut guard) {
+            Ok(revs) => revs,
+            Err(e) => {
+                guard.entries[idx] = backup;
+                return Err(e);
+            }
+        };
+        Ok((new_token, new_api_key, prev_rev, new_rev))
+    }
+
+    /// Deletes a named operator, forbidding self-deletion and last-admin removal.
+    pub fn delete_operator(&self, name: &str, acting_actor: &str) -> anyhow::Result<(u64, u64)> {
+        let name = name.trim();
+        validate_name(name)?;
+        if name == acting_actor {
+            anyhow::bail!("禁止删除当前正在登录的管理员自身账号。");
+        }
+        self.refresh_if_changed();
+        let mut guard = self.inner.lock().unwrap();
+        if !guard.healthy {
+            anyhow::bail!("operators.toml 当前状态异常，已拒绝删除。");
+        }
+        if guard.path.is_none() {
+            anyhow::bail!("当前未启用文件持久化 operators.toml，无法在线删除操作员。");
+        }
+        let idx = guard
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .ok_or_else(|| anyhow::anyhow!("未找到操作员 {name:?}。"))?;
+        if guard.entries[idx].role == OperatorRole::Admin {
+            let admins = guard
+                .entries
+                .iter()
+                .filter(|e| e.role == OperatorRole::Admin)
+                .count();
+            if admins <= 1 {
+                anyhow::bail!("至少必须保留一名 admin 管理员，禁止删除最后一名管理员。");
+            }
+        }
+        let removed = guard.entries.remove(idx);
+        let (prev_rev, new_rev) = match persist_entries_locked(&mut guard) {
+            Ok(revs) => revs,
+            Err(e) => {
+                guard.entries.insert(idx, removed);
+                return Err(e);
+            }
+        };
+        Ok((prev_rev, new_rev))
+    }
+}
+
+fn generate_random_hex_32() -> anyhow::Result<String> {
+    let mut raw = [0u8; 32];
+    undertow_transport::fill_random(&mut raw)?;
+    Ok(hex::encode(raw))
+}
+
+fn persist_entries_locked(guard: &mut OperatorsInner) -> anyhow::Result<(u64, u64)> {
+    let Some(path) = guard.path.clone() else {
+        anyhow::bail!("operators registry has no backing file");
+    };
+    let mut out = format!("version = {OPERATORS_FILE_VERSION}\n");
+    for e in &guard.entries {
+        out.push_str("\n[[operators]]\n");
+        out.push_str(&format!("name = {:?}\n", e.name));
+        out.push_str(&format!("role = {:?}\n", e.role.as_str()));
+        out.push_str(&format!("token_sha256 = {:?}\n", hex::encode(e.hash)));
+        if let Some(ak) = &e.api_key_hash {
+            out.push_str(&format!("api_key_sha256 = {:?}\n", hex::encode(ak)));
+        }
+    }
+    let tmp_suffix = &generate_random_hex_32()?[..12];
+    let tmp_path = path.with_extension(format!("toml.tmp.{tmp_suffix}"));
+    undertow_transport::write_private_file(&tmp_path, out.as_bytes())?;
+    if let Err(e) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    let meta = std::fs::metadata(&path)?;
+    let prev_rev = guard.revision;
+    guard.mtime = meta.modified().ok();
+    guard.len = meta.len();
+    guard.content_hash = hash_bytes(out.as_bytes());
+    guard.healthy = true;
+    guard.last_error = None;
+    guard.revision = guard.revision.saturating_add(1);
+    Ok((prev_rev, guard.revision))
 }
 
 fn hash_bytes(data: &[u8]) -> [u8; 32] {

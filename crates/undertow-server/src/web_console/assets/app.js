@@ -122,6 +122,7 @@
     allowlist: null,
     telemetry: null,
     webhooks: null,
+    operators: null,
     proxyAccounts: null,
     audit: null,
     modal: null,
@@ -449,12 +450,13 @@
     toastTimer = setTimeout(() => { clearToast(true); }, 3200);
   }
 
-  // Full identity snapshot for 2-step arming (#11): covers tunnels, listeners, dials, allowlist, accounts, webhooks, HA, capabilities.
-  function armedSnapshotSig(snap, tunnels, allow, sess, accts, whs) {
+  // Full identity snapshot for 2-step arming (#11): covers tunnels, listeners, dials, allowlist, accounts, webhooks, operators, HA, capabilities.
+  function armedSnapshotSig(snap, tunnels, allow, sess, accts, whs, ops) {
     const s = snap || {};
     const a = allow || {};
     const ac = accts || {};
     const wh = whs || {};
+    const op = ops || {};
     const caps = ((sess && sess.capabilities) || []).filter((c) => c.allowed).map((c) => c.name).sort();
     return JSON.stringify({
       t: (tunnels || []).map((t) => [t.id, t.node_id, t.kind, t.source_label, t.target_label]),
@@ -465,6 +467,7 @@
       al: [!!a.enforced, (a.items || []).map((i) => [i.ip, i.owner])],
       ac: [!!ac.require_auth, (ac.items || []).map((x) => [x.id, x.username, x.enabled])],
       wh: (wh.items || []).map((w) => [w.id, w.channel, w.enabled]),
+      op: (op.items || []).map((o) => [o.name, o.role, !!o.has_api_key]),
       ha: (s.ha_status && s.ha_status.role) || 'standalone',
       c: caps
     });
@@ -508,7 +511,7 @@
     }
     st.armedAct = actKey;
     armExpiresAt = now + ARM_TTL_MS;
-    armSnapshotSig = armedSnapshotSig(st.snapshot, st.tunnels, st.allowlist, st.session, st.proxyAccounts, st.webhooks);
+    armSnapshotSig = armedSnapshotSig(st.snapshot, st.tunnels, st.allowlist, st.session, st.proxyAccounts, st.webhooks, st.operators);
     clearTimeout(armTimer);
     armTimer = setTimeout(() => { disarm(true); }, ARM_TTL_MS);
     syncArmedButtons();
@@ -638,7 +641,7 @@
     const mySeq = ++refreshSeq;
     refreshInFlight = true;
     try {
-      const [sess, snap, nodesRes, tunRes, jobsRes, allowRes, telRes, whRes, acctRes, binsRes] = await Promise.all([
+      const [sess, snap, nodesRes, tunRes, jobsRes, allowRes, telRes, whRes, acctRes, binsRes, opsRes] = await Promise.all([
         apiFetch('/api/v1/session'),
         apiFetch('/api/v1/snapshot'),
         apiFetch('/api/v1/nodes'),
@@ -648,7 +651,8 @@
         apiFetch('/api/v1/telemetry/series').catch(() => st.telemetry),
         apiFetch('/api/v1/webhooks').catch(() => st.webhooks),
         apiFetch('/api/v1/proxy-accounts').catch(() => st.proxyAccounts),
-        apiFetch('/api/v1/node-bins').catch(() => ({ items: st.nodeBins }))
+        apiFetch('/api/v1/node-bins').catch(() => ({ items: st.nodeBins })),
+        apiFetch('/api/v1/operators').catch(() => st.operators)
       ]);
       if (mySeq !== refreshSeq) return;
       let auditRes = st.audit;
@@ -659,7 +663,7 @@
       const nextNodes = nodesRes.items || [];
       const nextTunnels = tunRes.items || [];
       // P0-07 + #11: disarm whenever ANY armed identity target or capability changed!
-      const nextSig = armedSnapshotSig(snap, nextTunnels, allowRes, sess, acctRes, whRes);
+      const nextSig = armedSnapshotSig(snap, nextTunnels, allowRes, sess, acctRes, whRes, opsRes);
       if (st.armedAct && nextSig !== armSnapshotSig) {
         disarm(true);
       }
@@ -674,6 +678,7 @@
       st.allowlist = allowRes;
       st.telemetry = telRes;
       st.webhooks = whRes;
+      st.operators = opsRes;
       st.proxyAccounts = acctRes;
       st.nodeBins = (binsRes && binsRes.items) || [];
       st.audit = auditRes;
@@ -1894,12 +1899,34 @@
         </div>
         <div class="field"><label for="wh-cd">同类事件防抖冷却（秒，0–3600）</label><input id="wh-cd" class="input mono" type="number" min="0" max="3600" value="${esc(m.cooldown ?? 30)}"></div>`;
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="wh-submit" ${busyAttr}>保存通道</button>`;
+    } else if (m.type === 'op_create') {
+      const roleVal = m.roleDraft || 'operator';
+      title = '添加操作员账号';
+      body = `<div class="notice">新令牌由加密随机数生成，服务端仅以 SHA-256 哈希原子落盘至 <code>operators.toml</code> (0600)，明文仅在创建成功时展示一次。</div>
+        <div class="field"><label for="op-name">账号名称（仅限字母、数字与 <code>._-</code>，1–64 字符）</label><input id="op-name" class="input mono" value="${esc(m.nameDraft || '')}" placeholder="例如：ops-bob"></div>
+        <div class="field"><label for="op-role">角色权限</label>
+          <select id="op-role" class="select">
+            <option value="viewer" ${roleVal === 'viewer' ? 'selected' : ''}>只读 (viewer) — 查看拓扑与基本状态</option>
+            <option value="operator" ${roleVal === 'operator' ? 'selected' : ''}>操作员 (operator) — 管理隧道、映射、级联与文件传输</option>
+            <option value="admin" ${roleVal === 'admin' ? 'selected' : ''}>管理员 (admin) — 全部权限（含证书、吊销、终端与账号管理）</option>
+          </select>
+        </div>
+        <label class="row"><input id="op-with-ak" type="checkbox" ${m.withApiKey ? 'checked' : ''}><span>同时签发隔离的代理敲门 API Key（用于 OpenResty / curl 加白）</span></label>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="op-create-submit" ${busyAttr}>创建并生成令牌</button>`;
+    } else if (m.type === 'op_rotate') {
+      title = '轮换访问令牌 · ' + m.targetName;
+      body = `${m.isCurrent
+        ? `<div class="notice warn">注意：轮换当前账号的「控制台登录令牌」将立即结束本次会话。请务必在下一个窗口复制保存新令牌后再关闭。</div>`
+        : `<div class="notice">轮换登录令牌会立即吊销 <b>${esc(m.targetName)}</b> 的所有已登录控制台会话；仅轮换代理敲门 API Key 不会打断其控制台会话。</div>`}
+        <label class="row"><input id="op-rot-tok" type="checkbox" ${m.rotTok !== false ? 'checked' : ''}><span>轮换控制台登录令牌（生成新的 256-bit 高强度令牌）</span></label>
+        <label class="row"><input id="op-rot-ak" type="checkbox" ${m.rotAk ? 'checked' : ''}><span>${m.hasApiKey ? '轮换代理敲门 API Key' : '新增代理敲门 API Key'}（与登录令牌严格隔离）</span></label>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="op-rotate-submit" ${busyAttr}>确认轮换</button>`;
     } else if (m.type === 'info') {
       title = m.title;
       body = `<div class="notice">${esc(m.text)}</div>
         ${m.secretBlock ? `<div class="notice warn">一次性认证凭据（关闭窗口后不再显示明文）：</div><div class="code-wrap"><div class="pre">${esc(m.secretBlock)}</div><button class="copy-btn" data-copy="${esc(m.secretBlock)}">复制凭据</button></div>` : ''}
         ${m.code ? `<div class="code-wrap"><div class="pre">${esc(m.code)}</div><button class="copy-btn" data-copy="${esc(m.code)}">复制命令</button></div>` : ''}`;
-      foot = `<button class="btn primary" data-act="close-modal">知道了</button>`;
+      foot = `<button class="btn primary" data-act="close-modal">${m.onCloseRedirect ? '我已保存，重新登录' : '知道了'}</button>`;
     }
 
     return { title, body, foot };
@@ -2082,10 +2109,15 @@
 
   function closeModal() {
     if (!st.modal) return;
+    const redirectUrl = st.modal.onCloseRedirect || '';
     modalReqSeq += 1;
     const gen = ++modalCloseGen;
     st.modal = null;
     syncOverlayInert();
+    if (redirectUrl) {
+      window.location.href = redirectUrl;
+      return;
+    }
     const layer = $('#ut-modal-layer');
     const bd = layer && layer.querySelector('.backdrop');
     const focusRef = lastFocusRef;
@@ -2927,6 +2959,8 @@
       st.modal.chatIdDraft = el.value;
     } else if (el.id === 'wh-cd' && st.modal.type === 'webhook') {
       st.modal.cooldown = el.value;
+    } else if (el.id === 'op-name' && st.modal.type === 'op_create') {
+      st.modal.nameDraft = el.value;
     } else if (el.id === 'sn-hex' && st.modal.type === 'snapshot') {
       st.modal.hex = el.value;
       st.modal.snContentSeq = (st.modal.snContentSeq || 0) + 1;
@@ -3223,6 +3257,12 @@
       st.modal.acked = el.checked;
       const btn = $('#rev-confirm-btn');
       if (btn) btn.disabled = !(st.modal.acked && st.modal.preview && !st.modal.busy);
+    } else if ((el.id === 'op-role' || el.id === 'op-with-ak') && st.modal.type === 'op_create') {
+      if ($('#op-role')) st.modal.roleDraft = $('#op-role').value;
+      if ($('#op-with-ak')) st.modal.withApiKey = $('#op-with-ak').checked;
+    } else if ((el.id === 'op-rot-tok' || el.id === 'op-rot-ak') && st.modal.type === 'op_rotate') {
+      if ($('#op-rot-tok')) st.modal.rotTok = $('#op-rot-tok').checked;
+      if ($('#op-rot-ak')) st.modal.rotAk = $('#op-rot-ak').checked;
     }
   });
 
@@ -3590,7 +3630,7 @@
     const k = parts[0], v = parts[1], v2 = parts[2];
     const modalActions = new Set([
       'sk-portmode', 'sk-submit', 'pl-portmode', 'pl-submit', 'tun-submit', 'tun-route-submit',
-      'acct-submit', 'wh-submit',
+      'acct-submit', 'wh-submit', 'op-create-submit', 'op-rotate-submit',
       'mm-portmode', 'mm-kind', 'mm-submit',
       'cas-mode', 'cas-submit', 'cas-back', 'cas-issue-cert', 'cas-copy-paste', 'cas-os', 'cas-pick-ip', 'cas-push-bin',
       'ls-scope', 'ls-submit', 'dl-submit',
@@ -4988,6 +5028,93 @@
         await withBusy(el, async () => {
           await apiFetch('/api/v1/proxy-accounts/policy', { method: 'PUT', json: { require_auth: v === '1' } });
           toast(v === '1' ? '已开启代理全局强制租户认证' : '已取消代理全局强制认证');
+          await refreshAll(false);
+        });
+      }
+      else if (k === 'open-op-create') {
+        openModal({ type: 'op_create', nameDraft: '', roleDraft: 'operator', withApiKey: false });
+      }
+      else if (k === 'op-create-submit') {
+        const nameEl = $('#op-name');
+        const name = (nameEl && nameEl.value.trim()) || '';
+        const role = ($('#op-role') && $('#op-role').value) || 'operator';
+        const withApiKey = !!($('#op-with-ak') && $('#op-with-ak').checked);
+        if (!name) { shakeEl(nameEl); toast('请填写操作员账号名称'); return; }
+        const mRef = st.modal;
+        mRef.busy = true;
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const res = await apiFetch('/api/v1/operators', {
+            method: 'POST',
+            json: { name, role, with_api_key: withApiKey }
+          });
+          toast('操作员已创建：' + res.name);
+          if (seq === modalReqSeq) {
+            const lines = ['operator: ' + res.name + ' (' + res.role + ')', 'login_token: ' + res.token_once];
+            if (res.api_key_once) lines.push('proxy_knock_api_key: ' + res.api_key_once);
+            openModal({
+              type: 'info',
+              title: '操作员已创建（凭据仅展示本次）',
+              text: '请立即复制并离线保存下方凭据；服务端仅保留 SHA-256 哈希，关闭窗口后无法再次查看明文。',
+              secretBlock: lines.join('\n'),
+              code: res.api_key_once
+                ? ('# 代理入口加白敲门示例（请替换 <API_KEY>）：\ncurl -X POST ' + window.location.origin + '/api/v1/allowlist/knock -H "Authorization: Bearer <API_KEY>"')
+                : ''
+            });
+          }
+          await refreshAll(false);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
+      }
+      else if (k === 'open-op-rotate') {
+        const item = ((st.operators && st.operators.items) || []).find((o) => o.name === v);
+        openModal({
+          type: 'op_rotate',
+          targetName: v,
+          isCurrent: !!(item && item.is_current),
+          hasApiKey: !!(item && item.has_api_key),
+          rotTok: true,
+          rotAk: false
+        });
+      }
+      else if (k === 'op-rotate-submit') {
+        const rotTok = !!($('#op-rot-tok') && $('#op-rot-tok').checked);
+        const rotAk = !!($('#op-rot-ak') && $('#op-rot-ak').checked);
+        if (!rotTok && !rotAk) { toast('请至少勾选一项要轮换的凭据'); return; }
+        const mRef = st.modal;
+        mRef.busy = true;
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const res = await apiFetch('/api/v1/operators/' + encodeURIComponent(mRef.targetName) + '/rotate', {
+            method: 'POST',
+            json: { rotate_token: rotTok, rotate_api_key: rotAk }
+          });
+          if (res.self_rotated && es) {
+            es.close();
+            es = null;
+          }
+          toast('令牌轮换成功：' + res.name);
+          if (seq === modalReqSeq) {
+            const lines = ['operator: ' + res.name];
+            if (res.token_once) lines.push('new_login_token: ' + res.token_once);
+            if (res.api_key_once) lines.push('new_proxy_knock_api_key: ' + res.api_key_once);
+            openModal({
+              type: 'info',
+              title: res.self_rotated ? '当前账号令牌已轮换（请立即保存）' : '令牌轮换成功（仅展示本次）',
+              text: res.self_rotated
+                ? '你的登录令牌已轮换，旧会话已失效。请立即复制保存上方新令牌，关闭此窗口后将跳转登录页使用新令牌重新登录。'
+                : (rotTok ? '旧登录令牌与所有已登录会话已立即失效，请将下方新凭据安全交付对应操作员。' : '新的代理敲门 API Key 已生效，原控制台登录会话未受影响。'),
+              secretBlock: lines.join('\n'),
+              onCloseRedirect: res.self_rotated ? '/login' : ''
+            });
+          }
+          if (!res.self_rotated) await refreshAll(false);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
+      }
+      else if (k === 'op-del') {
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/operators/' + encodeURIComponent(v), { method: 'DELETE' });
+          toast('已删除操作员并吊销其全部会话');
           await refreshAll(false);
         });
       }

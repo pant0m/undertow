@@ -1410,3 +1410,234 @@ async fn v4_file_staging_upload_download_https_and_operator_reload_revocation() 
     ctrl.shutdown();
     let _ = ctrl.wait_stopped(Duration::from_secs(5)).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
+    let dir = TestDir::new("v4-ops-crud");
+    let ops_path = dir.path.join("operators.toml");
+    let admin_tok = "admin-ops-crud-secret-0001";
+    let op_tok = "op-ops-crud-secret-0002";
+    let view_tok = "view-ops-crud-secret-0003";
+    write_ops_file(
+        &ops_path,
+        &format!(
+            "version = 1\n\
+             [[operators]]\nname = \"alice\"\nrole = \"admin\"\ntoken_sha256 = \"{}\"\n\
+             [[operators]]\nname = \"bob\"\nrole = \"operator\"\ntoken_sha256 = \"{}\"\n\
+             [[operators]]\nname = \"eve\"\nrole = \"viewer\"\ntoken_sha256 = \"{}\"\n",
+            OperatorRegistry::hash_token(admin_tok),
+            OperatorRegistry::hash_token(op_tok),
+            OperatorRegistry::hash_token(view_tok),
+        ),
+    );
+    let ops = OperatorRegistry::from_file(&ops_path).unwrap();
+
+    // Last-admin protection check at registry layer (even when called by a different acting actor).
+    assert!(
+        ops.delete_operator("alice", "external-actor").is_err(),
+        "last admin must never be deletable"
+    );
+
+    let mut scfg = ControllerConfig::new(
+        ControllerMode::Passive {
+            listen: "127.0.0.1:0".into(),
+        },
+        "v4-ops-sec",
+    );
+    scfg.identity_file = Some(dir.path.join("srv.id"));
+    let ctrl = Controller::start(scfg).await.unwrap();
+
+    let mut wopts = WebConsoleOptions::monitor("127.0.0.1:0".parse().unwrap(), None);
+    wopts.mode = WebConsoleMode::Manage;
+    wopts.operators = Some(ops);
+    let wh = spawn_web_console_v4(ctrl.clone(), wopts).await.unwrap();
+    let port = wh.local_addr.port();
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let (admin_sid, admin_csrf) = login_cookie_and_csrf(port, admin_tok).await;
+    let (op_sid, op_csrf) = login_cookie_and_csrf(port, op_tok).await;
+    let (view_sid, _) = login_cookie_and_csrf(port, view_tok).await;
+    let admin_ck = format!("ut_session={admin_sid}");
+    let op_ck = format!("ut_session={op_sid}");
+    let view_ck = format!("ut_session={view_sid}");
+
+    // 1) Non-admin sees summary_only and is forbidden (403) from creating/rotating/deleting.
+    let (st, _, ob) = http_req(port, "GET", "/api/v1/operators", &[("Cookie", &op_ck)], &[]).await;
+    assert_eq!(st, 200);
+    assert!(ob.contains("\"scope\":\"summary_only\"") && ob.contains("\"items\":[]"), "{ob}");
+    let (st, _, vb) = http_req(port, "GET", "/api/v1/operators", &[("Cookie", &view_ck)], &[]).await;
+    assert_eq!(st, 200);
+    assert!(vb.contains("\"scope\":\"summary_only\""), "{vb}");
+    let (st, _, _) = http_req(
+        port,
+        "POST",
+        "/api/v1/operators",
+        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        br#"{"name":"unauth","role":"viewer","with_api_key":false}"#,
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // 2) Admin lists full details.
+    let (st, _, ab) = http_req(port, "GET", "/api/v1/operators", &[("Cookie", &admin_ck)], &[]).await;
+    assert_eq!(st, 200);
+    let av: Value = serde_json::from_str(&ab).unwrap();
+    assert_eq!(av["scope"].as_str(), Some("full"));
+    assert_eq!(av["file_backed"].as_bool(), Some(true));
+    assert_eq!(av["items"].as_array().unwrap().len(), 3);
+
+    // 3) Admin creates `charlie` (operator + isolated API key): 201 + Cache-Control: no-store + 0600 kept!
+    let (st, hdrs, cb) = http_req(
+        port,
+        "POST",
+        "/api/v1/operators",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"name":"charlie","role":"operator","with_api_key":true}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "create operator failed: {cb}");
+    assert!(hdrs.to_ascii_lowercase().contains("cache-control: no-store"), "{hdrs}");
+    let cv: Value = serde_json::from_str(&cb).unwrap();
+    let ch_tok = cv["token_once"].as_str().unwrap().to_string();
+    let ch_ak = cv["api_key_once"].as_str().unwrap().to_string();
+    assert_ne!(ch_tok, ch_ak);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&ops_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "operators.toml must remain 0600 after atomic write");
+    }
+
+    // Calling admin AND unaffected bob remain authenticated!
+    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &admin_ck)], &[]).await;
+    assert_eq!(st, 200, "admin session must survive creating operator");
+    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &op_ck)], &[]).await;
+    assert_eq!(st, 200, "unaffected operator session must survive creating another operator");
+
+    // charlie logs in with token_once, knocks with api_key_once, and cannot knock with login token!
+    let (ch_sid, _) = login_cookie_and_csrf(port, &ch_tok).await;
+    let ch_ck = format!("ut_session={ch_sid}");
+    let (st, _, _) = http_req(
+        port,
+        "POST",
+        "/api/v1/allowlist/knock",
+        &[("Authorization", &format!("Bearer {ch_tok}"))],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 401, "login token must never be accepted for allowlist knock");
+    let (st, _, _) = http_req(
+        port,
+        "POST",
+        "/api/v1/allowlist/knock",
+        &[("Authorization", &format!("Bearer {ch_ak}"))],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200, "issued api_key_once must succeed for allowlist knock");
+
+    // 4) Rotate ONLY charlie's api_key -> charlie's console session survives, old key fails, new key works!
+    let (st, hdrs, r1b) = http_req(
+        port,
+        "POST",
+        "/api/v1/operators/charlie/rotate",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"rotate_token":false,"rotate_api_key":true}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "api_key rotate failed: {r1b}");
+    assert!(hdrs.to_ascii_lowercase().contains("cache-control: no-store"));
+    let r1v: Value = serde_json::from_str(&r1b).unwrap();
+    assert!(r1v["token_once"].is_null());
+    let ch_ak2 = r1v["api_key_once"].as_str().unwrap().to_string();
+    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &ch_ck)], &[]).await;
+    assert_eq!(st, 200, "rotating only api_key must not disrupt console session");
+    let (st, _, _) = http_req(
+        port,
+        "POST",
+        "/api/v1/allowlist/knock",
+        &[("Authorization", &format!("Bearer {ch_ak}"))],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 401, "old api_key must be rejected after rotation");
+    let (st, _, _) = http_req(
+        port,
+        "POST",
+        "/api/v1/allowlist/knock",
+        &[("Authorization", &format!("Bearer {ch_ak2}"))],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200, "new api_key must work immediately");
+
+    // 5) Rotate charlie's login token -> charlie's session immediately invalidated (401), admin stays logged in!
+    let (st, _, r2b) = http_req(
+        port,
+        "POST",
+        "/api/v1/operators/charlie/rotate",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"rotate_token":true,"rotate_api_key":false}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "login token rotate failed: {r2b}");
+    let r2v: Value = serde_json::from_str(&r2b).unwrap();
+    let ch_tok2 = r2v["token_once"].as_str().unwrap().to_string();
+    assert_eq!(r2v["self_rotated"].as_bool(), Some(false));
+    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &ch_ck)], &[]).await;
+    assert_eq!(st, 401, "rotated operator session must be immediately invalidated");
+    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &admin_ck)], &[]).await;
+    assert_eq!(st, 200, "calling admin must remain logged in");
+    let (ch_sid2, _) = login_cookie_and_csrf(port, &ch_tok2).await;
+    let ch_ck2 = format!("ut_session={ch_sid2}");
+
+    // 6) Self-deletion rejected (400).
+    let (st, _, _) = http_req(
+        port,
+        "DELETE",
+        "/api/v1/operators/alice",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 400, "self-deletion must be rejected");
+
+    // 7) Delete charlie -> charlie's active session immediately invalidated (401), admin stays logged in!
+    let (st, _, _) = http_req(
+        port,
+        "DELETE",
+        "/api/v1/operators/charlie",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf)],
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &ch_ck2)], &[]).await;
+    assert_eq!(st, 401, "deleted operator session must be immediately invalidated");
+    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &admin_ck)], &[]).await;
+    assert_eq!(st, 200);
+
+    // 8) Admin rotates own login token -> self_rotated=true, old session invalidated (401), new token logs in!
+    let (st, _, rsb) = http_req(
+        port,
+        "POST",
+        "/api/v1/operators/alice/rotate",
+        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        br#"{"rotate_token":true,"rotate_api_key":false}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "self rotate failed: {rsb}");
+    let rsv: Value = serde_json::from_str(&rsb).unwrap();
+    assert_eq!(rsv["self_rotated"].as_bool(), Some(true));
+    let new_admin_tok = rsv["token_once"].as_str().unwrap();
+    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &admin_ck)], &[]).await;
+    assert_eq!(st, 401, "self-rotated admin's old session must be immediately invalidated");
+    let (new_asid, _) = login_cookie_and_csrf(port, new_admin_tok).await;
+    let new_ack = format!("ut_session={new_asid}");
+    let (st, _, _) = http_req(port, "GET", "/api/v1/operators", &[("Cookie", &new_ack)], &[]).await;
+    assert_eq!(st, 200, "new admin token must authenticate immediately");
+
+    drop(wh);
+    ctrl.shutdown();
+    let _ = ctrl.wait_stopped(Duration::from_secs(5)).await;
+}
