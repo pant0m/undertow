@@ -940,9 +940,10 @@
             : '管理模式';
       const key = `${!!s.is_https}|${roleModeLabel}|${s.actor || ''}|${s.role || ''}`;
       if (key !== lastHeadRightKey) {
-        right.innerHTML = `<span class="tag hide-sm ${s.is_https ? 'ok' : ''}">${s.is_https ? 'HTTPS · 安全连接' : '本地环回 HTTP'}</span>
-          <span class="tag hide-sm ${isViewer ? '' : 'blue'}">${roleModeLabel}</span>
-          <span class="tag">${esc((s.actor || '—') + ' · ' + (s.role || ''))}</span>
+        const actorTxt = s.actor || '—';
+        const userChip = isViewer ? `${actorTxt} · 只读` : actorTxt;
+        const tip = `${roleModeLabel} · ${s.is_https ? 'HTTPS 安全连接' : '本地环回 HTTP'}`;
+        right.innerHTML = `<span class="head-user" title="${esc(tip)}">${esc(userChip)}</span>
           <button class="theme-btn" id="ut-theme-btn" data-act="toggle-theme" title="${esc(themeButtonLabel())}" aria-label="${esc(themeButtonLabel())}">${themeIconSvg(st.themePref)}</button>
           <button class="btn ghost sm" data-act="logout">退出</button>`;
         lastHeadRightKey = key;

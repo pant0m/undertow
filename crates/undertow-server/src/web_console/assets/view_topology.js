@@ -17,13 +17,12 @@ window.UTViews.topology = function (st, h) {
   const listenersCard = `<section class="card">
     <div class="card-head">
       <div class="row wrap">
-        <h2>控制端监听与接入</h2>
-        <span class="tag blue">监听 ${esc(listenersCount)} 个</span>
-        ${dialsCount ? `<span class="tag">主动外连 ${esc(dialsCount)} 条</span>` : ''}
+        <h2>监听与接入</h2>
+        <span class="xs">${esc(listenersCount)} 个监听${dialsCount ? ` · ${esc(dialsCount)} 条主动外连` : ''}</span>
       </div>
       ${canListeners ? `<div class="row wrap">
-        <button class="btn primary sm" data-act="open-add-listener">+ 新增监听端口</button>
-        <button class="btn sm" data-act="open-add-dial">+ 主动连入节点</button>
+        <button class="btn sm" data-act="open-add-listener">+ 新增监听</button>
+        <button class="btn sm" data-act="open-add-dial">+ 主动连入</button>
       </div>` : ''}
     </div>
     ${snap.listeners_load_error ? `<div class="card-body"><div class="notice red">${esc(snap.listeners_load_error)}</div></div>` : ''}
@@ -32,23 +31,23 @@ window.UTViews.topology = function (st, h) {
         <thead><tr><th>名称</th><th>监听或目标地址</th><th>传输协议</th><th>重启策略</th>${canListeners ? '<th>操作</th>' : ''}</tr></thead>
         <tbody>
           ${listeners.map((l) => `<tr>
-            <td><b>${esc(l.name)}</b> ${l.is_primary ? (l.name === '启动主监听' ? '<span class="tag">配置文件</span>' : '<span class="tag">启动主监听</span>') : '<span class="tag ok">动态监听</span>'}</td>
+            <td><b>${esc(l.name)}</b></td>
             <td class="mono">${esc(l.local_addr)}</td>
             <td><span class="tag blue">${esc(l.protocol.toUpperCase())}${l.tls_enable && l.protocol !== 'wss' && l.protocol !== 'grpcs' && l.protocol !== 'quic' ? ' + TLS' : ''}</span>${l.wire_profile ? ` <span class="tag ok">隐蔽 · ${esc(String(l.wire_profile.auth_kind || 'cookie').toUpperCase())}</span>${(l.wire_profile.padding && ((l.wire_profile.padding.buckets && l.wire_profile.padding.buckets.length) || l.wire_profile.padding.max_pad > 0)) ? ' <span class="tag">Padding</span>' : ''}` : ''}${l.ws_path ? ` <span class="xs mono">${esc(l.ws_path)}</span>` : ''}</td>
-            <td><span class="tag ${l.auto_restore ? 'ok' : ''}">${l.auto_restore ? '重启自动恢复' : '仅本次会话'}</span></td>
-            ${canListeners ? `<td>${l.is_primary ? '<span class="xs">随配置文件启停</span>' : `<button class="btn danger-outline sm ${st.armedAct === ('del-listener:' + l.id) ? 'armed' : ''}" data-act="del-listener:${esc(l.id)}" data-label="停止" data-armed-label="再按确认停止">${st.armedAct === ('del-listener:' + l.id) ? '再按确认停止' : '停止'}</button>`}</td>` : ''}
+            <td><span class="xs">${l.auto_restore ? '重启自动恢复' : '仅本次会话'}</span></td>
+            ${canListeners ? `<td>${l.is_primary ? '<span class="xs">主配置</span>' : `<button class="btn danger-outline sm ${st.armedAct === ('del-listener:' + l.id) ? 'armed' : ''}" data-act="del-listener:${esc(l.id)}" data-label="停止" data-armed-label="再按确认停止">${st.armedAct === ('del-listener:' + l.id) ? '再按确认停止' : '停止'}</button>`}</td>` : ''}
           </tr>`).join('')}
           ${dials.map((d) => `<tr>
-            <td><b>主动外连</b> <span class="tag warn">Dial</span></td>
+            <td><b>主动外连</b></td>
             <td class="mono">${esc(d.target_addr)}</td>
             <td><span class="tag blue">${esc(d.protocol.toUpperCase())}${d.tls_enable && d.protocol !== 'wss' && d.protocol !== 'grpcs' && d.protocol !== 'quic' ? ' + TLS' : ''}</span></td>
-            <td><span class="tag ${d.auto_restore ? 'ok' : ''}">${d.auto_restore ? '重启自动重连' : '仅本次会话'}</span></td>
+            <td><span class="xs">${d.auto_restore ? '重启自动重连' : '仅本次会话'}</span></td>
             ${canListeners ? `<td><button class="btn danger-outline sm ${st.armedAct === ('del-dial:' + d.id) ? 'armed' : ''}" data-act="del-dial:${esc(d.id)}" data-label="断开" data-armed-label="再按确认断开">${st.armedAct === ('del-dial:' + d.id) ? '再按确认断开' : '断开'}</button></td>` : ''}
           </tr>`).join('')}
           ${isViewerRedacted
-            ? `<tr><td colspan="${canListeners ? 5 : 4}" class="center-cell sub">当前账号仅展示汇总：已开 ${esc(listenersCount)} 个监听、${esc(dialsCount)} 条主动外连（具体地址仅操作员与管理员可见）。</td></tr>`
+            ? `<tr><td colspan="${canListeners ? 5 : 4}" class="center-cell sub">已开 ${esc(listenersCount)} 个监听、${esc(dialsCount)} 条主动外连（具体地址仅管理员可见）。</td></tr>`
             : (!listeners.length && !dials.length)
-              ? `<tr><td colspan="${canListeners ? 5 : 4}" class="center-cell sub">${canListeners ? '当前尚未开启节点监听端口。点击右上角「+ 新增监听端口」，免重启即可开启 raw / ws / wss / grpc / grpcs / quic / icmp 入口。' : '当前控制端处于待命模式，尚未开启节点监听端口。'}</td></tr>`
+              ? `<tr><td colspan="${canListeners ? 5 : 4}" class="center-cell sub">${canListeners ? '尚未开启节点监听端口，点击右上角「+ 新增监听」即可免重启开启。' : '当前控制端处于待命模式，尚未开启节点监听。'}</td></tr>`
               : ''}
         </tbody>
       </table>
@@ -79,17 +78,14 @@ window.UTViews.topology = function (st, h) {
   const bodyHtml = window.UTViews.topologyBody(st, h);
   const drawerHtml = st.drawerOpen ? window.UTViews.topologyDrawer(st, h) : '';
 
-  return `<div class="bar">
+  return `<div class="page-head">
     <div>
       <h1>网络拓扑</h1>
-      <div class="row wrap mt-xs">
-        <span class="sub">在线 <b>${nodes.length}</b> 台</span>
-        <span class="xs">· 根链路 ${(snap.roots ? snap.roots.length : 0)} 条 · 监听 ${esc(listenersCount)} 个</span>
-      </div>
+      <p class="sub mt-xs">在线 <b>${nodes.length}</b> 台 · 根链路 ${(snap.roots ? snap.roots.length : 0)} 条 · 监听 ${esc(listenersCount)} 个</p>
     </div>
     <div class="row wrap">
-      ${canEnroll ? `<button class="btn primary" data-act="open-onboard">+ 添加节点</button>` : ''}
       <button class="btn" data-act="refresh">刷新</button>
+      ${canEnroll ? `<button class="btn primary" data-act="open-onboard">+ 添加节点</button>` : ''}
     </div>
   </div>
   <div class="topo-split ${st.drawerOpen ? '' : 'no-drawer'}" id="ut-topo-split">
@@ -190,9 +186,9 @@ window.UTViews.topologyBody = function (st, h) {
           <span class="node-name">#${esc(n.numeric_id)} ${esc(n.hostname || n.id)}</span>
           <span class="dot on">在线</span>
         </div>
-        <div class="row wrap gap-sm">
-          <span class="tag ${n.auth_mode === 'v3_cert' ? 'ok' : 'warn'}">${n.auth_mode === 'v3_cert' ? 'V3 证书' : '兼容 PSK'}</span>
-          ${n.e2e_ready ? '<span class="tag blue">E2E</span>' : ''}
+        <div class="row wrap gap-xs">
+          <span class="tag ${n.auth_mode === 'v3_cert' ? 'ok' : 'warn'}">${n.auth_mode === 'v3_cert' ? 'V3 证书' : 'PSK'}</span>
+          ${!n.e2e_ready ? '<span class="tag warn">协商中</span>' : ''}
           ${rttTag(n.rtt_ms)}
         </div>
         <span class="xs">${esc(n.memo || (n.user ? (n.user + '@' + n.ip) : n.ip))}</span>
@@ -258,12 +254,12 @@ window.UTViews.topologyDrawer = function (st, h) {
           <dt>根指纹</dt><dd class="mono">${esc(h.shortFp(fleet.server_pubkey || ''))} <button class="inline-copy" data-copy="${esc(fleet.server_pubkey || '')}">复制</button></dd>
         </dl>
         ${canListeners ? `<div class="row mt-xs">
-          <button class="btn primary sm flex-1" data-act="open-add-listener">+ 新增监听端口</button>
-          <button class="btn sm flex-1" data-act="open-add-dial">+ 主动连入节点</button>
+          <button class="btn sm flex-1" data-act="open-add-listener">+ 新增监听</button>
+          <button class="btn sm flex-1" data-act="open-add-dial">+ 主动连入</button>
         </div>` : ''}
       </div>
       <div class="drawer-sec">
-        <p class="xs">${canManage ? '点击左侧任意在线节点，可原地改备注、开 SOCKS5 / HTTP 代理、建端口映射、级联下级或打开终端。' : '点击左侧任意在线节点可查看链路与身份详情。'}</p>
+        <p class="xs">${canManage ? '点击左侧任意在线节点以管理代理、端口映射或终端。' : '点击左侧在线节点查看链路详情。'}</p>
       </div>
     </aside>`;
   }
@@ -312,7 +308,7 @@ window.UTViews.topologyDrawer = function (st, h) {
     ${canManage ? `<div class="drawer-sec">
       <h3>常用操作</h3>
       <div class="quick-grid">
-        <button class="btn ${exSocks ? '' : 'primary'} ${canExec ? 'span-2' : ''}" data-act="quick-socks:${esc(sel.id)}">${exSocks ? '管理代理' : '开 SOCKS5 / HTTP 代理'}</button>
+        <button class="btn ${canExec ? 'span-2' : ''}" data-act="quick-socks:${esc(sel.id)}">${exSocks ? '管理代理' : '开启 SOCKS5 / HTTP 代理'}</button>
         <button class="btn" data-act="open-map-modal:${esc(sel.id)}">新建端口映射</button>
         <button class="btn" data-act="open-cascade:${esc(sel.id)}">级联下级节点</button>
         ${canExec ? `<button class="btn" data-act="open-term:${esc(sel.id)}:shell">Shell 终端</button>` : ''}

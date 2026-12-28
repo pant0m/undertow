@@ -12,8 +12,8 @@
       <div class="brand-row">
         <div class="brand-mark" aria-hidden="true">U</div>
         <div>
-          <h1>登录 Undertow 控制台</h1>
-          <p class="sub">本地安全会话 · 15 分钟无操作自动登出</p>
+          <h1>Undertow 控制台</h1>
+          <p class="sub">15 分钟无操作自动登出</p>
         </div>
       </div>
       <form method="post" action="/login" class="stack">
@@ -21,15 +21,15 @@
           <label for="token">登录令牌</label>
           <input id="token" class="input mono" type="password" name="token" placeholder="粘贴令牌后按回车登录" autocomplete="off" required autofocus>
         </div>
-        <button type="submit" class="btn primary full">登录控制台</button>
+        <button type="submit" class="btn primary full">登录</button>
       </form>
       <details class="details-box">
         <summary>如何获取登录令牌？</summary>
         <div class="details-body xs">
-          使用 <code>undertow-server init</code> 默认初始化后，在服务端终端查看 <code>undertow-data/admin.token</code>（如自定义了目录或账号，请按初始化输出路径查看）。未配置 <code>operators.toml</code> 时，共享 <code>web.token</code> 仅具只读权限。
+          运行 <code>undertow-server init</code> 后查看 <code>admin.token</code>；未配置 <code>operators.toml</code> 时，共享 <code>web.token</code> 仅具只读权限。
         </div>
       </details>
-      <p class="xs">安全保护：连续输错 5 次将触发临时限流，令牌不经过地址栏传输</p>
+      <p class="xs">连续输错 5 次触发临时限流，令牌绝不经 URL 传输。</p>
     </section>
   </main>
 </body>
