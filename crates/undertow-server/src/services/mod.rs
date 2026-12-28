@@ -17,6 +17,7 @@ pub mod proxy_acl;
 pub mod proxy_pool;
 pub mod session;
 pub mod socks;
+pub mod tun;
 
 /// Stops local controller listeners/bridges tied to `node_uuid` (called on node offline and cleanup).
 pub(crate) async fn cleanup_node_services(inner: &Arc<ControllerInner>, node_uuid: &str) {
@@ -50,6 +51,7 @@ pub(crate) async fn cleanup_all_services(inner: &Arc<ControllerInner>) {
         cleanup_node_services(inner, &u).await;
     }
     proxy_pool::stop_all_pools(inner).await;
+    tun::stop_all_tuns(inner).await;
 
     inner.socks.clear_all_relays_and_seqs();
     inner.backwards.clear_seqs();

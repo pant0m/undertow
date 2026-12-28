@@ -23,7 +23,7 @@ use crate::web_console::origin::apply_security_headers;
 use crate::web_console::state::SharedWebState;
 use crate::web_console::{
     api_allowlist, api_cascade, api_files, api_fleet, api_listeners, api_memo, api_pools,
-    api_read, api_revocations, api_terminal, api_tunnels, assets, auth, events, legacy,
+    api_read, api_revocations, api_terminal, api_tun, api_tunnels, assets, auth, events, legacy,
 };
 
 pub fn build_router(state: SharedWebState) -> Router {
@@ -145,6 +145,20 @@ pub fn build_router(state: SharedWebState) -> Router {
         .route(
             "/api/v1/proxy-pools/{id}",
             delete(api_pools::delete_stop_proxy_pool),
+        )
+        // P1 L3 TUN Virtual NIC & CIDR Transparent Routing
+        .route(
+            "/api/v1/tun",
+            get(api_tun::get_tuns).post(api_tun::post_create_tun),
+        )
+        .route("/api/v1/tun/{name}", delete(api_tun::delete_tun))
+        .route(
+            "/api/v1/tun/{name}/routes",
+            post(api_tun::post_add_tun_route),
+        )
+        .route(
+            "/api/v1/tun/{name}/routes/{route_id}",
+            delete(api_tun::delete_tun_route),
         )
         .route(
             "/api/v1/deliveries/{id}",

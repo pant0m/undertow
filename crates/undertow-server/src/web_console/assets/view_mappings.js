@@ -14,6 +14,7 @@ window.UTViews.mappings = function (st, h) {
   const canAcl = h.hasCap('proxy_acl_admin');
   const pools = (st.snapshot && st.snapshot.proxy_pools) || [];
   const poolsLoadErr = (st.snapshot && st.snapshot.proxy_pools_load_error) || null;
+  const tuns = (st.snapshot && st.snapshot.tun_interfaces) || [];
   const stratLabel = (s) => s === 'failover' ? '主备故障转移' : s === 'round_robin' ? '轮询分摊' : '最低延迟优先';
   const fmtRate = (bps) => !bps ? '不限速' : `${h.fmtBytes(bps)}/s`;
 
@@ -166,6 +167,49 @@ window.UTViews.mappings = function (st, h) {
         </tbody>
       </table>
     </div>` : `<div class="card-body"><p class="xs">将多个在线节点聚合为单一 SOCKS5 / HTTP 入口，支持按最低延迟、主备故障转移或轮询自动切换，并可按域名与 CIDR 分流与限速。</p></div>`}
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div class="row wrap">
+        <h2>TUN 虚拟网卡（L3 透明路由 · 节点免 root）</h2>
+        <span class="tag ${tuns.length ? 'blue' : ''}">${tuns.length} 张网卡</span>
+      </div>
+      ${canAcl ? `<button class="btn sm" data-act="open-tun-modal">+ 创建 TUN 网卡</button>` : ''}
+    </div>
+    ${tuns.length ? `<div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>虚拟网卡 / 地址</th><th>CIDR 子网路由表（最长前缀匹配）</th><th class="num">活跃 TCP / UDP</th><th class="num">收发流量</th><th>操作</th></tr></thead>
+        <tbody>
+          ${tuns.map((t) => {
+            const stopAct = 'stop-tun:' + t.name;
+            const armed = st.armedAct === stopAct;
+            const routesHtml = (t.routes || []).length
+              ? t.routes.map((r) => {
+                  const targetTxt = r.kind === 'pool'
+                    ? ('代理池 ' + r.pool_id)
+                    : (byId[r.node_uuid] ? ('#' + byId[r.node_uuid].numeric_id + ' ' + (byId[r.node_uuid].hostname || r.node_uuid)) : r.node_uuid);
+                  const delAct = `del-tun-route:${t.name}:${r.id}`;
+                  const delArmed = st.armedAct === delAct;
+                  return `<div class="row wrap gap-xs"><span class="tag blue mono">${esc(r.cidr)}</span><span class="xs">→ ${esc(targetTxt)}</span>${canAcl ? `<button class="btn link sm ${delArmed ? 'armed' : ''}" data-act="${esc(delAct)}" data-label="删除" data-armed-label="确认删除">${delArmed ? '确认删除' : '删除'}</button>` : ''}</div>`;
+                }).join('')
+              : '<span class="xs">尚未添加目标网段路由</span>';
+            return `<tr>
+              <td><b>${esc(t.name)}</b><div class="xs mono">${esc(t.cidr)} · MTU ${esc(t.mtu)}${t.virtual_only ? ' · 虚拟测试态' : ''}</div></td>
+              <td><div class="stack gap-xs">${routesHtml}</div></td>
+              <td class="num">${esc(t.active_tcp)} / ${esc(t.active_udp)}${t.acl_denied ? `<div class="xs">ACL 拦截 ${esc(t.acl_denied)}</div>` : ''}</td>
+              <td class="num">${esc(h.fmtBytes(t.rx_bytes))} / ${esc(h.fmtBytes(t.tx_bytes))}</td>
+              <td>
+                <div class="row gap-sm">
+                  ${canAcl ? `<button class="btn sm" data-act="open-tun-route-modal:${esc(t.name)}">+ 路由</button>` : ''}
+                  ${canAcl ? `<button class="btn danger-outline sm ${armed ? 'armed' : ''}" data-act="${esc(stopAct)}" data-label="销毁" data-armed-label="再按确认销毁">${armed ? '再按确认销毁' : '销毁'}</button>` : ''}
+                </div>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>` : `<div class="card-body"><p class="xs">在控制端创建虚拟 TUN 网卡并将目标内网 CIDR 路由至任意在线节点或代理池；控制端内置用户态 TCP/UDP 协议栈，节点端完全免 root 即可透明直连内网。</p></div>`}
   </section>
 
   <section class="card">

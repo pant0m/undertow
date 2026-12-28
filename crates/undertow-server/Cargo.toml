@@ -8,6 +8,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["tun"]
+tun = ["dep:smoltcp", "dep:tun-rs"]
+
 [dependencies]
 anyhow.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "query", "json", "multipart", "ws"] }
@@ -21,16 +25,18 @@ indicatif.workspace = true
 rustyline.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"], optional = true }
 tokio.workspace = true
 tokio-rustls.workspace = true
 toml.workspace = true
 tower = { version = "0.5", default-features = false, features = ["util"] }
+tun-rs = { version = "2.8", default-features = false, features = ["async_tokio", "address-management"], optional = true }
 zeroize.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 undertow-core.workspace = true
 undertow-protocol.workspace = true
-undertow-transport = { workspace = true, features = ["ws", "quic", "grpc", "icmp"] }
+undertow-transport = { workspace = true, features = ["ws", "quic", "grpc", "icmp", "dns"] }
 
 [dev-dependencies]
 hex.workspace = true

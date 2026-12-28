@@ -365,6 +365,17 @@ impl ProxyPoolRegistry {
         out.sort_by_key(|v| (v.created_at_ms, v.listen_addr.clone()));
         out
     }
+
+    /// Picks the best currently-online member node for `pool_id` using the pool's active strategy.
+    /// Used by L3 TUN CIDR routing when a subnet targets a multi-node proxy pool.
+    #[cfg(feature = "tun")]
+    pub fn select_online_node(&self, pool_id: &str, inner: &ControllerInner) -> Option<String> {
+        let rt = {
+            let st = self.state.lock().unwrap();
+            st.pools.get(pool_id).map(|m| m.runtime.clone())
+        }?;
+        rt.select_online_node(inner)
+    }
 }
 
 fn build_view(m: &ManagedPool, inner: &ControllerInner) -> ProxyPoolView {

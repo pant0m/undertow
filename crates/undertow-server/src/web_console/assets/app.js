@@ -399,6 +399,7 @@
       l: (s.listeners || []).map((l) => [l.id, l.local_addr, l.protocol]),
       d: (s.active_dials || []).map((d) => [d.id, d.target_addr, d.protocol]),
       p: (s.proxy_pools || []).map((p) => [p.id, p.listen_addr, p.strategy]),
+      tn: (s.tun_interfaces || []).map((t) => [t.name, t.cidr, (t.routes || []).map((r) => r.id)]),
       al: [!!a.enforced, (a.items || []).map((i) => [i.ip, i.owner])],
       c: caps
     });
@@ -1439,6 +1440,25 @@
         </details>
         <label class="row"><input id="pl-auto" type="checkbox" ${m.auto !== false ? 'checked' : ''}><span>控制端重启后自动恢复此代理池</span></label>`;
       foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="pl-submit" ${(liveCount === 0 || m.busy) ? 'disabled' : ''}>创建代理池</button>`;
+    } else if (m.type === 'create_tun') {
+      title = '创建 TUN 虚拟网卡（L3 透明路由）';
+      body = `<div class="notice">在控制端宿主创建虚拟 TUN 接口（需控制端拥有 root / CAP_NET_ADMIN 权限，远端节点无需 root）。创建后即可绑定目标内网 CIDR 路由。</div>
+        <div class="field"><label for="tn-name">虚拟网卡名称（留空自动分配，最多 15 字符）</label><input id="tn-name" class="input mono" value="${esc(m.nameDraft || '')}" placeholder="例如 ut0（macOS 请留空或填 utun8）"></div>
+        <div class="field"><label for="tn-cidr">本机虚拟网卡 IPv4/前缀</label><input id="tn-cidr" class="input mono" value="${esc(m.cidrDraft || '10.254.0.1/24')}" placeholder="10.254.0.1/24"></div>
+        <div class="field"><label for="tn-mtu">MTU（576–9000）</label><input id="tn-mtu" class="input mono" type="number" min="576" max="9000" value="${esc(m.mtuDraft || 1500)}"></div>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="tun-submit" ${m.busy ? 'disabled' : ''}>创建网卡</button>`;
+    } else if (m.type === 'tun_route') {
+      const pools = (st.snapshot && st.snapshot.proxy_pools) || [];
+      title = '添加 TUN 子网路由 · ' + esc(m.ifaceName || '');
+      body = `<div class="notice">匹配此 CIDR 的 L3 TCP / UDP 流量将经控制端用户态协议栈透明转入所选节点或代理池（安全限制：禁止 /0 全局劫持）。</div>
+        <div class="field"><label for="tr-cidr">目标内网 CIDR</label><input id="tr-cidr" class="input mono" value="${esc(m.cidrDraft || '')}" placeholder="例如 10.20.0.0/16 或 172.16.1.0/24"></div>
+        <div class="field"><label for="tr-target">转发出口（节点或代理池）</label>
+          <select id="tr-target" class="select">
+            ${(st.nodes || []).map((n) => `<option value="node:${esc(n.id)}">节点 #${esc(n.numeric_id)} ${esc(n.hostname || n.id)} (${esc(n.ip)})</option>`).join('')}
+            ${pools.map((p) => `<option value="pool:${esc(p.id)}">代理池 ${esc(p.name)} (${esc((p.online_members || []).length)}/${esc((p.members || []).length)} 在线)</option>`).join('')}
+          </select>
+        </div>`;
+      foot = `<button class="btn" data-act="close-modal">取消</button><button class="btn primary${busyCls}" data-act="tun-route-submit" ${((!(st.nodes || []).length && !pools.length) || m.busy) ? 'disabled' : ''}>添加路由</button>`;
     } else if (m.type === 'cascade') {
       const targetOk = isNodeOnline(m.nodeId);
       const ndLabel = nodeHumanLabel(m.nodeId);
@@ -3210,6 +3230,66 @@
         await withBusy(el, async () => {
           await apiFetch('/api/v1/proxy-pools/' + encodeURIComponent(v), { method: 'DELETE' });
           toast('已停止代理池');
+          await refreshAll(false);
+        });
+      }
+      else if (k === 'open-tun-modal') {
+        openModal({ type: 'create_tun', nameDraft: '', cidrDraft: '10.254.0.1/24', mtuDraft: 1500 });
+      }
+      else if (k === 'tun-submit') {
+        const mRef = st.modal;
+        mRef.busy = true;
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          const res = await apiFetch('/api/v1/tun', {
+            method: 'POST',
+            json: {
+              name: (($('#tn-name') && $('#tn-name').value) || '').trim(),
+              cidr: (($('#tn-cidr') && $('#tn-cidr').value) || '10.254.0.1/24').trim(),
+              mtu: Number(($('#tn-mtu') && $('#tn-mtu').value) || 1500)
+            }
+          });
+          toast('TUN 虚拟网卡已创建：' + (res.name || ''));
+          if (seq === modalReqSeq) closeModal();
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
+      }
+      else if (k === 'stop-tun') {
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/tun/' + encodeURIComponent(v), { method: 'DELETE' });
+          toast('已销毁 TUN 虚拟网卡');
+          await refreshAll(false);
+        });
+      }
+      else if (k === 'open-tun-route-modal') {
+        openModal({ type: 'tun_route', ifaceName: v, cidrDraft: '' });
+      }
+      else if (k === 'tun-route-submit') {
+        const cidr = (($('#tr-cidr') && $('#tr-cidr').value) || '').trim();
+        const rawTarget = ($('#tr-target') && $('#tr-target').value) || '';
+        if (!cidr) { shakeEl($('#tr-cidr')); toast('请填写目标内网 CIDR'); return; }
+        const body = rawTarget.startsWith('pool:')
+          ? { cidr, kind: 'pool', pool_id: rawTarget.slice(5) }
+          : { cidr, kind: 'node', node_uuid: rawTarget.slice(5) };
+        const mRef = st.modal;
+        mRef.busy = true;
+        await withBusy(el, async () => {
+          const seq = modalReqSeq;
+          await apiFetch('/api/v1/tun/' + encodeURIComponent(mRef.ifaceName) + '/routes', {
+            method: 'POST',
+            json: body
+          });
+          toast('已添加子网路由：' + cidr);
+          if (seq === modalReqSeq) closeModal();
+          await refreshAll(seq === modalReqSeq);
+        }, () => { mRef.busy = false; syncModalBusyUI(mRef); });
+      }
+      else if (k === 'del-tun-route') {
+        if (!checkArmed(act)) return;
+        await withBusy(el, async () => {
+          await apiFetch('/api/v1/tun/' + encodeURIComponent(v) + '/routes/' + encodeURIComponent(v2), { method: 'DELETE' });
+          toast('已删除子网路由');
           await refreshAll(false);
         });
       }

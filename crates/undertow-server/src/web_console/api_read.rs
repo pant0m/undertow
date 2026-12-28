@@ -52,21 +52,27 @@ pub async fn get_snapshot(
     let all_pools = st.controller.list_proxy_pools();
     let proxy_pools_count = all_pools.len();
     let proxy_pools_load_error = st.controller.proxy_pools_load_error();
+    let all_tuns = st.controller.list_tun_interfaces();
     let mut proxy_acl = st.controller.proxy_acl_view();
-    // P1-05: redact detailed listener targets, fleet.listen_addr & custom ACL/pool rule lists for read-only viewer/shared accounts.
+    // P1-05: redact detailed listener targets, fleet.listen_addr & custom ACL/pool/TUN route lists for read-only viewer/shared accounts.
     let is_viewer_only = p.is_shared || p.role == OperatorRole::Viewer;
-    let (listeners, active_dials, desired_cascades, proxy_pools) = if is_viewer_only {
-        fleet.listen_addr = None;
-        proxy_acl.allow_rules.clear();
-        proxy_acl.deny_rules.clear();
-        let mut redacted_pools = all_pools;
-        for pool in &mut redacted_pools {
-            pool.rules.clear();
-        }
-        (Vec::new(), Vec::new(), Vec::new(), redacted_pools)
-    } else {
-        (all_listeners, all_dials, all_desired_cascades, all_pools)
-    };
+    let (listeners, active_dials, desired_cascades, proxy_pools, tun_interfaces) =
+        if is_viewer_only {
+            fleet.listen_addr = None;
+            proxy_acl.allow_rules.clear();
+            proxy_acl.deny_rules.clear();
+            let mut redacted_pools = all_pools;
+            for pool in &mut redacted_pools {
+                pool.rules.clear();
+            }
+            let mut redacted_tuns = all_tuns;
+            for tun in &mut redacted_tuns {
+                tun.routes.clear();
+            }
+            (Vec::new(), Vec::new(), Vec::new(), redacted_pools, redacted_tuns)
+        } else {
+            (all_listeners, all_dials, all_desired_cascades, all_pools, all_tuns)
+        };
     let audit_health = st.controller.audit_health();
 
     Ok(Json(SnapshotView {
@@ -90,6 +96,7 @@ pub async fn get_snapshot(
         proxy_pools_count,
         proxy_pools_load_error,
         proxy_pools,
+        tun_interfaces,
         proxy_acl,
         fleet: fleet.clone(),
         audit_health,

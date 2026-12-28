@@ -8,7 +8,8 @@ use crate::services::listeners::{ActiveDialSpec, ActiveDialView, ListenerSpec, S
 use crate::services::proxy_acl::{ProxyAclPolicy, ProxyAclView};
 use crate::services::proxy_pool::{ProxyPoolSpec, ProxyPoolView};
 use crate::services::session::InteractiveSessionHandle;
-use crate::services::{backward, forward, listeners, proxy_pool, session, socks};
+use crate::services::tun::{TunInterfaceSpec, TunInterfaceView, TunRouteSpec, TunRouteView};
+use crate::services::{backward, forward, listeners, proxy_pool, session, socks, tun};
 
 use super::{load_ssh_certificate, Controller};
 
@@ -362,6 +363,41 @@ impl Controller {
 
     pub fn proxy_pools_load_error(&self) -> Option<String> {
         self.inner.proxy_pools.load_error()
+    }
+
+    pub async fn create_tun(&self, spec: TunInterfaceSpec) -> anyhow::Result<TunInterfaceView> {
+        tun::create_os_tun(&self.inner, spec).await
+    }
+
+    #[cfg(feature = "tun")]
+    pub async fn create_virtual_tun(
+        &self,
+        spec: TunInterfaceSpec,
+        bridge: tun::PacketBridge,
+    ) -> anyhow::Result<TunInterfaceView> {
+        tun::create_virtual_tun(&self.inner, spec, bridge).await
+    }
+
+    pub async fn delete_tun(&self, name: &str) -> anyhow::Result<bool> {
+        tun::delete_tun(&self.inner, name).await
+    }
+
+    pub fn list_tun_interfaces(&self) -> Vec<TunInterfaceView> {
+        self.inner.tun.list_views()
+    }
+
+    pub fn add_tun_route(&self, iface_name: &str, spec: TunRouteSpec) -> anyhow::Result<TunRouteView> {
+        let view = self.inner.tun.add_route(iface_name, spec)?;
+        self.inner.bump_epoch();
+        Ok(view)
+    }
+
+    pub fn remove_tun_route(&self, iface_name: &str, route_id: &str) -> anyhow::Result<bool> {
+        let removed = self.inner.tun.remove_route(iface_name, route_id)?;
+        if removed {
+            self.inner.bump_epoch();
+        }
+        Ok(removed)
     }
 
     pub fn update_proxy_acl(

@@ -30,7 +30,8 @@ struct SocksServiceEntry {
 
 struct UdpRelayEntry {
     tx: mpsc::Sender<Bytes>,
-    abort: tokio::task::AbortHandle,
+    abort: Option<tokio::task::AbortHandle>,
+    is_virtual: bool,
 }
 
 /// Cohesive owner of controller-side local SOCKS5 listeners, TCP seq ownership, and UDP relays.
@@ -109,7 +110,9 @@ impl SocksRegistry {
         self.seq_local_ip.lock().unwrap().remove(&seq);
         self.seq_peer_ip.lock().unwrap().remove(&seq);
         if let Some(udp) = self.udp_relays.lock().unwrap().remove(&seq) {
-            udp.abort.abort();
+            if let Some(abort) = udp.abort {
+                abort.abort();
+            }
         }
     }
 
@@ -136,8 +139,32 @@ impl SocksRegistry {
 
     fn install_udp_relay(&self, seq: u64, entry: UdpRelayEntry) {
         if let Some(old) = self.udp_relays.lock().unwrap().insert(seq, entry) {
-            old.abort.abort();
+            if let Some(abort) = old.abort {
+                abort.abort();
+            }
         }
+    }
+
+    /// Registers an in-memory UDP sink (used by controller-side TUN UDP NAT) so `UdpAssStart`
+    /// completes without binding a local OS UDP port.
+    #[cfg(feature = "tun")]
+    pub(crate) fn install_virtual_udp_sink(&self, seq: u64, tx: mpsc::Sender<Bytes>) {
+        self.install_udp_relay(
+            seq,
+            UdpRelayEntry {
+                tx,
+                abort: None,
+                is_virtual: true,
+            },
+        );
+    }
+
+    fn has_virtual_udp_sink(&self, seq: u64) -> bool {
+        self.udp_relays
+            .lock()
+            .unwrap()
+            .get(&seq)
+            .is_some_and(|e| e.is_virtual)
     }
 
     fn udp_sender(&self, seq: u64) -> Option<mpsc::Sender<Bytes>> {
@@ -157,7 +184,9 @@ impl SocksRegistry {
             .map(|(_, e)| e)
             .collect();
         for relay in relays {
-            relay.abort.abort();
+            if let Some(abort) = relay.abort {
+                abort.abort();
+            }
         }
         self.seq_owner.lock().unwrap().clear();
         self.seq_local_ip.lock().unwrap().clear();
@@ -461,6 +490,21 @@ async fn run_udp_ass_start(inner: &Arc<ControllerInner>, seq: u64) -> anyhow::Re
         return Ok(());
     };
 
+    if inner.socks.has_virtual_udp_sink(seq) {
+        inner
+            .send_to_node(
+                &node_uuid,
+                &Message::UdpAssRes {
+                    seq,
+                    ok: 1,
+                    addr: "127.0.0.1:1".to_string(),
+                },
+            )
+            .await
+            .context("failed to send virtual UDPASSRES to node")?;
+        return Ok(());
+    }
+
     let udp = match UdpSocket::bind(SocketAddr::new(local_ip, 0)).await {
         Ok(s) => s,
         Err(_) => {
@@ -557,7 +601,8 @@ async fn run_udp_ass_start(inner: &Arc<ControllerInner>, seq: u64) -> anyhow::Re
         seq,
         UdpRelayEntry {
             tx,
-            abort: task.abort_handle(),
+            abort: Some(task.abort_handle()),
+            is_virtual: false,
         },
     );
 

@@ -27,6 +27,7 @@ use crate::services::proxy_acl::ProxyAclRegistry;
 use crate::services::proxy_pool::ProxyPoolRegistry;
 use crate::services::session::SessionRegistry;
 use crate::services::socks::SocksRegistry;
+use crate::services::tun::TunRegistry;
 use crate::{heartbeat, link, services};
 
 pub mod fleet_api;
@@ -63,6 +64,7 @@ pub(crate) struct ControllerInner {
     pub(crate) allowlist: Arc<ProxyAllowlistRegistry>,
     pub(crate) proxy_acl: ProxyAclRegistry,
     pub(crate) proxy_pools: ProxyPoolRegistry,
+    pub(crate) tun: TunRegistry,
     pub(crate) listeners: ServerListenerRegistry,
     pub(crate) bootstrap_dl: Arc<BootstrapDownloadStore>,
     pub(crate) rtt: heartbeat::RttTracker,
@@ -496,6 +498,7 @@ impl Controller {
             allowlist,
             proxy_acl,
             proxy_pools,
+            tun: TunRegistry::default(),
             listeners,
             bootstrap_dl,
             rtt: heartbeat::RttTracker::default(),

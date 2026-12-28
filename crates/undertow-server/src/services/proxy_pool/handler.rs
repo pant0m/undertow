@@ -77,6 +77,19 @@ impl PoolRuntime {
         }
     }
 
+    #[cfg(feature = "tun")]
+    pub(super) fn select_online_node(&self, inner: &ControllerInner) -> Option<String> {
+        select_candidates(self.strategy, &self.members, &self.rr_counter, |uuid| {
+            if inner.route_and_sender(uuid).is_some() {
+                Some(inner.rtt.snapshot(uuid).0)
+            } else {
+                None
+            }
+        })
+        .into_iter()
+        .next()
+    }
+
     fn record_member_hit(&self, node_uuid: &str) {
         let mut g = self.per_member_hits.lock().unwrap();
         *g.entry(node_uuid.to_string()).or_insert(0) += 1;

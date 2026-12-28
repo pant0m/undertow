@@ -36,6 +36,11 @@ pub use services::proxy_pool::{
     PoolStrategy, ProxyPoolSpec, ProxyPoolView, RouteAction, RoutingRuleSpec,
 };
 pub use services::session::{InteractiveSessionHandle, SessionEvent, SessionKind};
+pub use services::tun::{
+    TunInterfaceSpec, TunInterfaceView, TunRouteSpec, TunRouteTarget, TunRouteView,
+};
+#[cfg(feature = "tun")]
+pub use services::tun::{build_ipv4_udp_packet, PacketBridge};
 
 pub use undertow_core::{FileProgress, ProgressCallback};
 
