@@ -31,7 +31,9 @@ impl OriginPolicy {
                 .strip_prefix("https://")
                 .ok_or_else(|| anyhow::anyhow!("--web-public-origin must start with https://"))?;
             if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
-                anyhow::bail!("--web-public-origin must be a bare origin like https://panel.example.com");
+                anyhow::bail!(
+                    "--web-public-origin must be a bare origin like https://panel.example.com"
+                );
             }
             let host_str = rest.to_string();
             norm_origin = Some(trimmed);

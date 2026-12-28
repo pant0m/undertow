@@ -484,9 +484,8 @@ async fn handshake_passive_conn(
     peer_addr: SocketAddr,
 ) -> Result<RootLink, TransportError> {
     timeout(ROOT_HANDSHAKE_TIMEOUT, async {
-        let (mut reader, tx, writer_task) = endpoint
-            .accept_conn(conn, CONTROLLER_UUID, None)
-            .await?;
+        let (mut reader, tx, writer_task) =
+            endpoint.accept_conn(conn, CONTROLLER_UUID, None).await?;
 
         if inner
             .security

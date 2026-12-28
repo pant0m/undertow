@@ -39,8 +39,12 @@ pub struct WebState {
 }
 
 impl WebState {
-    pub(super) fn new_sync_primitives() -> (tokio::sync::Mutex<()>, tokio::sync::watch::Sender<u64>) {
-        (tokio::sync::Mutex::new(()), tokio::sync::watch::channel(1).0)
+    pub(super) fn new_sync_primitives() -> (tokio::sync::Mutex<()>, tokio::sync::watch::Sender<u64>)
+    {
+        (
+            tokio::sync::Mutex::new(()),
+            tokio::sync::watch::channel(1).0,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -175,7 +179,9 @@ impl WebState {
                 };
                 if !reg.verify_session_actor(&rec.actor, rec.role, rec.auth_revision) {
                     self.sessions.destroy(&sid);
-                    return Err(ApiError::unauthorized("权限已变更或身份源不可用，请重新登录。"));
+                    return Err(ApiError::unauthorized(
+                        "权限已变更或身份源不可用，请重新登录。",
+                    ));
                 }
             }
             return Ok(Principal {
@@ -271,9 +277,7 @@ impl WebState {
                 .sessions
                 .lookup(&sid, true)
                 .ok_or_else(|| ApiError::unauthorized("会话已失效。"))?;
-            let provided_csrf = headers
-                .get("x-undertow-csrf")
-                .and_then(|v| v.to_str().ok());
+            let provided_csrf = headers.get("x-undertow-csrf").and_then(|v| v.to_str().ok());
             if !SessionStore::verify_csrf(&rec, provided_csrf) {
                 return Err(ApiError::forbidden(
                     "csrf_token_mismatch",
@@ -282,7 +286,8 @@ impl WebState {
             }
         }
         principal.require_manage(self.mode, min_role)?;
-        if !allow_standby && self.controller.ha_role() == crate::services::ha_sync::HaRole::Standby {
+        if !allow_standby && self.controller.ha_role() == crate::services::ha_sync::HaRole::Standby
+        {
             return Err(ApiError::conflict(
                 "ha_standby_readonly",
                 "当前控制端处于 HA 热备只读模式，禁止直接修改配置；请先在主控修改或将本机提升为主控。",

@@ -60,8 +60,12 @@ impl CompiledMatcher {
         if s.is_empty() || s.len() > 255 {
             return Err(format!("invalid routing rule matcher {raw:?}"));
         }
-        if s.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
-            return Err(format!("routing rule matcher contains whitespace/control chars: {raw:?}"));
+        if s.bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(format!(
+                "routing rule matcher contains whitespace/control chars: {raw:?}"
+            ));
         }
         if s == "*" {
             return Ok(Self::Any);
@@ -186,9 +190,13 @@ impl PoolRouter {
                 let trimmed = node_uuid.trim();
                 if trimmed.is_empty()
                     || trimmed.len() > 64
-                    || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                    || trimmed
+                        .bytes()
+                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
                 {
-                    return Err(format!("invalid target node_uuid in routing rule: {node_uuid:?}"));
+                    return Err(format!(
+                        "invalid target node_uuid in routing rule: {node_uuid:?}"
+                    ));
                 }
             }
             rules.push(CompiledRule {
@@ -286,7 +294,10 @@ where
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
         IpAddr::V4(v4) => IpAddr::V4(v4),
     }
 }

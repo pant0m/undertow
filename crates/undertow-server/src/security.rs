@@ -187,7 +187,10 @@ impl NodeSecurityRegistry {
     pub fn revoke_node(&self, node_uuid: &str) -> anyhow::Result<String> {
         let (label, durability, err_msg, _) = self.revoke_node_detailed(node_uuid, None, None);
         if durability == StoreDurability::Failed {
-            anyhow::bail!("{}", err_msg.unwrap_or_else(|| "revocation persistence failed".into()));
+            anyhow::bail!(
+                "{}",
+                err_msg.unwrap_or_else(|| "revocation persistence failed".into())
+            );
         }
         Ok(label)
     }

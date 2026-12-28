@@ -111,7 +111,13 @@ async fn server_init_and_zero_arg_default_autoload_work_end_to_end() {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "file {} must be 0600, got {:o}", p.display(), mode);
+            assert_eq!(
+                mode,
+                0o600,
+                "file {} must be 0600, got {:o}",
+                p.display(),
+                mode
+            );
         }
     }
 
@@ -122,7 +128,10 @@ async fn server_init_and_zero_arg_default_autoload_work_end_to_end() {
         .output()
         .await
         .unwrap();
-    assert!(!dup.status.success(), "second init without --force must fail");
+    assert!(
+        !dup.status.success(),
+        "second init without --force must fail"
+    );
 
     // Re-running with --force preserves server.id pubkey while refreshing server.toml.
     let orig_id = std::fs::read(data_dir.join("server.id")).unwrap();

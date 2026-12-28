@@ -151,7 +151,10 @@ async fn p2_ha_primary_standby_live_sync_antidowngrade_and_failover_promotion_e2
     };
     let standby = Controller::start(s_cfg).await.unwrap();
     let standby_data_addr = standby.local_addr().unwrap();
-    assert!(standby.fleet_summary().read_only, "Standby must start read-only");
+    assert!(
+        standby.fleet_summary().read_only,
+        "Standby must start read-only"
+    );
 
     // 3. Issue a V3 node cert on Primary, create a Proxy Account & a desired Proxy Pool on Primary!
     let node_id = IdentityKeyPair::generate().unwrap();
@@ -320,7 +323,8 @@ async fn p2_ha_primary_standby_live_sync_antidowngrade_and_failover_promotion_e2
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let standby_pool_addr = restored_pool_addr.expect("staged pool should restore on promoted Standby");
+    let standby_pool_addr =
+        restored_pool_addr.expect("staged pool should restore on promoted Standby");
     let echoed = socks5_auth_echo(
         standby_pool_addr,
         echo_addr,

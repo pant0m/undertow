@@ -197,8 +197,7 @@ pub fn env_default_bin_url() -> Option<String> {
 }
 
 pub fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0];
@@ -506,12 +505,24 @@ fn build_self_contained_bundle(
     let cfg_b64 = base64_encode(ctx.node_toml.as_bytes());
     let cred_b64 = base64_encode(ctx.cred_content.as_bytes());
 
-    let linux_common =
-        build_unix_setup(false, ctx.is_bundle, cred_file, &cfg_b64, &cred_b64, url_str);
+    let linux_common = build_unix_setup(
+        false,
+        ctx.is_bundle,
+        cred_file,
+        &cfg_b64,
+        &cred_b64,
+        url_str,
+    );
     let macos_common =
         build_unix_setup(true, ctx.is_bundle, cred_file, &cfg_b64, &cred_b64, url_str);
-    let windows_daemon =
-        build_windows_script(false, ctx.is_bundle, cred_file, &cfg_b64, &cred_b64, url_str);
+    let windows_daemon = build_windows_script(
+        false,
+        ctx.is_bundle,
+        cred_file,
+        &cfg_b64,
+        &cred_b64,
+        url_str,
+    );
     let windows_service =
         build_windows_script(true, ctx.is_bundle, cred_file, &cfg_b64, &cred_b64, url_str);
 
@@ -616,8 +627,15 @@ mod tests {
             ("uninstall_linux", &b.uninstall_linux),
             ("uninstall_macos", &b.uninstall_macos),
         ] {
-            assert_eq!(cmd.chars().filter(|&c| c == '\'').count(), 2, "{label}: {cmd}");
-            assert!(cmd.contains(".undertow-managed"), "{label} missing ownership marker");
+            assert_eq!(
+                cmd.chars().filter(|&c| c == '\'').count(),
+                2,
+                "{label}: {cmd}"
+            );
+            assert!(
+                cmd.contains(".undertow-managed"),
+                "{label} missing ownership marker"
+            );
             assert!(!cmd.contains('\n'), "{label} must be single-line");
         }
         assert!(b.linux_daemon.contains("umask 077"));
@@ -627,7 +645,9 @@ mod tests {
         assert!(!b.uninstall_linux.contains("rm -rf"));
         assert!(!b.uninstall_macos.contains("rm -rf"));
         assert!(!b.uninstall_windows.contains("-Recurse"));
-        assert!(!b.uninstall_windows.contains("SilentlyContinue'; Stop-ScheduledTask"));
+        assert!(!b
+            .uninstall_windows
+            .contains("SilentlyContinue'; Stop-ScheduledTask"));
         assert!(b.uninstall_windows.contains("-LiteralPath"));
         assert!(b.uninstall_windows.contains(".undertow-managed"));
         assert!(b.uninstall_windows.contains("ReparsePoint"));
@@ -657,14 +677,21 @@ mod tests {
         };
         let sh = format_unix_curl_oneliner(&target, &"a".repeat(64), "sh", &"b".repeat(64));
         assert_eq!(sh.chars().filter(|&c| c == '\'').count(), 2, "{sh}");
-        assert!(sh.contains("--resolve \"zj.qichacha.com:443:120.26.130.166\""), "{sh}");
+        assert!(
+            sh.contains("--resolve \"zj.qichacha.com:443:120.26.130.166\""),
+            "{sh}"
+        );
         assert!(sh.contains("EXIT INT TERM HUP"), "{sh}");
         assert!(sh.contains(&"b".repeat(64)), "{sh}");
 
         // HTTPS + IP + host_header uses curl.exe --resolve for exact TLS SNI on Windows!
         let ps = format_ps_oneliner(&target, &"a".repeat(64), "ps1", &"c".repeat(64));
         assert!(ps.starts_with("& {") && ps.ends_with('}'), "{ps}");
-        assert!(ps.contains("curl.exe") && ps.contains("--resolve 'zj.qichacha.com:443:120.26.130.166'"), "{ps}");
+        assert!(
+            ps.contains("curl.exe")
+                && ps.contains("--resolve 'zj.qichacha.com:443:120.26.130.166'"),
+            "{ps}"
+        );
         assert!(ps.contains(&"c".repeat(64)), "{ps}");
 
         // Direct HTTPS without host_header supports BOTH PowerShell 5.1 & PowerShell 7+
@@ -681,8 +708,18 @@ mod tests {
         assert!(ps_direct.contains("-bor 3072"), "{ps_direct}");
 
         // ws_path injection regression check (P0-1)
-        for bad in ["/$(id)", "/`id`", "/a';id;'", "/api?v=1", "/api#frag", "/a b"] {
-            assert!(validate_optional_ws_path(Some(bad)).is_err(), "must reject {bad:?}");
+        for bad in [
+            "/$(id)",
+            "/`id`",
+            "/a';id;'",
+            "/api?v=1",
+            "/api#frag",
+            "/a b",
+        ] {
+            assert!(
+                validate_optional_ws_path(Some(bad)).is_err(),
+                "must reject {bad:?}"
+            );
         }
     }
 }

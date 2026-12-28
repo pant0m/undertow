@@ -61,11 +61,7 @@ impl DnsListener {
 
         let (accept_tx, accept_rx) = mpsc::channel(64);
         let (stop_tx, mut stop_rx) = watch::channel(false);
-        let table = Arc::new(DnsSessionTable::new(
-            norm_zone,
-            accept_tx,
-            stop_rx.clone(),
-        ));
+        let table = Arc::new(DnsSessionTable::new(norm_zone, accept_tx, stop_rx.clone()));
         let table_bg = table.clone();
 
         let task = tokio::spawn(async move {
@@ -129,11 +125,7 @@ impl DnsListener {
             .to_string();
         let (accept_tx, accept_rx) = mpsc::channel(64);
         let (stop_tx, stop_rx) = watch::channel(false);
-        let table = Arc::new(DnsSessionTable::new(
-            norm_zone,
-            accept_tx,
-            stop_rx.clone(),
-        ));
+        let table = Arc::new(DnsSessionTable::new(norm_zone, accept_tx, stop_rx.clone()));
         let (local_addr, task) = bind_doh_server(
             spec,
             doh_path,

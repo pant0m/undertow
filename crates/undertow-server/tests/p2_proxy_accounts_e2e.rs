@@ -241,11 +241,25 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
         "note": "CI tenant"
     })
     .to_string();
-    let (c_op, _) = api_req(web.local_addr, "POST", "/api/v1/proxy-accounts", op_tok, Some(&create_alice)).await;
+    let (c_op, _) = api_req(
+        web.local_addr,
+        "POST",
+        "/api/v1/proxy-accounts",
+        op_tok,
+        Some(&create_alice),
+    )
+    .await;
     assert_eq!(c_op, 403);
 
     // 2. Admin creates alice (one-time password) and enforces require_auth
-    let (c_a, b_a) = api_req(web.local_addr, "POST", "/api/v1/proxy-accounts", adm_tok, Some(&create_alice)).await;
+    let (c_a, b_a) = api_req(
+        web.local_addr,
+        "POST",
+        "/api/v1/proxy-accounts",
+        adm_tok,
+        Some(&create_alice),
+    )
+    .await;
     assert_eq!(c_a, 201, "create alice failed: {b_a}");
     let ja: serde_json::Value = serde_json::from_str(&b_a).unwrap();
     let alice_id = ja["account"]["id"].as_str().unwrap().to_string();
@@ -263,8 +277,14 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
     assert_eq!(c_pol, 200);
 
     // Anonymous rejected with 407 on BOTH single-node HTTP proxy and multi-node Proxy Pool!
-    assert_eq!(http_connect_echo(socks_addr, echo_addr, None, b"hi").await, Err(407));
-    assert_eq!(http_connect_echo(pool_addr, echo_addr, None, b"hi").await, Err(407));
+    assert_eq!(
+        http_connect_echo(socks_addr, echo_addr, None, b"hi").await,
+        Err(407)
+    );
+    assert_eq!(
+        http_connect_echo(pool_addr, echo_addr, None, b"hi").await,
+        Err(407)
+    );
     // Wrong password -> 407
     assert_eq!(
         http_connect_echo(pool_addr, echo_addr, Some(("alice", "wrongpw")), b"hi").await,
@@ -272,20 +292,40 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
     );
 
     // 3. Valid tenant auth works on BOTH SOCKS5 (single-node) and HTTP CONNECT (pool)
-    let got_s5 = socks5_auth_echo(socks_addr, echo_addr, ("alice", &alice_pw), b"hello-socks5-tenant")
-        .await
-        .unwrap();
+    let got_s5 = socks5_auth_echo(
+        socks_addr,
+        echo_addr,
+        ("alice", &alice_pw),
+        b"hello-socks5-tenant",
+    )
+    .await
+    .unwrap();
     assert_eq!(got_s5, b"hello-socks5-tenant");
-    let got_pool = http_connect_echo(pool_addr, echo_addr, Some(("alice", &alice_pw)), b"hello-pool-tenant")
-        .await
-        .unwrap();
+    let got_pool = http_connect_echo(
+        pool_addr,
+        echo_addr,
+        Some(("alice", &alice_pw)),
+        b"hello-pool-tenant",
+    )
+    .await
+    .unwrap();
     assert_eq!(got_pool, b"hello-pool-tenant");
 
     // 4. Exhaust alice's 1024-byte quota mid-stream / across requests -> next connection gets 403!
     let chunk600 = vec![b'X'; 600];
     let _ = http_connect_echo(pool_addr, echo_addr, Some(("alice", &alice_pw)), &chunk600).await;
-    let denied_quota = http_connect_echo(pool_addr, echo_addr, Some(("alice", &alice_pw)), b"after-quota").await;
-    assert_eq!(denied_quota, Err(403), "expected 403 after quota exhaustion");
+    let denied_quota = http_connect_echo(
+        pool_addr,
+        echo_addr,
+        Some(("alice", &alice_pw)),
+        b"after-quota",
+    )
+    .await;
+    assert_eq!(
+        denied_quota,
+        Err(403),
+        "expected 403 after quota exhaustion"
+    );
 
     // Reset usage restores access immediately!
     let (c_rst, _) = api_req(
@@ -297,9 +337,14 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
     )
     .await;
     assert_eq!(c_rst, 200);
-    let after_rst = http_connect_echo(pool_addr, echo_addr, Some(("alice", &alice_pw)), b"restored")
-        .await
-        .unwrap();
+    let after_rst = http_connect_echo(
+        pool_addr,
+        echo_addr,
+        Some(("alice", &alice_pw)),
+        b"restored",
+    )
+    .await
+    .unwrap();
     assert_eq!(after_rst, b"restored");
 
     // 5. Expired account & out-of-scope CIDR account blocked (403)
@@ -314,10 +359,23 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
         "expires_at_ms": past_ms,
     })
     .to_string();
-    let (c_b, _) = api_req(web.local_addr, "POST", "/api/v1/proxy-accounts", adm_tok, Some(&create_bob)).await;
+    let (c_b, _) = api_req(
+        web.local_addr,
+        "POST",
+        "/api/v1/proxy-accounts",
+        adm_tok,
+        Some(&create_bob),
+    )
+    .await;
     assert_eq!(c_b, 201);
     assert_eq!(
-        http_connect_echo(pool_addr, echo_addr, Some(("bob_expired", "bobpassword123")), b"hi").await,
+        http_connect_echo(
+            pool_addr,
+            echo_addr,
+            Some(("bob_expired", "bobpassword123")),
+            b"hi"
+        )
+        .await,
         Err(403)
     );
 
@@ -327,14 +385,33 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
         "allowed_cidrs": ["10.99.0.0/16"],
     })
     .to_string();
-    let (c_c, _) = api_req(web.local_addr, "POST", "/api/v1/proxy-accounts", adm_tok, Some(&create_cidr)).await;
+    let (c_c, _) = api_req(
+        web.local_addr,
+        "POST",
+        "/api/v1/proxy-accounts",
+        adm_tok,
+        Some(&create_cidr),
+    )
+    .await;
     assert_eq!(c_c, 201);
     assert_eq!(
-        http_connect_echo(pool_addr, echo_addr, Some(("cidr_only", "cidrpassword123")), b"hi").await,
+        http_connect_echo(
+            pool_addr,
+            echo_addr,
+            Some(("cidr_only", "cidrpassword123")),
+            b"hi"
+        )
+        .await,
         Err(403)
     );
     assert_eq!(
-        socks5_auth_echo(socks_addr, echo_addr, ("cidr_only", "cidrpassword123"), b"hi").await,
+        socks5_auth_echo(
+            socks_addr,
+            echo_addr,
+            ("cidr_only", "cidrpassword123"),
+            b"hi"
+        )
+        .await,
         Err(0x02) // RFC 1928 REP=0x02 Connection not allowed by ruleset
     );
 
@@ -345,10 +422,23 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
         "allowed_nodes": [pool.id, "deadbeef00"],
     })
     .to_string();
-    let (c_sc, _) = api_req(web.local_addr, "POST", "/api/v1/proxy-accounts", adm_tok, Some(&create_scoped)).await;
+    let (c_sc, _) = api_req(
+        web.local_addr,
+        "POST",
+        "/api/v1/proxy-accounts",
+        adm_tok,
+        Some(&create_scoped),
+    )
+    .await;
     assert_eq!(c_sc, 201);
     assert_eq!(
-        http_connect_echo(pool_addr, echo_addr, Some(("pool_node_scoped", "scopedpassword123")), b"hi").await,
+        http_connect_echo(
+            pool_addr,
+            echo_addr,
+            Some(("pool_node_scoped", "scopedpassword123")),
+            b"hi"
+        )
+        .await,
         Err(403),
         "explicit node allowlist must restrict pool egress even when pool_id is listed"
     );
@@ -375,7 +465,13 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
     let direct_pool_addr: SocketAddr = direct_pool.listen_addr.parse().unwrap();
     // alice has allowed_nodes=[n1_uuid, pool.id] -> must be denied on direct_pool (not in explicit pool list)!
     assert_eq!(
-        http_connect_echo(direct_pool_addr, echo_addr, Some(("alice", &alice_pw)), b"hi").await,
+        http_connect_echo(
+            direct_pool_addr,
+            echo_addr,
+            Some(("alice", &alice_pw)),
+            b"hi"
+        )
+        .await,
         Err(403),
         "explicit pool allowlist must deny entry into another pool sharing a member"
     );
@@ -386,7 +482,14 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
         "allowed_nodes": [n1_uuid],
     })
     .to_string();
-    let (c_no, _) = api_req(web.local_addr, "POST", "/api/v1/proxy-accounts", adm_tok, Some(&create_node_only)).await;
+    let (c_no, _) = api_req(
+        web.local_addr,
+        "POST",
+        "/api/v1/proxy-accounts",
+        adm_tok,
+        Some(&create_node_only),
+    )
+    .await;
     assert_eq!(c_no, 201);
     assert_eq!(
         http_connect_echo(

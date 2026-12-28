@@ -797,11 +797,20 @@ impl Message {
                     }
                     let is_safe_ident = |s: &str| {
                         s.len() <= 32
-                            && s.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                            && s.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+                            })
                     };
-                    let os_clean = if is_safe_ident(&os) { os } else { String::new() };
-                    let arch_clean = if is_safe_ident(&arch) { arch } else { String::new() };
+                    let os_clean = if is_safe_ident(&os) {
+                        os
+                    } else {
+                        String::new()
+                    };
+                    let arch_clean = if is_safe_ident(&arch) {
+                        arch
+                    } else {
+                        String::new()
+                    };
                     (os_clean, arch_clean, ips)
                 };
                 Self::MyInfo {

@@ -439,14 +439,21 @@ pub(crate) async fn send_connect_to_node(
     node_uuid: &str,
     addr: &str,
 ) -> Result<String> {
-    let (normal, _) =
-        parse_listen_addr(addr).map_err(|_| anyhow::anyhow!("invalid target node address {addr}"))?;
+    let (normal, _) = parse_listen_addr(addr)
+        .map_err(|_| anyhow::anyhow!("invalid target node address {addr}"))?;
     let ticket = inner.acks.register(AckKind::Connect, node_uuid);
     if let Err(e) = inner
-        .send_to_node(node_uuid, &Message::ConnectStart { addr: normal.clone() })
+        .send_to_node(
+            node_uuid,
+            &Message::ConnectStart {
+                addr: normal.clone(),
+            },
+        )
         .await
     {
-        inner.acks.cancel_ticket(AckKind::Connect, node_uuid, ticket);
+        inner
+            .acks
+            .cancel_ticket(AckKind::Connect, node_uuid, ticket);
         return Err(e);
     }
     let ok = inner
@@ -517,11 +524,9 @@ pub(crate) fn maybe_restore_for_node(inner: Arc<ControllerInner>, node_uuid: Str
                         .await
                         .map(|_| ())
                 }
-                DesiredCascadeKind::Connect => {
-                    send_connect_to_node(&inner, &node_uuid, &rule.addr)
-                        .await
-                        .map(|_| ())
-                }
+                DesiredCascadeKind::Connect => send_connect_to_node(&inner, &node_uuid, &rule.addr)
+                    .await
+                    .map(|_| ()),
             };
 
             match res {

@@ -103,8 +103,10 @@ async fn udp_dns_full_undertow_handshake_transfer_and_instant_teardown() {
             .accept_conn(conn, CONTROLLER_UUID, None)
             .await
             .unwrap();
-        let InboundFrame::Local { header: hdr, message: msg } =
-            rd.read_frame().await.unwrap()
+        let InboundFrame::Local {
+            header: hdr,
+            message: msg,
+        } = rd.read_frame().await.unwrap()
         else {
             panic!("expected InboundFrame::Local");
         };

@@ -181,7 +181,17 @@ pub fn load_node_config_file(path: &Path) -> anyhow::Result<NodeFileConfig> {
         for mode in [&net.up, &net.down].into_iter().flatten() {
             if !matches!(
                 mode.to_ascii_lowercase().as_str(),
-                "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic" | "icmp" | "dns" | "doh" | "http" | "https"
+                "raw"
+                    | "ws"
+                    | "wss"
+                    | "grpc"
+                    | "grpcs"
+                    | "quic"
+                    | "icmp"
+                    | "dns"
+                    | "doh"
+                    | "http"
+                    | "https"
             ) {
                 bail!("unsupported up/down mode {mode:?} in node --config");
             }

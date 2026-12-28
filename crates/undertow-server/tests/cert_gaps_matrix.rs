@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    backward_free_port_bounded, collect_session_until, connect_node_retry, decode_socks_udp_datagram,
-    encode_socks_udp_datagram, expect_session_exit, socks5_tcp_connect, socks5_udp_associate,
-    start_tcp_echo_server, start_udp_echo_server, wait_file_hash, TestDir, TestSshServer, SocksTarget,
+    backward_free_port_bounded, collect_session_until, connect_node_retry,
+    decode_socks_udp_datagram, encode_socks_udp_datagram, expect_session_exit, socks5_tcp_connect,
+    socks5_udp_associate, start_tcp_echo_server, start_udp_echo_server, wait_file_hash,
+    SocksTarget, TestDir, TestSshServer,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -113,11 +114,23 @@ async fn wait_node_full(ctrl: &Controller, uuid: &str) {
     .unwrap_or_else(|_| panic!("node {uuid} not online"));
 }
 
-async fn exercise_cert_services(ctrl: &Controller, root_uuid: &str, leaf_uuid: &str, dir: &TestDir) {
+async fn exercise_cert_services(
+    ctrl: &Controller,
+    root_uuid: &str,
+    leaf_uuid: &str,
+    dir: &TestDir,
+) {
     // SSH password session to real russh server through multi-hop cert link.
     let ssh_srv = TestSshServer::start("liveu", "livep", "livek").await;
     let ssh_h = ctrl
-        .ssh_start(leaf_uuid, 0, &ssh_srv.addr.to_string(), "liveu", "livep", None)
+        .ssh_start(
+            leaf_uuid,
+            0,
+            &ssh_srv.addr.to_string(),
+            "liveu",
+            "livep",
+            None,
+        )
         .await
         .expect("ssh session in cert mode");
     ssh_h.send_line("echo CERT_SSH_7788").await.unwrap();
@@ -125,7 +138,9 @@ async fn exercise_cert_services(ctrl: &Controller, root_uuid: &str, leaf_uuid: &
         .await
         .expect("ssh marker");
     ssh_h.send_line("exit").await.unwrap();
-    expect_session_exit(&ssh_h, Duration::from_secs(15)).await.unwrap();
+    expect_session_exit(&ssh_h, Duration::from_secs(15))
+        .await
+        .unwrap();
     ssh_h.close().await;
 
     // SOCKS5 user/pass TCP + UDP ASSOCIATE.
@@ -210,13 +225,29 @@ async fn exercise_cert_services(ctrl: &Controller, root_uuid: &str, leaf_uuid: &
     let zero_local = dir.path.join(format!("zero_src_{}.bin", &leaf_uuid[..4]));
     std::fs::write(&zero_local, b"").unwrap();
     let zero_remote = dir.path.join(format!("zero_dst_{}.bin", &leaf_uuid[..4]));
-    timeout(Duration::from_secs(20), ctrl.upload(leaf_uuid, zero_local.to_str().unwrap(), zero_remote.to_str().unwrap()))
-        .await
-        .expect("0-byte upload timeout")
-        .expect("0-byte upload");
-    wait_file_hash(&zero_remote, &common::sha256_hex_bytes(b""), Duration::from_secs(10)).await;
+    timeout(
+        Duration::from_secs(20),
+        ctrl.upload(
+            leaf_uuid,
+            zero_local.to_str().unwrap(),
+            zero_remote.to_str().unwrap(),
+        ),
+    )
+    .await
+    .expect("0-byte upload timeout")
+    .expect("0-byte upload");
+    wait_file_hash(
+        &zero_remote,
+        &common::sha256_hex_bytes(b""),
+        Duration::from_secs(10),
+    )
+    .await;
     assert!(ctrl
-        .download(leaf_uuid, "/nonexistent_cert_missing_file.bin", dir.path.join("no.bin").to_str().unwrap())
+        .download(
+            leaf_uuid,
+            "/nonexistent_cert_missing_file.bin",
+            dir.path.join("no.bin").to_str().unwrap()
+        )
         .await
         .is_err());
 
@@ -424,14 +455,19 @@ async fn cert_reuse_port_sniffing_and_http_fallback() {
     // Controller active link to cert node uses cert (controller prefer_legacy_psk default false in library config).
     // Because node upstream also has local_cert, cert handshake happens directly via UT3C peek.
     let node = spawn_node(node_cfg).await.unwrap();
-    timeout(Duration::from_secs(15), ctrl.wait_until_ready(Duration::from_secs(15)))
-        .await
-        .expect("outer wait")
-        .expect("controller connected to cert reuse node");
+    timeout(
+        Duration::from_secs(15),
+        ctrl.wait_until_ready(Duration::from_secs(15)),
+    )
+    .await
+    .expect("outer wait")
+    .expect("controller connected to cert reuse node");
     assert_eq!(node.uuid(), nb.uuid());
 
     // Non-protocol client -> fallback to loopback backend banner!
-    let mut probe = TcpStream::connect(format!("127.0.0.1:{shared_port}")).await.unwrap();
+    let mut probe = TcpStream::connect(format!("127.0.0.1:{shared_port}"))
+        .await
+        .unwrap();
     probe.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
     let mut buf = [0u8; 256];
     let n = timeout(Duration::from_secs(6), probe.read(&mut buf))
@@ -451,36 +487,71 @@ async fn cert_reuse_port_sniffing_and_http_fallback() {
 async fn run_enroll_case(wire: WireMode, tls: bool, label: &str) {
     let root = IdentityKeyPair::generate().unwrap();
     let root_pub = root.public_key_bytes();
-    let token = EnrollTokenV1::issue(&root, 77, vec!["relay".into()], 600, undertow_protocol::fleet::now_unix_secs()).unwrap();
+    let token = EnrollTokenV1::issue(
+        &root,
+        77,
+        vec!["relay".into()],
+        600,
+        undertow_protocol::fleet::now_unix_secs(),
+    )
+    .unwrap();
 
     // In-memory one-time used set + FleetRegistry-like issuance map.
     let used = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-    let bundles = Arc::new(std::sync::RwLock::new(std::collections::HashMap::<String, NodeIdentityBundle>::new()));
+    let bundles = Arc::new(std::sync::RwLock::new(std::collections::HashMap::<
+        String,
+        NodeIdentityBundle,
+    >::new()));
     let serial = Arc::new(std::sync::Mutex::new(10u64));
-    let (used_c, reg_c, serial_c, root_c) = (used.clone(), bundles.clone(), serial.clone(), root.clone());
-    let handler = Arc::new(move |req: &undertow_protocol::fleet::EnrollRequest| -> Result<NodeIdentityBundle, String> {
-        req.token.verify(&[root_c.public_key_bytes()], undertow_protocol::fleet::now_unix_secs()).map_err(|e| e.to_string())?;
-        if !used_c.lock().unwrap().insert(req.token.serial) {
-            return Err("token already used".into());
-        }
-        let mut s = serial_c.lock().unwrap();
-        *s += 1;
-        let uuid = format!("{:010x}", *s);
-        let cert = undertow_protocol::fleet::NodeCertV1::issue(
-            &root_c, *s, &uuid, req.node_pub, req.token.scopes.clone(), 3600, undertow_protocol::fleet::now_unix_secs(),
-        ).map_err(|e| e.to_string())?;
-        let mut ek = [0u8; 32];
-        undertow_transport::fill_random(&mut ek).map_err(|e| e.to_string())?;
-        let b = NodeIdentityBundle { cert, envelope_key: ek };
-        reg_c.write().unwrap().insert(uuid, b.clone());
-        Ok(b)
-    });
+    let (used_c, reg_c, serial_c, root_c) =
+        (used.clone(), bundles.clone(), serial.clone(), root.clone());
+    let handler = Arc::new(
+        move |req: &undertow_protocol::fleet::EnrollRequest| -> Result<NodeIdentityBundle, String> {
+            req.token
+                .verify(
+                    &[root_c.public_key_bytes()],
+                    undertow_protocol::fleet::now_unix_secs(),
+                )
+                .map_err(|e| e.to_string())?;
+            if !used_c.lock().unwrap().insert(req.token.serial) {
+                return Err("token already used".into());
+            }
+            let mut s = serial_c.lock().unwrap();
+            *s += 1;
+            let uuid = format!("{:010x}", *s);
+            let cert = undertow_protocol::fleet::NodeCertV1::issue(
+                &root_c,
+                *s,
+                &uuid,
+                req.node_pub,
+                req.token.scopes.clone(),
+                3600,
+                undertow_protocol::fleet::now_unix_secs(),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut ek = [0u8; 32];
+            undertow_transport::fill_random(&mut ek).map_err(|e| e.to_string())?;
+            let b = NodeIdentityBundle {
+                cert,
+                envelope_key: ek,
+            };
+            reg_c.write().unwrap().insert(uuid, b.clone());
+            Ok(b)
+        },
+    );
 
     let mut srv_ep = cert_ep(wire, tls, "enroll-ws-secret");
     let srv_cert_id = IdentityKeyPair::generate().unwrap();
     let srv_cert = undertow_protocol::fleet::NodeCertV1::issue(
-        &root, 5, "controller", root.public_key_bytes(), vec!["controller".into()], 3600, undertow_protocol::fleet::now_unix_secs(),
-    ).unwrap();
+        &root,
+        5,
+        "controller",
+        root.public_key_bytes(),
+        vec!["controller".into()],
+        3600,
+        undertow_protocol::fleet::now_unix_secs(),
+    )
+    .unwrap();
     srv_ep.handshake_auth.local_identity = Some(root.clone());
     srv_ep.handshake_auth.local_cert = Some(srv_cert);
     srv_ep.handshake_auth.trust_roots = vec![root_pub];
@@ -496,7 +567,9 @@ async fn run_enroll_case(wire: WireMode, tls: bool, label: &str) {
             };
             let ep = srv_ep.clone();
             tokio::spawn(async move {
-                let _ = ep.accept_conn(conn, undertow_protocol::CONTROLLER_UUID, None).await;
+                let _ = ep
+                    .accept_conn(conn, undertow_protocol::CONTROLLER_UUID, None)
+                    .await;
             });
         }
     });
@@ -516,7 +589,13 @@ async fn run_enroll_case(wire: WireMode, tls: bool, label: &str) {
     assert!(bundles.read().unwrap().contains_key(b.uuid()));
 
     // Replay token must fail even over QUIC / WSS.
-    assert!(cli_ep.connect_enroll(&addr, &node_id, &token).await.is_err(), "{label} replay must fail");
+    assert!(
+        cli_ep
+            .connect_enroll(&addr, &node_id, &token)
+            .await
+            .is_err(),
+        "{label} replay must fail"
+    );
 }
 
 #[tokio::test]
@@ -538,10 +617,13 @@ async fn online_enrollment_over_grpc_and_grpcs_works_and_burns_token() {
 #[tokio::test]
 async fn webpki_live_public_ca_verification_positive_and_hostname_negative() {
     // 1) Positive: connect to real example.com:443, verify chain against OS WebPKI roots + hostname.
-    let tcp = timeout(Duration::from_secs(8), TcpStream::connect("example.com:443"))
-        .await
-        .expect("connect timeout")
-        .expect("tcp connect example.com:443");
+    let tcp = timeout(
+        Duration::from_secs(8),
+        TcpStream::connect("example.com:443"),
+    )
+    .await
+    .expect("connect timeout")
+    .expect("tcp connect example.com:443");
     let cfg = build_client_tls_config_webpki(&[b"http/1.1"]).expect("native roots loaded");
     let mut tls = wrap_tls_client_strict(tcp, cfg, "example.com")
         .await
@@ -550,10 +632,20 @@ async fn webpki_live_public_ca_verification_positive_and_hostname_negative() {
         .await
         .unwrap();
     let mut head = vec![0u8; 64];
-    let n = timeout(Duration::from_secs(8), tls.read(&mut head)).await.unwrap().unwrap();
+    let n = timeout(Duration::from_secs(8), tls.read(&mut head))
+        .await
+        .unwrap()
+        .unwrap();
     let resp = String::from_utf8_lossy(&head[..n]);
-    assert!(resp.starts_with("HTTP/"), "expected HTTPS response, got {resp}");
-    assert!(resp.contains(" 200 ") || resp.starts_with("HTTP/1.1 2") || resp.starts_with("HTTP/1.0 2"), "status line: {}", resp.lines().next().unwrap_or(""));
+    assert!(
+        resp.starts_with("HTTP/"),
+        "expected HTTPS response, got {resp}"
+    );
+    assert!(
+        resp.contains(" 200 ") || resp.starts_with("HTTP/1.1 2") || resp.starts_with("HTTP/1.0 2"),
+        "status line: {}",
+        resp.lines().next().unwrap_or("")
+    );
 
     // 2) Negative hostname check: connect to example.com's resolved IP but verify against literal IP SNI
     // (IP SAN mismatch since cert is issued for DNS example.com, not raw edge IP).
@@ -571,7 +663,10 @@ async fn webpki_live_public_ca_verification_positive_and_hostname_negative() {
     )
     .await
     .expect("handshake should finish promptly");
-    assert!(res2.is_err(), "WebPKI must reject certificate when SNI/IP does not match cert SAN ({ip_str})");
+    assert!(
+        res2.is_err(),
+        "WebPKI must reject certificate when SNI/IP does not match cert SAN ({ip_str})"
+    );
 }
 
 #[tokio::test]
@@ -579,7 +674,9 @@ async fn web_console_static_assets_served_with_strict_csp() {
     use undertow_server::web_console::{spawn_web_console, WebConsoleConfig};
     let dir = TestDir::new("web-assets");
     let mut scfg = ControllerConfig::new(
-        ControllerMode::Passive { listen: "127.0.0.1:0".into() },
+        ControllerMode::Passive {
+            listen: "127.0.0.1:0".into(),
+        },
         "s",
     );
     scfg.identity_file = Some(dir.path.join("r.id"));
@@ -595,15 +692,26 @@ async fn web_console_static_assets_served_with_strict_csp() {
     .await
     .unwrap();
     let port = h.local_addr.port();
-    for (path, expected_ct) in [("/app.js", "application/javascript"), ("/style.css", "text/css")] {
+    for (path, expected_ct) in [
+        ("/app.js", "application/javascript"),
+        ("/style.css", "text/css"),
+    ] {
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).await.unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
         let mut out = Vec::new();
-        timeout(Duration::from_secs(3), s.read_to_end(&mut out)).await.unwrap().unwrap();
+        timeout(Duration::from_secs(3), s.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
         let txt = String::from_utf8_lossy(&out);
         assert!(txt.starts_with("HTTP/1.1 200"), "{path}: {txt}");
         assert!(txt.contains(expected_ct), "{path} content-type: {txt}");
-        assert!(txt.contains("script-src 'self'"), "{path} strict CSP present");
+        assert!(
+            txt.contains("script-src 'self'"),
+            "{path} strict CSP present"
+        );
     }
     drop(h);
     ctrl.shutdown();

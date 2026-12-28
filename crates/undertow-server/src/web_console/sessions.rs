@@ -87,8 +87,10 @@ impl SessionStore {
         };
         let sid_hash = sha256_bytes(sid.as_bytes());
         let mut g = self.inner.lock().unwrap();
-        g.by_sid_hash
-            .retain(|_, v| now.duration_since(v.created_at) < ABS_TIMEOUT && now.duration_since(v.last_active) < IDLE_TIMEOUT);
+        g.by_sid_hash.retain(|_, v| {
+            now.duration_since(v.created_at) < ABS_TIMEOUT
+                && now.duration_since(v.last_active) < IDLE_TIMEOUT
+        });
         if g.by_sid_hash.len() >= MAX_SESSIONS {
             if let Some(oldest) = g
                 .by_sid_hash
@@ -129,7 +131,12 @@ impl SessionStore {
 
     pub fn destroy(&self, raw_sid: &str) -> bool {
         let sid_hash = sha256_bytes(raw_sid.as_bytes());
-        self.inner.lock().unwrap().by_sid_hash.remove(&sid_hash).is_some()
+        self.inner
+            .lock()
+            .unwrap()
+            .by_sid_hash
+            .remove(&sid_hash)
+            .is_some()
     }
 
     pub fn invalidate_for_revision(&self, current_rev: u64) {
@@ -212,7 +219,10 @@ impl LoginRateLimiter {
 }
 
 fn prune_queue(q: &mut VecDeque<Instant>, now: Instant) {
-    while q.front().is_some_and(|t| now.duration_since(*t) >= RATE_WINDOW) {
+    while q
+        .front()
+        .is_some_and(|t| now.duration_since(*t) >= RATE_WINDOW)
+    {
         q.pop_front();
     }
 }
@@ -263,7 +273,13 @@ impl IdempotencyStore {
         }
     }
 
-    pub fn store(&self, composite_key: String, body_bytes: &[u8], status_code: u16, body_json: String) {
+    pub fn store(
+        &self,
+        composite_key: String,
+        body_bytes: &[u8],
+        status_code: u16,
+        body_json: String,
+    ) {
         let mut g = self.inner.lock().unwrap();
         if g.len() > 512 {
             let now = Instant::now();

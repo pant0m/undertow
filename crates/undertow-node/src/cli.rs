@@ -293,7 +293,10 @@ pub fn parse_loaded_args(raw_os: Vec<std::ffi::OsString>) -> Result<LoadedNodeAr
         if let Some(env_cfg) = std::env::var_os("UNDERTOW_NODE_CONFIG").filter(|v| !v.is_empty()) {
             let p = PathBuf::from(env_cfg);
             if !p.exists() {
-                bail!("UNDERTOW_NODE_CONFIG points to non-existent file: {}", p.display());
+                bail!(
+                    "UNDERTOW_NODE_CONFIG points to non-existent file: {}",
+                    p.display()
+                );
             }
             args.config = Some(p);
         } else {
@@ -567,10 +570,7 @@ mod tests {
 
     #[test]
     fn zero_arg_node_autoloads_env_config() {
-        let dir = std::env::temp_dir().join(format!(
-            "ut_node_autoload_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("ut_node_autoload_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let cfg_path = dir.join("node.toml");
         write_private_file(

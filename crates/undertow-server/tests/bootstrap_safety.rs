@@ -35,7 +35,8 @@ async fn raw_http(
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
     if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
@@ -78,7 +79,11 @@ fn extract_session_cookie(headers: &str) -> String {
 async fn start_console_and_fetch_bundle(
     dir: &TestDir,
     wire_mode: WireMode,
-) -> (Controller, undertow_server::web_console::WebConsoleHandle, Value) {
+) -> (
+    Controller,
+    undertow_server::web_console::WebConsoleHandle,
+    Value,
+) {
     let ops_path = dir.path.join("operators.toml");
     let admin_tok = "bs-safety-admin-token-0001";
     fs::write(
@@ -111,7 +116,9 @@ async fn start_console_and_fetch_bundle(
     );
     opts.mode = WebConsoleMode::Manage;
     opts.operators = Some(OperatorRegistry::from_file(&ops_path).unwrap());
-    let handle = spawn_web_console_v4(ctrl.clone(), opts).await.expect("start web");
+    let handle = spawn_web_console_v4(ctrl.clone(), opts)
+        .await
+        .expect("start web");
     let web_port = handle.local_addr.port();
 
     let origin = format!("http://127.0.0.1:{web_port}");
@@ -129,8 +136,14 @@ async fn start_console_and_fetch_bundle(
     .await;
     assert_eq!(st_l, 303, "login failed: {login_hdrs}");
     let cookie = extract_session_cookie(&login_hdrs);
-    let (st_s, _, s_body) =
-        raw_http(web_port, "GET", "/api/v1/session", &[("Cookie", &cookie)], &[]).await;
+    let (st_s, _, s_body) = raw_http(
+        web_port,
+        "GET",
+        "/api/v1/session",
+        &[("Cookie", &cookie)],
+        &[],
+    )
+    .await;
     assert_eq!(st_s, 200);
     let csrf = serde_json::from_str::<Value>(&s_body).unwrap()["csrf_token"]
         .as_str()
@@ -147,7 +160,10 @@ async fn start_console_and_fetch_bundle(
             ("X-Undertow-CSRF", &csrf),
             ("Content-Type", "application/json"),
         ],
-        format!(r#"{{"ttl_secs":300,"listener_id":"primary","connect_addr":"127.0.0.1:{listen_port}"}}"#).as_bytes(),
+        format!(
+            r#"{{"ttl_secs":300,"listener_id":"primary","connect_addr":"127.0.0.1:{listen_port}"}}"#
+        )
+        .as_bytes(),
     )
     .await;
     assert_eq!(st_t, 201, "enroll-token failed: {t_body}");
@@ -169,7 +185,12 @@ async fn start_console_and_fetch_bundle(
     (ctrl, handle, bundle)
 }
 
-fn run_sh(script: &str, home: &Path, undertow_dir: &Path, extra_path: Option<&Path>) -> std::process::Output {
+fn run_sh(
+    script: &str,
+    home: &Path,
+    undertow_dir: &Path,
+    extra_path: Option<&Path>,
+) -> std::process::Output {
     let mut path_val = "/usr/bin:/bin".to_string();
     if let Some(ep) = extra_path {
         path_val = format!("{}:{path_val}", ep.display());
@@ -230,8 +251,14 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(fs::read_to_string(workdir.join("important.txt")).unwrap(), "do-not-touch");
-    assert_eq!(fs::read_to_string(workdir.join("node.toml")).unwrap(), "original-user-toml");
+    assert_eq!(
+        fs::read_to_string(workdir.join("important.txt")).unwrap(),
+        "do-not-touch"
+    );
+    assert_eq!(
+        fs::read_to_string(workdir.join("node.toml")).unwrap(),
+        "original-user-toml"
+    );
     assert_eq!(
         fs::metadata(&workdir).unwrap().permissions().mode() & 0o777,
         before_mode,
@@ -248,15 +275,27 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
 
     let out = run_sh(install_cmd, &home, &link_dir, Some(&fake_bin));
     assert!(!out.status.success(), "install must refuse symlinked dir");
-    assert_eq!(fs::metadata(&link_target).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(
+        fs::metadata(&link_target).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
     assert!(!link_target.join(".undertow-managed").exists());
 
     // 3. Uninstall of unmanaged directory (EVEN WITH fake `node.pid`!) MUST fail & leave all files intact (P0 #1).
     fs::write(workdir.join("node.pid"), "999999\n").unwrap();
     let out = run_sh(uninstall_cmd, &home, &workdir, Some(&fake_bin));
-    assert!(!out.status.success(), "uninstall must refuse unmanaged dir even with node.pid");
-    assert_eq!(fs::read_to_string(workdir.join("important.txt")).unwrap(), "do-not-touch");
-    assert_eq!(fs::read_to_string(workdir.join("node.toml")).unwrap(), "original-user-toml");
+    assert!(
+        !out.status.success(),
+        "uninstall must refuse unmanaged dir even with node.pid"
+    );
+    assert_eq!(
+        fs::read_to_string(workdir.join("important.txt")).unwrap(),
+        "do-not-touch"
+    );
+    assert_eq!(
+        fs::read_to_string(workdir.join("node.toml")).unwrap(),
+        "original-user-toml"
+    );
 
     // 4. Uninstall of HOME or symlink alias MUST fail (P0 #1).
     let out_home = run_sh(uninstall_cmd, &home, &home, Some(&fake_bin));
@@ -277,8 +316,18 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
     );
     let out_b = run_sh(install_cmd, &home, &inst_b, Some(&fake_bin));
     assert!(out_b.status.success(), "fresh install B failed");
-    assert_eq!(fs::metadata(&inst_a).unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(fs::metadata(inst_a.join("node.toml")).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&inst_a).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(inst_a.join("node.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
     assert!(inst_a.join(".undertow-managed").is_file());
     assert!(inst_b.join(".undertow-managed").is_file());
 
@@ -315,7 +364,10 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
         "uninstall B failed: stderr={}",
         String::from_utf8_lossy(&out_un_b.stderr)
     );
-    assert!(!inst_b.exists(), "clean managed dir should be removed once empty");
+    assert!(
+        !inst_b.exists(),
+        "clean managed dir should be removed once empty"
+    );
 
     // 8. Unreadable (chmod 0111) non-empty directory MUST fail BEFORE chmod or marker write (P0-2a)!
     let unreadable = sandbox.path.join("unreadable-dir");
@@ -326,9 +378,18 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
     // Restore permissions briefly to inspect, then verify original mode was NOT changed to 0700!
     let mode_after_unr = fs::metadata(&unreadable).unwrap().permissions().mode() & 0o777;
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(!out_unr.status.success(), "install must fail on unreadable dir (0111)");
-    assert_eq!(mode_after_unr, 0o111, "unreadable dir mode must NOT be altered to 0700");
-    assert_eq!(fs::read_to_string(unreadable.join("secret.txt")).unwrap(), "hidden-file");
+    assert!(
+        !out_unr.status.success(),
+        "install must fail on unreadable dir (0111)"
+    );
+    assert_eq!(
+        mode_after_unr, 0o111,
+        "unreadable dir mode must NOT be altered to 0700"
+    );
+    assert_eq!(
+        fs::read_to_string(unreadable.join("secret.txt")).unwrap(),
+        "hidden-file"
+    );
     assert!(!unreadable.join(".undertow-managed").exists());
 
     // 9. Parent-component symlink path (`alias_parent/child`) MUST be refused by BOTH install and
@@ -339,9 +400,16 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
     let alias_parent = sandbox.path.join("alias-parent");
     symlink(sandbox.path.join("real-parent"), &alias_parent).unwrap();
     let aliased_c = alias_parent.join("inst-c");
-    assert!(!run_sh(install_cmd, &home, &aliased_c, Some(&fake_bin)).status.success());
-    assert!(!run_sh(uninstall_cmd, &home, &aliased_c, Some(&fake_bin)).status.success());
-    assert!(inst_c.join(".undertow-managed").is_file(), "aliased uninstall must not touch real instance");
+    assert!(!run_sh(install_cmd, &home, &aliased_c, Some(&fake_bin))
+        .status
+        .success());
+    assert!(!run_sh(uninstall_cmd, &home, &aliased_c, Some(&fake_bin))
+        .status
+        .success());
+    assert!(
+        inst_c.join(".undertow-managed").is_file(),
+        "aliased uninstall must not touch real instance"
+    );
 
     // 10. Pre-existing `.ut-extract` directory inside a managed dir MUST be preserved on reinstall (P0-2b)!
     let pre_ex = inst_c.join(".ut-extract");
@@ -361,7 +429,10 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
     fs::create_dir_all(&bad_log_dir).unwrap();
     fs::write(bad_log_dir.join("nested.txt"), "keep").unwrap();
     let out_part = run_sh(uninstall_cmd, &home, &inst_c, Some(&fake_bin));
-    assert!(!out_part.status.success(), "uninstall must fail when manifest item is non-regular");
+    assert!(
+        !out_part.status.success(),
+        "uninstall must fail when manifest item is non-regular"
+    );
     assert!(
         inst_c.join(".undertow-managed").is_file(),
         "marker must be preserved on partial failure so retry is allowed"
@@ -376,34 +447,61 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
         String::from_utf8_lossy(&out_retry.stderr)
     );
     assert!(!inst_c.join(".undertow-managed").exists());
-    assert_eq!(fs::read_to_string(pre_ex.join("keep.txt")).unwrap(), "user-data-in-ut-extract");
+    assert_eq!(
+        fs::read_to_string(pre_ex.join("keep.txt")).unwrap(),
+        "user-data-in-ut-extract"
+    );
 
     // 12. Directory name with trailing newline (`inst-nl\n`) MUST be refused BEFORE touching
     //     sibling managed instance `inst-nl` (P0: pwd -P trailing newline stripping)!
     let inst_nl = sandbox.path.join("inst-nl");
-    assert!(run_sh(install_cmd, &home, &inst_nl, Some(&fake_bin)).status.success());
+    assert!(run_sh(install_cmd, &home, &inst_nl, Some(&fake_bin))
+        .status
+        .success());
     let inst_nl_bad = sandbox.path.join("inst-nl\n");
     fs::create_dir_all(&inst_nl_bad).unwrap();
     fs::set_permissions(&inst_nl_bad, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(inst_nl_bad.join("keep.txt"), "newline-dir-data").unwrap();
-    assert!(!run_sh(install_cmd, &home, &inst_nl_bad, Some(&fake_bin)).status.success());
-    assert!(!run_sh(uninstall_cmd, &home, &inst_nl_bad, Some(&fake_bin)).status.success());
+    assert!(!run_sh(install_cmd, &home, &inst_nl_bad, Some(&fake_bin))
+        .status
+        .success());
+    assert!(!run_sh(uninstall_cmd, &home, &inst_nl_bad, Some(&fake_bin))
+        .status
+        .success());
     // Both sibling `inst-nl` AND `inst-nl\n` must remain completely untouched!
     assert!(inst_nl.join(".undertow-managed").is_file());
     assert!(inst_nl.join("node.toml").is_file());
-    assert_eq!(fs::metadata(&inst_nl).unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(fs::read_to_string(inst_nl_bad.join("keep.txt")).unwrap(), "newline-dir-data");
-    assert_eq!(fs::metadata(&inst_nl_bad).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(
+        fs::metadata(&inst_nl).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::read_to_string(inst_nl_bad.join("keep.txt")).unwrap(),
+        "newline-dir-data"
+    );
+    assert_eq!(
+        fs::metadata(&inst_nl_bad).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
 
     // 13. Directory name containing shell glob characters (`inst-[a-z]`) MUST NOT glob-expand
     //     into sibling `inst-z` during path validation!
     let inst_z = sandbox.path.join("inst-z");
-    assert!(run_sh(install_cmd, &home, &inst_z, Some(&fake_bin)).status.success());
+    assert!(run_sh(install_cmd, &home, &inst_z, Some(&fake_bin))
+        .status
+        .success());
     let inst_glob = sandbox.path.join("inst-[a-z]");
-    assert!(run_sh(install_cmd, &home, &inst_glob, Some(&fake_bin)).status.success());
-    assert!(run_sh(uninstall_cmd, &home, &inst_glob, Some(&fake_bin)).status.success());
+    assert!(run_sh(install_cmd, &home, &inst_glob, Some(&fake_bin))
+        .status
+        .success());
+    assert!(run_sh(uninstall_cmd, &home, &inst_glob, Some(&fake_bin))
+        .status
+        .success());
     assert!(!inst_glob.exists());
-    assert!(inst_z.join(".undertow-managed").is_file(), "sibling inst-z must remain intact");
+    assert!(
+        inst_z.join(".undertow-managed").is_file(),
+        "sibling inst-z must remain intact"
+    );
 
     // 14. Self-contained script failing mid-download MUST clean up its `$UT_TMP` via deferred trap (P2)!
     let fail_dir = sandbox.path.join("fail-dl-cleanup");
@@ -417,7 +515,10 @@ async fn install_and_uninstall_enforce_directory_ownership_and_preserve_unknown_
         .env("PATH", "/usr/bin:/bin")
         .output()
         .expect("run failing download");
-    assert!(!out_fail_dl.status.success(), "download from closed port must fail");
+    assert!(
+        !out_fail_dl.status.success(),
+        "download from closed port must fail"
+    );
     let leftover_temps: Vec<_> = fs::read_dir(&fail_dir)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -472,9 +573,18 @@ async fn hosted_installer_also_refuses_unmanaged_dir_without_modifying_permissio
     // Run verbatim hosted 1-liner (downloads script via HTTP, verifies SHA-256, runs script)
     // against unmanaged non-empty dir -> MUST refuse without changing files or mode!
     let out = run_sh(hosted_cmd, &home, &unmanaged, None);
-    assert!(!out.status.success(), "hosted installer must refuse non-empty unmanaged dir");
-    assert_eq!(fs::read_to_string(unmanaged.join("README.md")).unwrap(), "shared-project-file");
-    assert_eq!(fs::metadata(&unmanaged).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(
+        !out.status.success(),
+        "hosted installer must refuse non-empty unmanaged dir"
+    );
+    assert_eq!(
+        fs::read_to_string(unmanaged.join("README.md")).unwrap(),
+        "shared-project-file"
+    );
+    assert_eq!(
+        fs::metadata(&unmanaged).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
     assert!(!unmanaged.join(".undertow-managed").exists());
 
     // Now run the exact same hosted 1-liner against a clean new dir -> MUST download binary,
@@ -489,8 +599,18 @@ async fn hosted_installer_also_refuses_unmanaged_dir_without_modifying_permissio
     );
     assert!(clean.join(".undertow-managed").is_file());
     assert!(clean.join("undertow-node").is_file());
-    assert_eq!(fs::metadata(&clean).unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(fs::metadata(clean.join("node.toml")).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&clean).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(clean.join("node.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
 
     drop(handle);
     ctrl.shutdown();

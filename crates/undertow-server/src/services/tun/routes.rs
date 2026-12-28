@@ -80,7 +80,15 @@ impl CompiledPrefix {
                     let mask = u32::MAX << (32 - p4);
                     let net = u32::from(v4) & mask;
                     let norm = format!("{}/{p4}", Ipv4Addr::from(net));
-                    return Ok((Self::V4 { net, mask, prefix: p4 }, norm, p4));
+                    return Ok((
+                        Self::V4 {
+                            net,
+                            mask,
+                            prefix: p4,
+                        },
+                        norm,
+                        p4,
+                    ));
                 }
                 if prefix < 16 {
                     return Err(format!(
@@ -132,7 +140,8 @@ impl TunRouteTable {
                 let u = node_uuid.trim();
                 if u.is_empty()
                     || u.len() > 64
-                    || u.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                    || u.bytes()
+                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
                 {
                     return Err(format!("invalid target node_uuid {node_uuid:?}"));
                 }
@@ -141,7 +150,8 @@ impl TunRouteTable {
                 let p = pool_id.trim();
                 if p.is_empty()
                     || p.len() > 64
-                    || p.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                    || p.bytes()
+                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
                 {
                     return Err(format!("invalid target pool_id {pool_id:?}"));
                 }
@@ -172,7 +182,11 @@ impl TunRouteTable {
         };
         g.push(entry);
         // Keep longest prefix first so match_ip is an O(N) early-exit scan.
-        g.sort_by(|a, b| b.prefix_len.cmp(&a.prefix_len).then_with(|| a.cidr.cmp(&b.cidr)));
+        g.sort_by(|a, b| {
+            b.prefix_len
+                .cmp(&a.prefix_len)
+                .then_with(|| a.cidr.cmp(&b.cidr))
+        });
         Ok(TunRouteView {
             id,
             cidr,
@@ -213,7 +227,10 @@ impl TunRouteTable {
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
         IpAddr::V4(v4) => IpAddr::V4(v4),
     }
 }

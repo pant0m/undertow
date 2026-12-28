@@ -56,17 +56,14 @@ impl Controller {
     }
 
     pub fn node_pubkey_hex(&self, node_uuid: &str) -> Option<String> {
-        self.inner
-            .security
-            .pubkey_hex_for(node_uuid)
-            .or_else(|| {
-                self.inner
-                    .config
-                    .fleet_registry
-                    .as_ref()
-                    .and_then(|f| f.cert_for_uuid(node_uuid))
-                    .map(|c| hex::encode(c.ed25519_pub))
-            })
+        self.inner.security.pubkey_hex_for(node_uuid).or_else(|| {
+            self.inner
+                .config
+                .fleet_registry
+                .as_ref()
+                .and_then(|f| f.cert_for_uuid(node_uuid))
+                .map(|c| hex::encode(c.ed25519_pub))
+        })
     }
 
     pub fn node_cert_serial(&self, node_uuid: &str) -> Option<u64> {
@@ -110,10 +107,10 @@ impl Controller {
         let fleet_serial = fleet_cert.as_ref().map(|c| c.serial);
         let fleet_pk = fleet_cert.as_ref().map(|c| c.ed25519_pub);
 
-        let (label, id_durability, id_err, had_key) = self
-            .inner
-            .security
-            .revoke_node_detailed(node_uuid, fleet_serial, fleet_pk);
+        let (label, id_durability, id_err, had_key) =
+            self.inner
+                .security
+                .revoke_node_detailed(node_uuid, fleet_serial, fleet_pk);
         self.inner.desired_tunnels.purge_node(node_uuid);
         self.inner.desired_cascades.purge_node(node_uuid);
 
@@ -162,8 +159,8 @@ impl Controller {
             identity: label.clone(),
         });
 
-        let partial_storage = id_durability == StoreDurability::Failed
-            || fleet_durability == StoreDurability::Failed;
+        let partial_storage =
+            id_durability == StoreDurability::Failed || fleet_durability == StoreDurability::Failed;
         let mut ev = AuditEvent::new(
             AuditAction::NodeRevoked,
             if partial_storage {
@@ -189,7 +186,8 @@ impl Controller {
             "completed"
         };
         let message = if partial_storage {
-            "本进程已拦截此身份，但部分持久化存储保存失败；请检查磁盘权限并核对现有连接。".to_string()
+            "本进程已拦截此身份，但部分持久化存储保存失败；请检查磁盘权限并核对现有连接。"
+                .to_string()
         } else if id_durability == StoreDurability::NotConfigured
             && fleet_durability != StoreDurability::Saved
         {

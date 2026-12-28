@@ -9,6 +9,7 @@
 //! - Revoked nodes are purged and never auto-restored.
 
 mod ha;
+pub(crate) use ha::maybe_restore_for_node;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::warn;
 use undertow_protocol::Sha256Hasher;
 use undertow_transport::{
     chacha_open_random_nonce, chacha_seal_random_nonce, fill_random, validate_private_file,
@@ -261,11 +262,15 @@ impl DesiredTunnelRegistry {
         let now = now_ms();
         let eff_ttl = ttl_secs.filter(|&s| s > 0).map(|s| s.clamp(5, 30 * 86_400));
         let expires_at_ms = eff_ttl.map(|s| now.saturating_add(s.saturating_mul(1000)));
-        let auto_restore = if eff_ttl.is_some() { false } else { auto_restore };
+        let auto_restore = if eff_ttl.is_some() {
+            false
+        } else {
+            auto_restore
+        };
         let mut guard = self.inner.lock().unwrap();
-        guard
-            .rules
-            .retain(|r| !(r.stored.node_uuid == node_uuid && r.stored.kind == DesiredTunnelKind::Socks));
+        guard.rules.retain(|r| {
+            !(r.stored.node_uuid == node_uuid && r.stored.kind == DesiredTunnelKind::Socks)
+        });
         let id = random_rule_id();
         guard.rules.push(RuleEntry {
             stored: StoredTunnelRule {
@@ -299,7 +304,11 @@ impl DesiredTunnelRegistry {
         let now = now_ms();
         let eff_ttl = ttl_secs.filter(|&s| s > 0).map(|s| s.clamp(5, 30 * 86_400));
         let expires_at_ms = eff_ttl.map(|s| now.saturating_add(s.saturating_mul(1000)));
-        let auto_restore = if eff_ttl.is_some() { false } else { auto_restore };
+        let auto_restore = if eff_ttl.is_some() {
+            false
+        } else {
+            auto_restore
+        };
         let mut guard = self.inner.lock().unwrap();
         guard.rules.retain(|r| {
             !(r.stored.node_uuid == node_uuid
@@ -339,7 +348,11 @@ impl DesiredTunnelRegistry {
         let now = now_ms();
         let eff_ttl = ttl_secs.filter(|&s| s > 0).map(|s| s.clamp(5, 30 * 86_400));
         let expires_at_ms = eff_ttl.map(|s| now.saturating_add(s.saturating_mul(1000)));
-        let auto_restore = if eff_ttl.is_some() { false } else { auto_restore };
+        let auto_restore = if eff_ttl.is_some() {
+            false
+        } else {
+            auto_restore
+        };
         let mut guard = self.inner.lock().unwrap();
         guard.rules.retain(|r| {
             !(r.stored.node_uuid == node_uuid
@@ -370,9 +383,9 @@ impl DesiredTunnelRegistry {
     pub fn remove_socks(&self, node_uuid: &str) {
         let mut guard = self.inner.lock().unwrap();
         let before = guard.rules.len();
-        guard
-            .rules
-            .retain(|r| !(r.stored.node_uuid == node_uuid && r.stored.kind == DesiredTunnelKind::Socks));
+        guard.rules.retain(|r| {
+            !(r.stored.node_uuid == node_uuid && r.stored.kind == DesiredTunnelKind::Socks)
+        });
         if guard.rules.len() != before {
             self.persist_locked(&guard.rules);
         }
@@ -664,130 +677,5 @@ pub(crate) fn spawn_ttl_reaper(inner: Arc<ControllerInner>) {
                 }
             }
         }
-    });
-}
-
-/// Spawns automatic replay of persisted `auto_restore = true` rules for `node_uuid`
-/// after the node has passed E2E/identity verification and reported `MyInfo`.
-pub(crate) fn maybe_restore_for_node(inner: Arc<ControllerInner>, node_uuid: String) {
-    if !inner.desired_tunnels.is_auto_restore_enabled()
-        || inner.ha_sync.role() == crate::services::ha_sync::HaRole::Standby
-    {
-        return;
-    }
-    if inner.security.is_revoked(Some(&node_uuid), None) {
-        inner.desired_tunnels.purge_node(&node_uuid);
-        return;
-    }
-    let pending = inner.desired_tunnels.claim_pending_for_node(&node_uuid);
-    if pending.is_empty() {
-        return;
-    }
-    tokio::spawn(async move {
-        for rule in pending {
-            if inner.is_shutdown() {
-                break;
-            }
-            if inner.security.is_revoked(Some(&node_uuid), None) {
-                inner.desired_tunnels.purge_node(&node_uuid);
-                break;
-            }
-            if rule.expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
-                inner.desired_tunnels.remove_rule_by_id(&rule.id);
-                continue;
-            }
-            let outcome: anyhow::Result<()> = match rule.kind {
-                DesiredTunnelKind::Socks => {
-                    if inner.socks.info(&node_uuid).is_some() {
-                        Ok(())
-                    } else {
-                        match open_password(
-                            &inner.desired_tunnels.seal_key,
-                            &node_uuid,
-                            &rule.listen_addr,
-                            &rule.password_enc,
-                        ) {
-                            Ok(pw) => socks::start_socks(
-                                &inner,
-                                &node_uuid,
-                                &rule.listen_addr,
-                                &rule.username,
-                                &pw,
-                            )
-                            .await
-                            .map(|_| ()),
-                            Err(e) => Err(anyhow::anyhow!("failed to decrypt socks credentials: {e}")),
-                        }
-                    }
-                }
-                DesiredTunnelKind::Forward => {
-                    let already = inner
-                        .forwards
-                        .info(&node_uuid)
-                        .iter()
-                        .any(|f| f.local_addr.to_string() == rule.listen_addr);
-                    if already {
-                        Ok(())
-                    } else {
-                        forward::start_forward(
-                            &inner,
-                            &node_uuid,
-                            &rule.listen_addr,
-                            &rule.target_addr,
-                        )
-                        .await
-                        .map(|_| ())
-                    }
-                }
-                DesiredTunnelKind::Backward => {
-                    let already = inner
-                        .backwards
-                        .info(&node_uuid)
-                        .iter()
-                        .any(|b| b.rport == rule.listen_addr);
-                    if already {
-                        Ok(())
-                    } else {
-                        backward::start_backward(
-                            &inner,
-                            &node_uuid,
-                            &rule.target_addr,
-                            &rule.listen_addr,
-                        )
-                        .await
-                    }
-                }
-            };
-
-            match outcome {
-                Ok(()) => {
-                    info!(node = %node_uuid, rule = %rule.id, kind = ?rule.kind, "auto-restored desired tunnel");
-                    inner
-                        .desired_tunnels
-                        .update_status(&rule.id, TunnelRestoreStatus::Restored);
-                    inner.audit_event(
-                        AuditEvent::new(AuditAction::TunnelOpened, AuditOutcome::Success)
-                            .with_subject(&node_uuid)
-                            .with_detail("auto_restored"),
-                    );
-                }
-                Err(e) => {
-                    warn!(node = %node_uuid, rule = %rule.id, error = %e, "failed to auto-restore desired tunnel");
-                    inner.desired_tunnels.update_status(
-                        &rule.id,
-                        TunnelRestoreStatus::Failed {
-                            reason: e.to_string(),
-                        },
-                    );
-                    inner.audit_event(
-                        AuditEvent::new(AuditAction::TunnelOpened, AuditOutcome::Error)
-                            .with_subject(&node_uuid)
-                            .with_detail("auto_restore_failed"),
-                    );
-                }
-            }
-            inner.bump_epoch();
-        }
-        inner.desired_tunnels.finish_node_restore(&node_uuid);
     });
 }

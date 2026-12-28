@@ -1,14 +1,18 @@
 //! Admin-only Fleet onboarding, offline cert issuance, restore grants, snapshot verification/import,
 //! and single-use delivery download endpoints.
 
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+mod snapshot;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use undertow_protocol::Sha256Hasher;
 use undertow_transport::profile::WireProfile;
+
+pub use snapshot::{
+    get_one_time_delivery, post_export_snapshot, post_import_snapshot, post_preview_snapshot,
+};
 
 use crate::operators::OperatorRole;
 use crate::web_console::bootstrap::{
@@ -19,17 +23,7 @@ use crate::web_console::bootstrap::{
 use crate::web_console::error::ApiError;
 use crate::web_console::state::SharedWebState;
 
-/// Unified Web round-trip snapshot cap (12 MiB hex text fits comfortably inside the 16 MiB
-/// route-specific JSON body limit; larger cold-standby snapshots should use CLI `fleet-snapshot`).
-const MAX_SNAPSHOT_HEX_LEN: usize = 12 * 1024 * 1024;
-
-fn sha256_hex_str(s: &str) -> String {
-    let mut h = Sha256Hasher::new();
-    h.update(s.as_bytes());
-    hex::encode(h.finish())
-}
-
-fn delivery_put_err(e: anyhow::Error) -> ApiError {
+pub(super) fn delivery_put_err(e: anyhow::Error) -> ApiError {
     if e.to_string().contains("delivery_budget_exceeded") {
         ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -103,17 +97,6 @@ pub struct RestoreGrantReq {
     pub ttl_secs: u64,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct SnapshotHexReq {
-    pub snapshot_hex: String,
-    #[serde(default)]
-    pub confirmed: bool,
-    #[serde(default)]
-    pub expected_sha256: Option<String>,
-    #[serde(default)]
-    pub expected_local_revision: Option<String>,
-}
-
 fn default_enroll_ttl() -> u64 {
     600
 }
@@ -131,7 +114,12 @@ pub async fn post_issue_enroll_token(
     let summary = st.controller.fleet_summary();
     // P0-13: validate listener_id BEFORE minting any enroll token so stale references never
     // produce orphaned tokens or fall back silently to mismatched protocol defaults.
-    let selected_listener = match req.listener_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let selected_listener = match req
+        .listener_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(lid) => {
             let found = st
                 .controller
@@ -159,47 +147,58 @@ pub async fn post_issue_enroll_token(
     }
     let req_domain = validate_optional_host_domain(req.domain.as_deref())?;
     let req_ws_path = validate_optional_ws_path(req.ws_path.as_deref())?;
-    let eff_bin_url = validate_optional_bin_url(req.bin_url.as_deref())?.or_else(env_default_bin_url);
+    let eff_bin_url =
+        validate_optional_bin_url(req.bin_url.as_deref())?.or_else(env_default_bin_url);
 
-    let (mut up_wire, mut tls_enable, mut ws_path_opt, mut domain_opt, mut profile_opt, default_addr) =
-        if let Some(l) = selected_listener {
-            let up = match l.protocol.as_str() {
-                "quic" => "quic",
-                "icmp" => "icmp",
-                "ws" | "wss" => "ws",
-                "grpc" | "grpcs" => "grpc",
-                "http" | "https" => "http",
-                _ => "raw",
-            };
-            (
-                up,
-                if up == "icmp" {
-                    false
-                } else {
-                    l.tls_enable || l.protocol == "wss" || l.protocol == "grpcs" || l.protocol == "quic"
-                },
-                l.ws_path,
-                if l.domain.is_empty() { None } else { Some(l.domain) },
-                l.wire_profile,
-                Some(l.local_addr),
-            )
-        } else {
-            let scene_norm = req.scene.trim().to_ascii_lowercase();
-            let up = match scene_norm.as_str() {
-                "quic" => "quic",
-                "icmp" => "icmp",
-                "wss" | "ws" => "ws",
-                "grpcs" | "grpc" => "grpc",
-                "http" | "https" => "http",
-                _ => "raw",
-            };
-            let tls = match scene_norm.as_str() {
-                "wss" | "grpcs" | "quic" | "https" | "raw_tls" => true,
-                "ws" | "grpc" | "icmp" | "raw" | "http" => false,
-                _ => summary.tls_enable,
-            };
-            (up, tls, None, None, None, summary.listen_addr.clone())
+    let (
+        mut up_wire,
+        mut tls_enable,
+        mut ws_path_opt,
+        mut domain_opt,
+        mut profile_opt,
+        default_addr,
+    ) = if let Some(l) = selected_listener {
+        let up = match l.protocol.as_str() {
+            "quic" => "quic",
+            "icmp" => "icmp",
+            "ws" | "wss" => "ws",
+            "grpc" | "grpcs" => "grpc",
+            "http" | "https" => "http",
+            _ => "raw",
         };
+        (
+            up,
+            if up == "icmp" {
+                false
+            } else {
+                l.tls_enable || l.protocol == "wss" || l.protocol == "grpcs" || l.protocol == "quic"
+            },
+            l.ws_path,
+            if l.domain.is_empty() {
+                None
+            } else {
+                Some(l.domain)
+            },
+            l.wire_profile,
+            Some(l.local_addr),
+        )
+    } else {
+        let scene_norm = req.scene.trim().to_ascii_lowercase();
+        let up = match scene_norm.as_str() {
+            "quic" => "quic",
+            "icmp" => "icmp",
+            "wss" | "ws" => "ws",
+            "grpcs" | "grpc" => "grpc",
+            "http" | "https" => "http",
+            _ => "raw",
+        };
+        let tls = match scene_norm.as_str() {
+            "wss" | "grpcs" | "quic" | "https" | "raw_tls" => true,
+            "ws" | "grpc" | "icmp" | "raw" | "http" => false,
+            _ => summary.tls_enable,
+        };
+        (up, tls, None, None, None, summary.listen_addr.clone())
+    };
     if let Some(explicit_profile) = req.wire_profile {
         profile_opt = Some(explicit_profile);
     }
@@ -334,7 +333,12 @@ pub async fn post_issue_cert(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
     let summary = st.controller.fleet_summary();
-    let selected_listener = match req.listener_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let selected_listener = match req
+        .listener_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(lid) => {
             let found = st
                 .controller
@@ -352,7 +356,8 @@ pub async fn post_issue_cert(
     };
 
     // Validate optional bin_url and node.toml fields BEFORE minting certificate so invalid requests never burn a serial.
-    let eff_bin_url = validate_optional_bin_url(req.bin_url.as_deref())?.or_else(env_default_bin_url);
+    let eff_bin_url =
+        validate_optional_bin_url(req.bin_url.as_deref())?.or_else(env_default_bin_url);
     struct CertCfgDraft {
         connect_target: String,
         listen_target: Option<String>,
@@ -364,10 +369,20 @@ pub async fn post_issue_cert(
         profile_block: String,
     }
     let mut cfg_toml_opt: Option<CertCfgDraft> = None;
-    let raw_conn_opt = req.connect_addr.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let raw_listen_opt = req.listen_addr.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let raw_conn_opt = req
+        .connect_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_listen_opt = req
+        .listen_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if raw_conn_opt.is_some() && raw_listen_opt.is_some() {
-        return Err(ApiError::bad_request("connect_addr 与 listen_addr 不能同时填写。"));
+        return Err(ApiError::bad_request(
+            "connect_addr 与 listen_addr 不能同时填写。",
+        ));
     }
     if let Some(raw_listen) = raw_listen_opt {
         if raw_listen
@@ -378,7 +393,12 @@ pub async fn post_issue_cert(
                 "被动节点监听地址不能包含空格或控制字符，请填写 ip:port 或端口。",
             ));
         }
-        let scene_norm = req.scene.as_deref().unwrap_or("raw").trim().to_ascii_lowercase();
+        let scene_norm = req
+            .scene
+            .as_deref()
+            .unwrap_or("raw")
+            .trim()
+            .to_ascii_lowercase();
         let up_wire = match scene_norm.as_str() {
             "quic" => "quic",
             "ws" | "wss" => "ws",
@@ -421,7 +441,11 @@ pub async fn post_issue_cert(
             .unwrap_or("ws")
             .trim()
             .to_ascii_lowercase();
-        let mut up_wire = match selected_listener.as_ref().map(|l| l.protocol.as_str()).unwrap_or(scene_norm.as_str()) {
+        let mut up_wire = match selected_listener
+            .as_ref()
+            .map(|l| l.protocol.as_str())
+            .unwrap_or(scene_norm.as_str())
+        {
             "quic" => "quic",
             "icmp" => "icmp",
             "ws" | "wss" => "ws",
@@ -430,11 +454,30 @@ pub async fn post_issue_cert(
             _ => "raw",
         };
         let tls_enable = match req.tls_enable {
-            Some(v) => if up_wire == "quic" { true } else if up_wire == "icmp" { false } else { v },
+            Some(v) => {
+                if up_wire == "quic" {
+                    true
+                } else if up_wire == "icmp" {
+                    false
+                } else {
+                    v
+                }
+            }
             None => selected_listener
                 .as_ref()
-                .map(|l| l.protocol != "icmp" && (l.tls_enable || l.protocol == "wss" || l.protocol == "grpcs" || l.protocol == "quic"))
-                .unwrap_or_else(|| matches!(scene_norm.as_str(), "wss" | "grpcs" | "quic" | "https" | "raw_tls")),
+                .map(|l| {
+                    l.protocol != "icmp"
+                        && (l.tls_enable
+                            || l.protocol == "wss"
+                            || l.protocol == "grpcs"
+                            || l.protocol == "quic")
+                })
+                .unwrap_or_else(|| {
+                    matches!(
+                        scene_norm.as_str(),
+                        "wss" | "grpcs" | "quic" | "https" | "raw_tls"
+                    )
+                }),
         };
         let mut domain_opt = req_domain.or_else(|| {
             selected_listener
@@ -442,10 +485,13 @@ pub async fn post_issue_cert(
                 .map(|l| l.domain.clone())
                 .filter(|d| !d.is_empty())
         });
-        let mut ws_path_opt = req_ws_path.or_else(|| selected_listener.as_ref().and_then(|l| l.ws_path.clone()));
-        let profile_opt = req
-            .wire_profile
-            .or_else(|| selected_listener.as_ref().and_then(|l| l.wire_profile.clone()));
+        let mut ws_path_opt =
+            req_ws_path.or_else(|| selected_listener.as_ref().and_then(|l| l.ws_path.clone()));
+        let profile_opt = req.wire_profile.or_else(|| {
+            selected_listener
+                .as_ref()
+                .and_then(|l| l.wire_profile.clone())
+        });
         let profile_toml_block = if let Some(mut wp) = profile_opt {
             up_wire = "ws";
             if let Some(d) = &domain_opt {
@@ -616,169 +662,4 @@ pub async fn post_issue_restore_grant(
             "grant_delivery_id": delivery_id,
         })),
     ))
-}
-
-pub async fn post_preview_snapshot(
-    State(st): State<SharedWebState>,
-    headers: HeaderMap,
-    Json(req): Json<SnapshotHexReq>,
-) -> Result<Json<Value>, ApiError> {
-    let _p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
-    let trimmed = req.snapshot_hex.trim();
-    if trimmed.len() > MAX_SNAPSHOT_HEX_LEN {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "snapshot_too_large",
-            "快照超过 Web 入口上限（12 MiB），请改用 CLI `fleet-snapshot` 命令恢复。",
-        ));
-    }
-    let preview = st
-        .controller
-        .fleet_preview_snapshot_hex(trimmed)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let snapshot_sha256 = sha256_hex_str(trimmed);
-    Ok(Json(json!({
-        "preview": preview,
-        "snapshot_sha256": snapshot_sha256,
-        "confidential_warning": "FleetStateSnapshot 含节点 envelope_key 密钥材料，仅使用本机信任根验签，导入不会撤销任何现有吊销记录。",
-    })))
-}
-
-pub async fn post_import_snapshot(
-    State(st): State<SharedWebState>,
-    headers: HeaderMap,
-    Json(req): Json<SnapshotHexReq>,
-) -> Result<Json<Value>, ApiError> {
-    let p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
-    if !req.confirmed {
-        return Err(ApiError::bad_request("导入冷备快照必须先核验预览并确认 confirmed: true。"));
-    }
-    let trimmed = req.snapshot_hex.trim();
-    if trimmed.len() > MAX_SNAPSHOT_HEX_LEN {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "snapshot_too_large",
-            "快照超过 Web 入口上限（12 MiB），请改用 CLI `fleet-snapshot` 命令恢复。",
-        ));
-    }
-    // P0-09: Bind confirmation strictly to the exact previewed SHA-256 and local revision.
-    let actual_sha = sha256_hex_str(trimmed);
-    let exp_sha = req
-        .expected_sha256
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            ApiError::bad_request("导入快照必须携带预览返回的 expected_sha256 校验摘要。")
-        })?;
-    if !exp_sha.eq_ignore_ascii_case(&actual_sha) {
-        return Err(ApiError::conflict(
-            "snapshot_content_changed",
-            "提交的快照内容与已核验预览不一致，请重新点击「先验签预览」后再导入。",
-        ));
-    }
-    let exp_rev = req
-        .expected_local_revision
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            ApiError::bad_request("导入快照必须携带预览返回的 expected_local_revision 版本号。")
-        })?;
-    let cur_rev = st.controller.fleet_summary().revision;
-    if exp_rev != cur_rev {
-        return Err(ApiError::conflict(
-            "fleet_revision_changed",
-            format!("本机集群状态已更新（v{exp_rev} -> v{cur_rev}），请重新预览差异后再确认导入。"),
-        ));
-    }
-    let preview = st
-        .controller
-        .fleet_preview_snapshot_hex(trimmed)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    if preview.binding_conflicts > 0 {
-        return Err(ApiError::conflict(
-            "binding_conflicts_detected",
-            format!("检测到 {} 处节点身份绑定冲突，已阻止导入以避免覆盖既有信任关系。", preview.binding_conflicts),
-        ));
-    }
-    let rev = st
-        .controller
-        .fleet_import_snapshot_hex(trimmed, Some(&p.actor))
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    st.next_event_rev();
-    Ok(Json(json!({
-        "imported_revision": rev.to_string(),
-        "message": "冷备快照已验签并合并导入（已保留全部既有吊销记录）。",
-    })))
-}
-
-pub async fn post_export_snapshot(
-    State(st): State<SharedWebState>,
-    headers: HeaderMap,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
-    let (rev, node_count, snap_hex) = st
-        .controller
-        .fleet_export_snapshot_hex_mem(Some(&p.actor))
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    if snap_hex.len() > MAX_SNAPSHOT_HEX_LEN {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "snapshot_too_large",
-            "冷备快照体积超过 Web 往返上限（12 MiB），请改用 CLI `fleet-snapshot` 命令导出与恢复。",
-        ));
-    }
-    let delivery_id = st
-        .deliveries
-        .put(
-            p.actor.clone(),
-            format!("fleet-snapshot-rev{rev}.hex"),
-            "text/plain; charset=utf-8".to_string(),
-            format!("{snap_hex}\n").into_bytes(),
-        )
-        .map_err(delivery_put_err)?;
-    st.next_event_rev();
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "revision": rev.to_string(),
-            "node_count": node_count,
-            "snapshot_delivery_id": delivery_id,
-            "confidential_warning": "此快照包含节点 envelope_key 密钥材料，属机密冷备资产！拉取后请立即设为 0600 离线妥善保管，严禁公开传输。",
-        })),
-    ))
-}
-
-/// Consumes a one-time delivery item (second fetch returns 404). Bound strictly to issuing actor.
-/// P1-02: explicitly rejects HEAD so probing never silently consumes a one-time secret.
-pub async fn get_one_time_delivery(
-    State(st): State<SharedWebState>,
-    method: Method,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response, ApiError> {
-    if method != Method::GET {
-        return Err(ApiError::new(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
-            "一次性交付接口仅支持 GET 拉取（禁止 HEAD 探测）。",
-        ));
-    }
-    let p = st.authenticate_read(&headers, true)?;
-    p.require_manage(st.mode, OperatorRole::Admin)?;
-    let (filename, content_type, bytes) = st
-        .deliveries
-        .take_once(&id, &p.actor)
-        .ok_or_else(|| ApiError::not_found("该一次性交付项不存在、已过期或已被拉取消耗。"))?;
-    let disp = format!("attachment; filename=\"{filename}\"");
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CONTENT_DISPOSITION, disp),
-        ],
-        bytes,
-    )
-        .into_response())
 }

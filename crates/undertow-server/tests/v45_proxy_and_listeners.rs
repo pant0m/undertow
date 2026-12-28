@@ -21,7 +21,9 @@ async fn http_req(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> (u16, String, String) {
-    let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+    let mut s = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
         body.len()
@@ -209,7 +211,9 @@ async fn v45_standby_hot_listeners_http_connect_acl_ttl_rtt_and_user_stats() {
         up,
     );
     let node_handle = spawn_node(node_cfg).await.unwrap();
-    ctrl.wait_until_ready(Duration::from_secs(10)).await.unwrap();
+    ctrl.wait_until_ready(Duration::from_secs(10))
+        .await
+        .unwrap();
     let node_uuid = ctrl.root_uuid().unwrap();
     ctrl.wait_for_topology(Duration::from_secs(10), |t| {
         t.iter_nodes()
@@ -362,7 +366,10 @@ async fn v45_standby_hot_listeners_http_connect_acl_ttl_rtt_and_user_stats() {
         br#"{"auto_restore":true}"#,
     )
     .await;
-    assert_eq!(patch_st, 400, "TTL rule must reject auto_restore=true: {patch_b}");
+    assert_eq!(
+        patch_st, 400,
+        "TTL rule must reject auto_restore=true: {patch_b}"
+    );
 
     // 6. Enable Proxy Destination ACL blocking loopback -> both HTTP CONNECT (403) and SOCKS5 (0x02) blocked!
     // Also verify P1-01 optimistic version conflict (stale expected_version -> 412) and P1-05 viewer redaction!
@@ -482,7 +489,10 @@ async fn v45_standby_hot_listeners_http_connect_acl_ttl_rtt_and_user_stats() {
         s.write_all(&req).await.unwrap();
         let mut rep = [0u8; 10];
         s.read_exact(&mut rep).await.unwrap();
-        assert_eq!(rep[1], 0x02, "expected SOCKS5 REP=0x02 rule deny, got {rep:?}");
+        assert_eq!(
+            rep[1], 0x02,
+            "expected SOCKS5 REP=0x02 rule deny, got {rep:?}"
+        );
     }
 
     // 7. Verify per-user traffic stats recorded bob's connections and bytes!
@@ -532,7 +542,10 @@ async fn v45_standby_hot_listeners_http_connect_acl_ttl_rtt_and_user_stats() {
         &[],
     )
     .await;
-    assert_eq!(dh, 405, "HEAD on one-time delivery must return 405 without consuming");
+    assert_eq!(
+        dh, 405,
+        "HEAD on one-time delivery must return 405 without consuming"
+    );
     let (d1, _, snap_hex) = http_req(
         port,
         "GET",
@@ -569,7 +582,10 @@ async fn v45_standby_hot_listeners_http_connect_acl_ttl_rtt_and_user_stats() {
     assert_eq!(pv_st, 200, "snapshot preview failed: {pv_b}");
     let pv_v: Value = serde_json::from_str(&pv_b).unwrap();
     let snap_sha = pv_v["snapshot_sha256"].as_str().unwrap().to_string();
-    let local_rev = pv_v["preview"]["local_revision"].as_str().unwrap().to_string();
+    let local_rev = pv_v["preview"]["local_revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let (bad_imp_st, _, _) = http_req(
         port,
         "POST",
@@ -588,7 +604,10 @@ async fn v45_standby_hot_listeners_http_connect_acl_ttl_rtt_and_user_stats() {
         .unwrap(),
     )
     .await;
-    assert_eq!(bad_imp_st, 409, "mismatched expected_sha256 must return 409");
+    assert_eq!(
+        bad_imp_st, 409,
+        "mismatched expected_sha256 must return 409"
+    );
     let (ok_imp_st, _, ok_imp_b) = http_req(
         port,
         "POST",
@@ -607,7 +626,10 @@ async fn v45_standby_hot_listeners_http_connect_acl_ttl_rtt_and_user_stats() {
         .unwrap(),
     )
     .await;
-    assert_eq!(ok_imp_st, 200, "exact previewed snapshot import must succeed: {ok_imp_b}");
+    assert_eq!(
+        ok_imp_st, 200,
+        "exact previewed snapshot import must succeed: {ok_imp_b}"
+    );
 
     // P0-13: enroll-token rejects stale listener_id with 404 BEFORE minting; valid listener_id
     // produces a node.toml that parses strictly via `undertow_node::config_file::load_node_config_file`!
@@ -623,7 +645,10 @@ async fn v45_standby_hot_listeners_http_connect_acl_ttl_rtt_and_user_stats() {
         br#"{"listener_id":"lst_does_not_exist","ttl_secs":300}"#,
     )
     .await;
-    assert_eq!(bad_enr_st, 404, "missing listener_id must fail with 404 before minting");
+    assert_eq!(
+        bad_enr_st, 404,
+        "missing listener_id must fail with 404 before minting"
+    );
 
     let (ok_enr_st, _, ok_enr_b) = http_req(
         port,
@@ -698,7 +723,10 @@ async fn v45_standby_hot_listeners_http_connect_acl_ttl_rtt_and_user_stats() {
         &[],
     )
     .await;
-    assert_eq!(dup_dst, 404, "deleting already-removed listener must return 404");
+    assert_eq!(
+        dup_dst, 404,
+        "deleting already-removed listener must return 404"
+    );
     // Re-bind the exact deleted TCP port to prove listener socket was genuinely dropped!
     let rebound = TcpListener::bind(raw_sock)
         .await
@@ -711,12 +739,19 @@ async fn v45_standby_hot_listeners_http_connect_acl_ttl_rtt_and_user_stats() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn v45_astra_regression_dial_teardown_forward_shift_backward_isolation_and_revocation_roundtrip() {
+async fn v45_astra_regression_dial_teardown_forward_shift_backward_isolation_and_revocation_roundtrip(
+) {
     let dir = TestDir::new("v45_astra");
     let ops_path = dir.path.join("operators.toml");
     let id_path = dir.path.join("server.id");
     let admin_tok = "astra-admin-token-1";
-    write_ops(&ops_path, admin_tok, "astra-op-1", "astra-ak-1", "astra-vw-1");
+    write_ops(
+        &ops_path,
+        admin_tok,
+        "astra-op-1",
+        "astra-ak-1",
+        "astra-vw-1",
+    );
 
     let mut cfg = ControllerConfig::new(ControllerMode::Standby, "astra-sec");
     cfg.identity_file = Some(id_path.clone());
@@ -787,7 +822,9 @@ async fn v45_astra_regression_dial_teardown_forward_shift_backward_isolation_and
     let dial_v: Value = serde_json::from_str(&b_d).unwrap();
     let dial_id = dial_v["id"].as_str().unwrap().to_string();
 
-    ctrl.wait_until_ready(Duration::from_secs(10)).await.unwrap();
+    ctrl.wait_until_ready(Duration::from_secs(10))
+        .await
+        .unwrap();
     let node_a = ctrl.root_uuid().unwrap();
     // P1-11: with heartbeat disabled, rtt_ms stays None after brief wait.
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -795,8 +832,14 @@ async fn v45_astra_regression_dial_teardown_forward_shift_backward_isolation_and
 
     // 2 (P0-07). Forward choice verification rejects shifted/wrong ?addr= with 409!
     let echo = spawn_http_and_echo_target().await;
-    let f1 = ctrl.forward_start(&node_a, "127.0.0.1:0", &echo.to_string()).await.unwrap();
-    let _f2 = ctrl.forward_start(&node_a, "127.0.0.1:0", &echo.to_string()).await.unwrap();
+    let f1 = ctrl
+        .forward_start(&node_a, "127.0.0.1:0", &echo.to_string())
+        .await
+        .unwrap();
+    let _f2 = ctrl
+        .forward_start(&node_a, "127.0.0.1:0", &echo.to_string())
+        .await
+        .unwrap();
     let (shift_st, _, _) = http_req(
         port,
         "DELETE",
@@ -806,7 +849,11 @@ async fn v45_astra_regression_dial_teardown_forward_shift_backward_isolation_and
     )
     .await;
     assert_eq!(shift_st, 409, "mismatched ?addr= must return 409 Conflict");
-    assert_eq!(ctrl.forward_info(&node_a).len(), 2, "rejected 409 must not stop either forward");
+    assert_eq!(
+        ctrl.forward_info(&node_a).len(),
+        2,
+        "rejected 409 must not stop either forward"
+    );
     let (ok_f_st, _, _) = http_req(
         port,
         "DELETE",
@@ -869,8 +916,12 @@ async fn v45_astra_regression_dial_teardown_forward_shift_backward_isolation_and
     let shared_port = free_port();
     let rport_a = format!("127.0.0.1:{shared_port}");
     let rport_b = format!("[::1]:{shared_port}");
-    ctrl.backward_start(&node_a, &echo.to_string(), &rport_a).await.unwrap();
-    ctrl.backward_start(&node_b, &echo.to_string(), &rport_b).await.unwrap();
+    ctrl.backward_start(&node_a, &echo.to_string(), &rport_a)
+        .await
+        .unwrap();
+    ctrl.backward_start(&node_b, &echo.to_string(), &rport_b)
+        .await
+        .unwrap();
     let mut stream_b = TcpStream::connect(&rport_b).await.unwrap();
     stream_b.write_all(b"ping-b-1").await.unwrap();
     let mut rbuf = [0u8; 8];
@@ -887,7 +938,10 @@ async fn v45_astra_regression_dial_teardown_forward_shift_backward_isolation_and
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&rbuf, b"ping-b-2", "stopping node A backward must NOT kill node B active stream");
+    assert_eq!(
+        &rbuf, b"ping-b-2",
+        "stopping node A backward must NOT kill node B active stream"
+    );
     drop(stream_b);
 
     // Tear down active dial A -> verify node A disappears from topology and repeat DELETE returns 404!

@@ -12,8 +12,8 @@ use undertow_crypto::{derive_bootstrap_key, AEAD_KEY_LEN};
 use undertow_protocol::{msg_type, E2eKeyring, Header, Message};
 
 use crate::channel::{ChannelSecurity, FrameObserver, FrameReader, FrameSender};
-use crate::wire_io::read_unsealed_wire_frame;
 use crate::quic::QuicBiStream;
+use crate::wire_io::read_unsealed_wire_frame;
 use crate::{BoxStream, TransportError};
 
 /// Number of independent native QUIC unidirectional data lanes opened on demand per QUIC link.

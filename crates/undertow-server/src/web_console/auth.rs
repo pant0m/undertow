@@ -160,9 +160,7 @@ pub async fn post_logout(State(st): State<SharedWebState>, headers: HeaderMap) -
     }
     if let Some(sid) = st.extract_cookie_sid(&headers) {
         if let Some(rec) = st.sessions.lookup(&sid, false) {
-            let csrf = headers
-                .get("x-undertow-csrf")
-                .and_then(|v| v.to_str().ok());
+            let csrf = headers.get("x-undertow-csrf").and_then(|v| v.to_str().ok());
             if !SessionStore::verify_csrf(&rec, csrf) {
                 return ApiError::forbidden("csrf_token_mismatch", "CSRF 校验未通过。")
                     .into_response();
@@ -196,7 +194,12 @@ pub async fn get_session(
         auth_revision: p.auth_revision.to_string(),
         expires_ms: p.expires_unix_ms,
         csrf_token: p.csrf_token.clone(),
-        capabilities: p.capabilities(st.mode, fleet.enabled, fleet.read_only, fleet.enroll_enabled),
+        capabilities: p.capabilities(
+            st.mode,
+            fleet.enabled,
+            fleet.read_only,
+            fleet.enroll_enabled,
+        ),
     }))
 }
 

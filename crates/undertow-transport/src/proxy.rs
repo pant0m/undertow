@@ -40,9 +40,9 @@ async fn dial_proxy_tcp(proxy_addr: &str) -> Result<TcpStream, TransportError> {
 fn validate_connect_target(target_addr: &str) -> Result<(), TransportError> {
     if target_addr.is_empty()
         || target_addr.len() > 300
-        || target_addr.bytes().any(|b| {
-            b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@')
-        })
+        || target_addr
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@'))
     {
         return Err(TransportError::Proxy(format!(
             "invalid CONNECT target {target_addr:?}"
@@ -50,8 +50,9 @@ fn validate_connect_target(target_addr: &str) -> Result<(), TransportError> {
     }
     // Enforce authority-form `host:port` (or `[ipv6]:port`) with numeric 1..=65535 port.
     let (host, port_str) = if let Some(rest) = target_addr.strip_prefix('[') {
-        rest.split_once("]:")
-            .ok_or_else(|| TransportError::Proxy(format!("invalid IPv6 CONNECT target {target_addr:?}")))?
+        rest.split_once("]:").ok_or_else(|| {
+            TransportError::Proxy(format!("invalid IPv6 CONNECT target {target_addr:?}"))
+        })?
     } else {
         if target_addr.matches(':').count() != 1 {
             return Err(TransportError::Proxy(format!(
@@ -343,8 +344,8 @@ where
                 password,
             } => {
                 // Round 1: Send Type 1 Negotiate on keep-alive connection.
-                let t1 = base64::engine::general_purpose::STANDARD
-                    .encode(ntlm::build_negotiate_type1());
+                let t1 =
+                    base64::engine::general_purpose::STANDARD.encode(ntlm::build_negotiate_type1());
                 send_connect_request(conn, target_addr, Some(&format!("NTLM {t1}"))).await?;
                 let (status1, head1) = read_http_response_head(conn).await?;
                 if status1 == 200 {

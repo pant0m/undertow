@@ -125,9 +125,12 @@ async fn drive_tun_udp_session(
     let mut close_rx = inner.socks_tcp_mux.close_watch(seq);
     let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<Bytes>(128);
     inner.fin_tracker.register(seq);
-    inner
-        .socks
-        .bind_seq(seq, node_uuid.clone(), IpAddr::V4(Ipv4Addr::LOCALHOST), None);
+    inner.socks.bind_seq(
+        seq,
+        node_uuid.clone(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        None,
+    );
     inner.socks.install_virtual_udp_sink(seq, udp_in_tx);
 
     let zero_addr = [0x01u8, 0, 0, 0, 0, 0, 0];
@@ -240,10 +243,7 @@ pub fn build_ipv4_udp_packet(
     }
     let src_addr = IpAddress::Ipv4(src_ip);
     let dst_addr = IpAddress::Ipv4(dst_ip);
-    let udp_repr = UdpRepr {
-        src_port,
-        dst_port,
-    };
+    let udp_repr = UdpRepr { src_port, dst_port };
     let ip_repr = Ipv4Repr {
         src_addr: src_ip,
         dst_addr: dst_ip,

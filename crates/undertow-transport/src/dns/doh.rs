@@ -147,7 +147,9 @@ impl DohClient {
             read_http_response(s).await?;
         if status != 200 {
             self.stream = None;
-            return Err(io::Error::other(format!("doh server returned HTTP {status}")));
+            return Err(io::Error::other(format!(
+                "doh server returned HTTP {status}"
+            )));
         }
         let final_body = if is_chunked {
             if content_len_opt.is_some() {
@@ -308,7 +310,11 @@ async fn serve_doh_conn(
             let _ = write_http_error(&mut stream, "400 Bad Request").await;
             break;
         };
-        let conn_hdr = if req.close_after { "close" } else { "keep-alive" };
+        let conn_hdr = if req.close_after {
+            "close"
+        } else {
+            "keep-alive"
+        };
         let head = format!(
             "HTTP/1.1 200 OK\r\n\
              Content-Type: application/dns-message\r\n\
@@ -520,7 +526,10 @@ async fn read_http_response(
                     ));
                 }
                 let parsed = vl.parse::<usize>().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid response content-length")
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid response content-length",
+                    )
                 })?;
                 if parsed > MAX_DNS_MSG_LEN {
                     return Err(io::Error::new(
@@ -633,9 +642,7 @@ async fn decode_chunked_body(
 }
 
 async fn write_http_error(stream: &mut BoxStream, status: &str) -> io::Result<()> {
-    let msg = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
+    let msg = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     stream.write_all(msg.as_bytes()).await?;
     stream.flush().await
 }

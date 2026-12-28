@@ -189,11 +189,17 @@ impl Controller {
 
     pub fn fleet_summary(&self) -> FleetSummary {
         let (rev_u, rev_pk, rev_ser) = self.inner.security.revocation_counts();
-        let (revision, known_nodes, used_enroll_tokens, read_only, enroll_enabled, state_file_configured) =
-            match &self.inner.config.fleet_registry {
-                Some(f) => f.stats_snapshot(),
-                None => (0, 0, 0, false, false, false),
-            };
+        let (
+            revision,
+            known_nodes,
+            used_enroll_tokens,
+            read_only,
+            enroll_enabled,
+            state_file_configured,
+        ) = match &self.inner.config.fleet_registry {
+            Some(f) => f.stats_snapshot(),
+            None => (0, 0, 0, false, false, false),
+        };
         FleetSummary {
             enabled: self.inner.config.fleet_registry.is_some(),
             read_only,
@@ -320,9 +326,8 @@ impl Controller {
             .map_err(|e| anyhow::anyhow!("invalid snapshot hex: {e}"))?;
         let snap = FleetStateSnapshot::from_bytes(&bytes)
             .map_err(|e| anyhow::anyhow!("invalid snapshot format: {e}"))?;
-        let (local_rev, snap_rev, snap_nodes, new_nodes, conflicts, added_revs) = fleet
-            .preview_snapshot(&snap)
-            .map_err(anyhow::Error::msg)?;
+        let (local_rev, snap_rev, snap_nodes, new_nodes, conflicts, added_revs) =
+            fleet.preview_snapshot(&snap).map_err(anyhow::Error::msg)?;
         Ok(SnapshotPreview {
             local_revision: local_rev.to_string(),
             snapshot_revision: snap_rev.to_string(),
@@ -334,11 +339,7 @@ impl Controller {
     }
 
     /// Verifies and commits a hex-encoded `FleetStateSnapshot` using local trust roots only.
-    pub fn fleet_import_snapshot_hex(
-        &self,
-        raw_hex: &str,
-        actor: Option<&str>,
-    ) -> Result<u64> {
+    pub fn fleet_import_snapshot_hex(&self, raw_hex: &str, actor: Option<&str>) -> Result<u64> {
         let Some(fleet) = &self.inner.config.fleet_registry else {
             bail!("fleet registry is disabled on this controller");
         };
@@ -361,7 +362,10 @@ impl Controller {
     }
 
     /// Exports a root-signed `FleetStateSnapshot` in memory as hex for one-time admin cold-standby download.
-    pub fn fleet_export_snapshot_hex_mem(&self, actor: Option<&str>) -> Result<(u64, usize, String)> {
+    pub fn fleet_export_snapshot_hex_mem(
+        &self,
+        actor: Option<&str>,
+    ) -> Result<(u64, usize, String)> {
         let Some(fleet) = &self.inner.config.fleet_registry else {
             bail!("fleet registry is disabled on this controller");
         };

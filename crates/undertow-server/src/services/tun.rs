@@ -12,9 +12,9 @@ pub mod udp;
 use std::collections::HashMap;
 #[cfg(feature = "tun")]
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 #[cfg(feature = "tun")]
 use std::sync::Mutex;
-use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -212,13 +212,8 @@ pub(crate) async fn create_os_tun(
         routes.add_route(r).map_err(anyhow::Error::msg)?;
     }
     let (stop_tx, stop_rx) = watch::channel(false);
-    let (os_handle, bridge) = open_os_tun(
-        req_name.as_deref(),
-        local_ip,
-        prefix,
-        mtu,
-        stop_rx.clone(),
-    )?;
+    let (os_handle, bridge) =
+        open_os_tun(req_name.as_deref(), local_ip, prefix, mtu, stop_rx.clone())?;
     let actual_name = os_handle.actual_name.clone();
     {
         let g = inner.tun.ifaces.lock().unwrap();

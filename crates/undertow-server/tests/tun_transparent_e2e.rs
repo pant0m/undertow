@@ -57,8 +57,14 @@ impl TxToken for CliTx<'_> {
 }
 
 impl Device for ClientPhy {
-    type RxToken<'a> = CliRx where Self: 'a;
-    type TxToken<'a> = CliTx<'a> where Self: 'a;
+    type RxToken<'a>
+        = CliRx
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = CliTx<'a>
+    where
+        Self: 'a;
 
     fn receive(&mut self, _ts: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let p = self.rx.pop_front()?;
@@ -124,7 +130,10 @@ async fn http_req(
     for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
-    head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
     s.write_all(head.as_bytes()).await.unwrap();
     if !body.is_empty() {
         s.write_all(body).await.unwrap();

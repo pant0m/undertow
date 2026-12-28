@@ -523,7 +523,9 @@ impl ClientCarrier {
                     }
                 })
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns udp query timed out"))??;
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "dns udp query timed out")
+                })??;
                 Ok(buf[..n].to_vec())
             }
             Self::Doh(client) => client.exchange(query, timeout_dur).await,
@@ -537,8 +539,7 @@ pub(super) async fn connect_dns_stream(
     zone: String,
 ) -> io::Result<DnsStream> {
     let mut rand_bytes = [0u8; 12];
-    undertow_crypto::fill_random(&mut rand_bytes)
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    undertow_crypto::fill_random(&mut rand_bytes).map_err(|e| io::Error::other(e.to_string()))?;
     let session_id = u64::from_be_bytes(rand_bytes[0..8].try_into().unwrap());
     let mut nonce = u32::from_be_bytes(rand_bytes[8..12].try_into().unwrap());
     let mut tx_id = (nonce & 0xFFFF) as u16;
@@ -562,7 +563,9 @@ pub(super) async fn connect_dns_stream(
         if let Ok(resp) = carrier.exchange(&q, tx_id, wait).await {
             if let Some(raw) = decode_dns_txt_response(&resp, tx_id) {
                 if let Some(rp) = TunPacket::decode(&raw) {
-                    if rp.session_id == session_id && (rp.flags & (FLAG_SYN | FLAG_ACK)) == (FLAG_SYN | FLAG_ACK) {
+                    if rp.session_id == session_id
+                        && (rp.flags & (FLAG_SYN | FLAG_ACK)) == (FLAG_SYN | FLAG_ACK)
+                    {
                         syn_ok = true;
                         break;
                     }
@@ -624,7 +627,11 @@ pub(super) async fn connect_dns_stream(
                 None => (client_seq, Vec::new()),
             };
             let pkt = TunPacket {
-                flags: if sending_fin { FLAG_FIN | FLAG_ACK } else { FLAG_ACK },
+                flags: if sending_fin {
+                    FLAG_FIN | FLAG_ACK
+                } else {
+                    FLAG_ACK
+                },
                 session_id,
                 seq: pkt_seq,
                 ack: expect_server_seq,
@@ -678,7 +685,8 @@ pub(super) async fn connect_dns_stream(
                         if misses >= MAX_CLIENT_CONSECUTIVE_MISSES || sending_fin {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(50 * u64::from(misses.min(8)))).await;
+                        tokio::time::sleep(Duration::from_millis(50 * u64::from(misses.min(8))))
+                            .await;
                         continue;
                     }
                 }

@@ -224,7 +224,10 @@ pub fn spawn_daemon_child(
     #[cfg(not(unix))]
     {
         if daemon_status(pid_file).running {
-            return Err(format!("node daemon already running on {}", pid_file.display()));
+            return Err(format!(
+                "node daemon already running on {}",
+                pid_file.display()
+            ));
         }
     }
 
@@ -352,7 +355,10 @@ pub fn process_alive(pid: u32) -> bool {
             .map(|img| {
                 let cur = std::env::current_exe()
                     .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+                    .and_then(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                    })
                     .unwrap_or_default();
                 img.to_ascii_lowercase() == cur
             })

@@ -60,23 +60,35 @@ pub async fn get_snapshot(
     let mut proxy_acl = st.controller.proxy_acl_view();
     // P1-05: redact detailed listener targets, fleet.listen_addr & custom ACL/pool/TUN route lists for read-only viewer/shared accounts.
     let is_viewer_only = p.is_shared || p.role == OperatorRole::Viewer;
-    let (listeners, active_dials, desired_cascades, proxy_pools, tun_interfaces) =
-        if is_viewer_only {
-            fleet.listen_addr = None;
-            proxy_acl.allow_rules.clear();
-            proxy_acl.deny_rules.clear();
-            let mut redacted_pools = all_pools;
-            for pool in &mut redacted_pools {
-                pool.rules.clear();
-            }
-            let mut redacted_tuns = all_tuns;
-            for tun in &mut redacted_tuns {
-                tun.routes.clear();
-            }
-            (Vec::new(), Vec::new(), Vec::new(), redacted_pools, redacted_tuns)
-        } else {
-            (all_listeners, all_dials, all_desired_cascades, all_pools, all_tuns)
-        };
+    let (listeners, active_dials, desired_cascades, proxy_pools, tun_interfaces) = if is_viewer_only
+    {
+        fleet.listen_addr = None;
+        proxy_acl.allow_rules.clear();
+        proxy_acl.deny_rules.clear();
+        let mut redacted_pools = all_pools;
+        for pool in &mut redacted_pools {
+            pool.rules.clear();
+        }
+        let mut redacted_tuns = all_tuns;
+        for tun in &mut redacted_tuns {
+            tun.routes.clear();
+        }
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            redacted_pools,
+            redacted_tuns,
+        )
+    } else {
+        (
+            all_listeners,
+            all_dials,
+            all_desired_cascades,
+            all_pools,
+            all_tuns,
+        )
+    };
     let audit_health = st.controller.audit_health();
 
     Ok(Json(SnapshotView {
@@ -111,7 +123,12 @@ pub async fn get_snapshot(
         operators_configured: ops_cfg,
         operators_healthy: ops_healthy,
         operators_error: ops_err,
-        capabilities: p.capabilities(st.mode, fleet.enabled, fleet.read_only, fleet.enroll_enabled),
+        capabilities: p.capabilities(
+            st.mode,
+            fleet.enabled,
+            fleet.read_only,
+            fleet.enroll_enabled,
+        ),
     }))
 }
 
@@ -139,7 +156,9 @@ pub async fn get_nodes(
                 || n.memo.to_ascii_lowercase().contains(q)
                 || n.current_ip.to_ascii_lowercase().contains(q)
                 || n.os.to_ascii_lowercase().contains(q)
-                || n.lan_ips.iter().any(|ip| ip.to_ascii_lowercase().contains(q));
+                || n.lan_ips
+                    .iter()
+                    .any(|ip| ip.to_ascii_lowercase().contains(q));
             if !hit {
                 continue;
             }
@@ -172,7 +191,11 @@ pub async fn get_nodes(
             memo: n.memo.clone(),
             memo_etag: format!("v{}", obs.memo_version),
             state: "on",
-            auth_mode: if serial.is_some() { "v3_cert" } else { "legacy_psk" },
+            auth_mode: if serial.is_some() {
+                "v3_cert"
+            } else {
+                "legacy_psk"
+            },
             e2e_ready: st.controller.has_e2e_session(&n.uuid),
             pubkey_fingerprint: fp,
             cert_serial: serial.map(|s| s.to_string()),
@@ -228,7 +251,11 @@ pub async fn get_node_detail(
         memo: n.memo.clone(),
         memo_etag: format!("v{}", obs.memo_version),
         state: "on",
-        auth_mode: if serial.is_some() { "v3_cert" } else { "legacy_psk" },
+        auth_mode: if serial.is_some() {
+            "v3_cert"
+        } else {
+            "legacy_psk"
+        },
         e2e_ready: st.controller.has_e2e_session(&n.uuid),
         pubkey_fingerprint: fp,
         cert_serial: serial.map(|s| s.to_string()),

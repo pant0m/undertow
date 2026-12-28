@@ -147,7 +147,11 @@ pub async fn get_events(
         }
     });
 
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    ))
 }
 
 fn session_still_valid(
@@ -188,7 +192,11 @@ where
     tokio::spawn(async move {
         if needs_reset {
             let _ = tx
-                .send(Event::default().event("reset").data("{\"reason\":\"instance_changed\"}"))
+                .send(
+                    Event::default()
+                        .event("reset")
+                        .data("{\"reason\":\"instance_changed\"}"),
+                )
                 .await;
         } else {
             let rev = st.current_event_rev();
@@ -197,7 +205,10 @@ where
                     Event::default()
                         .id(format!("{}.{rev}", st.instance_id))
                         .event("ready")
-                        .data(json!({"instance": st.instance_id, "revision": rev.to_string()}).to_string()),
+                        .data(
+                            json!({"instance": st.instance_id, "revision": rev.to_string()})
+                                .to_string(),
+                        ),
                 )
                 .await;
         }

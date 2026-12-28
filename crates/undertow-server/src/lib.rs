@@ -28,7 +28,9 @@ pub use config::{
 };
 pub use security::StoreDurability;
 pub use services::allowlist::{AllowlistEntryView, AllowlistUserStatsView};
-pub use services::desired_cascades::{CascadeRestoreStatus, DesiredCascadeKind, DesiredCascadeView};
+pub use services::desired_cascades::{
+    CascadeRestoreStatus, DesiredCascadeKind, DesiredCascadeView,
+};
 pub use services::desired_tunnels::{DesiredTunnelKind, DesiredTunnelView, TunnelRestoreStatus};
 pub use services::ha_sync::{HaConfig, HaRole, HaStatusView, HaSyncApplySummary, HaSyncBundle};
 pub use services::listeners::{ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView};
@@ -41,6 +43,8 @@ pub use services::proxy_pool::{
 };
 pub use services::session::{InteractiveSessionHandle, SessionEvent, SessionKind};
 pub use services::telemetry::{TelemetrySample, TelemetrySeriesView, TelemetrySummary};
+#[cfg(feature = "tun")]
+pub use services::tun::{build_ipv4_udp_packet, PacketBridge};
 pub use services::tun::{
     TunInterfaceSpec, TunInterfaceView, TunRouteSpec, TunRouteTarget, TunRouteView,
 };
@@ -48,8 +52,6 @@ pub use services::webhooks::{
     CreateWebhookSpec, PatchWebhookSpec, WebhookChannel, WebhookDeliveryResult, WebhookEventKind,
     WebhookView,
 };
-#[cfg(feature = "tun")]
-pub use services::tun::{build_ipv4_udp_packet, PacketBridge};
 
 pub use undertow_core::{FileProgress, ProgressCallback};
 

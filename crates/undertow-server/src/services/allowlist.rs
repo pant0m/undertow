@@ -105,11 +105,7 @@ impl ProxyAllowlistRegistry {
         let mut g = self.entries.lock().unwrap();
         g.retain(|_, v| v.expires_at > now);
         if g.len() >= MAX_ALLOWLIST_ENTRIES && !g.contains_key(&ip) {
-            if let Some(oldest) = g
-                .iter()
-                .min_by_key(|(_, v)| v.expires_at)
-                .map(|(k, _)| *k)
-            {
+            if let Some(oldest) = g.iter().min_by_key(|(_, v)| v.expires_at).map(|(k, _)| *k) {
                 g.remove(&oldest);
             }
         }
@@ -205,11 +201,7 @@ impl ProxyAllowlistRegistry {
     }
 
     pub fn revoke_ip(&self, ip: IpAddr) -> Option<String> {
-        self.entries
-            .lock()
-            .unwrap()
-            .remove(&ip)
-            .map(|e| e.owner)
+        self.entries.lock().unwrap().remove(&ip).map(|e| e.owner)
     }
 
     pub fn list(&self) -> Vec<AllowlistEntryView> {

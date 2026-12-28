@@ -30,8 +30,8 @@ use crate::audit::{AuditAction, AuditEvent, AuditOutcome};
 use crate::services::common::{normalize_local_bind, spawn_managed_listener, ServiceStopper};
 
 use handler::{handle_pool_connection, PoolRuntime};
-pub use router::{PoolStrategy, RouteAction, RoutingRuleSpec};
 use router::PoolRouter;
+pub use router::{PoolStrategy, RouteAction, RoutingRuleSpec};
 
 const POOLS_STATE_VERSION: u32 = 1;
 const MAX_PROXY_POOLS: usize = 64;
@@ -216,7 +216,9 @@ fn open_password(
     String::from_utf8(pt).map_err(|_| "invalid UTF-8 password".to_string())
 }
 
-fn validate_and_normalize_spec(spec: &ProxyPoolSpec) -> Result<(String, Vec<String>, PoolRouter, usize)> {
+fn validate_and_normalize_spec(
+    spec: &ProxyPoolSpec,
+) -> Result<(String, Vec<String>, PoolRouter, usize)> {
     let bind_raw = if spec.listen_addr.trim().is_empty() {
         "127.0.0.1:0"
     } else {
@@ -232,7 +234,10 @@ fn validate_and_normalize_spec(spec: &ProxyPoolSpec) -> Result<(String, Vec<Stri
             continue;
         }
         anyhow::ensure!(
-            u.len() <= 64 && !u.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()),
+            u.len() <= 64
+                && !u
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()),
             "invalid member node_uuid {u:?}"
         );
         if seen.insert(u.to_string()) {
@@ -251,10 +256,7 @@ fn validate_and_normalize_spec(spec: &ProxyPoolSpec) -> Result<(String, Vec<Stri
         spec.username.len() <= 255 && spec.password.len() <= 255,
         "proxy pool credentials exceed 255 bytes"
     );
-    anyhow::ensure!(
-        spec.name.len() <= 128,
-        "proxy pool name exceeds 128 bytes"
-    );
+    anyhow::ensure!(spec.name.len() <= 128, "proxy pool name exceeds 128 bytes");
     let max_conns = if spec.max_conns == 0 {
         DEFAULT_MAX_CONNS
     } else {
@@ -406,11 +408,7 @@ impl ProxyPoolRegistry {
 
     pub fn list_views(&self, inner: &ControllerInner) -> Vec<ProxyPoolView> {
         let st = self.state.lock().unwrap();
-        let mut out: Vec<ProxyPoolView> = st
-            .pools
-            .values()
-            .map(|m| build_view(m, inner))
-            .collect();
+        let mut out: Vec<ProxyPoolView> = st.pools.values().map(|m| build_view(m, inner)).collect();
         out.sort_by_key(|v| (v.created_at_ms, v.listen_addr.clone()));
         out
     }
@@ -521,13 +519,7 @@ pub(crate) async fn create_pool(
         created_at_ms,
     };
 
-    let managed = spawn_pool_listener(
-        inner,
-        listener,
-        stored,
-        router,
-        spec.password,
-    );
+    let managed = spawn_pool_listener(inner, listener, stored, router, spec.password);
 
     let persist_res: Result<ProxyPoolView, (anyhow::Error, Option<ManagedPool>)> = {
         let mut st = inner.proxy_pools.state.lock().unwrap();
@@ -706,7 +698,13 @@ pub(crate) fn spawn_restore_persisted(inner: Arc<ControllerInner>) {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(pool = %stored.id, error = %e, "failed to decrypt persisted proxy pool password");
-                    inner.proxy_pools.state.lock().unwrap().failed_restore.push(stored);
+                    inner
+                        .proxy_pools
+                        .state
+                        .lock()
+                        .unwrap()
+                        .failed_restore
+                        .push(stored);
                     continue;
                 }
             };
@@ -714,7 +712,13 @@ pub(crate) fn spawn_restore_persisted(inner: Arc<ControllerInner>) {
                 Ok(r) => r,
                 Err(e) => {
                     warn!(pool = %stored.id, error = %e, "failed to compile persisted proxy pool rules");
-                    inner.proxy_pools.state.lock().unwrap().failed_restore.push(stored);
+                    inner
+                        .proxy_pools
+                        .state
+                        .lock()
+                        .unwrap()
+                        .failed_restore
+                        .push(stored);
                     continue;
                 }
             };
@@ -722,14 +726,26 @@ pub(crate) fn spawn_restore_persisted(inner: Arc<ControllerInner>) {
                 Ok(l) => l,
                 Err(e) => {
                     warn!(pool = %stored.id, addr = %stored.listen_addr, error = %e, "failed to rebind persisted proxy pool");
-                    inner.proxy_pools.state.lock().unwrap().failed_restore.push(stored);
+                    inner
+                        .proxy_pools
+                        .state
+                        .lock()
+                        .unwrap()
+                        .failed_restore
+                        .push(stored);
                     continue;
                 }
             };
             let id = stored.id.clone();
             let addr = stored.listen_addr.clone();
             let managed = spawn_pool_listener(&inner, listener, stored, router, password);
-            inner.proxy_pools.state.lock().unwrap().pools.insert(id.clone(), managed);
+            inner
+                .proxy_pools
+                .state
+                .lock()
+                .unwrap()
+                .pools
+                .insert(id.clone(), managed);
             info!(pool = %id, listen = %addr, "restored persisted multi-node proxy pool");
         }
         inner.bump_epoch();
@@ -752,7 +768,6 @@ async fn bind_pool_with_retry(inner: &ControllerInner, addr: &str) -> std::io::R
             Err(e) => return Err(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::AddrInUse, "address in use")
-    }))
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrInUse, "address in use")))
 }

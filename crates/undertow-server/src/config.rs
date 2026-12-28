@@ -10,9 +10,15 @@ use undertow_transport::IdentityKeyPair;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControllerMode {
-    Passive { listen: String },
-    Active { connect: String },
-    ActiveList { connects: Vec<String> },
+    Passive {
+        listen: String,
+    },
+    Active {
+        connect: String,
+    },
+    ActiveList {
+        connects: Vec<String>,
+    },
     /// Zero-listener boot: controller stays online while listeners/dials are added via Web Console.
     Standby,
 }

@@ -36,7 +36,8 @@ pub fn handle_shell_req(ctx: Arc<NodeContext>) {
     let gbk = ctx.config.is_gbk();
     let (id, stdin_rx, cancel_rx) = ctx.sessions.start(NodeSessionKind::Shell);
     let (resize_tx, resize_rx) = watch::channel((80u16, 24u16));
-    ctx.sessions.set_resize_tx(NodeSessionKind::Shell, id, resize_tx);
+    ctx.sessions
+        .set_resize_tx(NodeSessionKind::Shell, id, resize_tx);
 
     tokio::spawn(async move {
         // Offload PTY creation (openpty/fork/exec or Windows ConPTY) to a blocking thread

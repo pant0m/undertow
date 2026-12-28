@@ -68,7 +68,12 @@ pub struct FileJobStore {
 }
 
 impl FileJobStore {
-    pub fn list_for(&self, actor: &str, role: OperatorRole, is_shared: bool) -> (usize, Vec<FileJobView>, u64) {
+    pub fn list_for(
+        &self,
+        actor: &str,
+        role: OperatorRole,
+        is_shared: bool,
+    ) -> (usize, Vec<FileJobView>, u64) {
         self.prune_expired();
         let g = self.inner.lock().unwrap();
         let total_count = g.jobs.len();
@@ -195,7 +200,9 @@ impl FileJobStore {
         e.abort = None;
         match res {
             Ok(bytes) => {
-                let actual = std::fs::metadata(&e.staging_path).map(|m| m.len()).unwrap_or(bytes);
+                let actual = std::fs::metadata(&e.staging_path)
+                    .map(|m| m.len())
+                    .unwrap_or(bytes);
                 g.reserved_total = g
                     .reserved_total
                     .saturating_sub(e.reserved_bytes)
@@ -243,8 +250,9 @@ impl FileJobStore {
 }
 
 fn ensure_private_staging_dir(dir: &Path) -> Result<(), ApiError> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| ApiError::unavailable("staging_dir_error", format!("无法创建暂存目录：{e}")))?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        ApiError::unavailable("staging_dir_error", format!("无法创建暂存目录：{e}"))
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -299,7 +307,10 @@ pub async fn post_upload_to_node(
     let p = st.authenticate_mutation(&headers, OperatorRole::Operator)?;
     ensure_private_staging_dir(&st.staging_dir)?;
 
-    let job_id = format!("job_{}", &random_hex_32().map_err(|_| ApiError::unavailable("csprng_failed", "随机数失败"))?[..16]);
+    let job_id = format!(
+        "job_{}",
+        &random_hex_32().map_err(|_| ApiError::unavailable("csprng_failed", "随机数失败"))?[..16]
+    );
     let staging_path = st.staging_dir.join(format!("{job_id}.up.tmp"));
     let mut remote_path = String::new();
     let mut display_name = String::from("upload.bin");
@@ -350,7 +361,9 @@ pub async fn post_upload_to_node(
 
     if remote_path.is_empty() || !staging_path.exists() {
         let _ = std::fs::remove_file(&staging_path);
-        return Err(ApiError::bad_request("必须提供 file 文件内容和 remote_path 远端目标路径。"));
+        return Err(ApiError::bad_request(
+            "必须提供 file 文件内容和 remote_path 远端目标路径。",
+        ));
     }
 
     let now = now_unix_ms();
@@ -430,7 +443,10 @@ pub async fn post_download_from_node(
         return Err(ApiError::bad_request("remote_path 不能为空。"));
     }
     ensure_private_staging_dir(&st.staging_dir)?;
-    let job_id = format!("job_{}", &random_hex_32().map_err(|_| ApiError::unavailable("csprng_failed", "随机数失败"))?[..16]);
+    let job_id = format!(
+        "job_{}",
+        &random_hex_32().map_err(|_| ApiError::unavailable("csprng_failed", "随机数失败"))?[..16]
+    );
     let staging_path = st.staging_dir.join(format!("{job_id}.dn.tmp"));
     let display_name = sanitize_display_name(&remote_path);
     let now = now_unix_ms();
@@ -512,7 +528,10 @@ pub async fn get_job_download(
             return Err(ApiError::not_found("未找到该传输任务。"));
         }
         if !entry.view.ready_for_browser_download {
-            return Err(ApiError::conflict("job_not_ready", "文件尚未完成拉取提交，暂不可下载。"));
+            return Err(ApiError::conflict(
+                "job_not_ready",
+                "文件尚未完成拉取提交，暂不可下载。",
+            ));
         }
         entry.view.browser_receipt = "已交给浏览器（保存结果由浏览器确认）".to_string();
         (entry.staging_path.clone(), entry.view.display_name.clone())
@@ -681,7 +700,9 @@ pub async fn post_push_node_binary(
         }
     }
     if remote_path.len() > 512 || remote_path.chars().any(|c| c.is_control() || c == '\0') {
-        return Err(ApiError::bad_request("远端保存路径包含非法控制字符或超长。"));
+        return Err(ApiError::bad_request(
+            "远端保存路径包含非法控制字符或超长。",
+        ));
     }
 
     let job_id = format!(

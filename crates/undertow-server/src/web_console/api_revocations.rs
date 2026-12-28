@@ -28,7 +28,10 @@ pub struct ShutdownConfirmReq {
     pub confirmed: bool,
 }
 
-fn compute_revocation_etag(st: &SharedWebState, node_id: &str) -> (String, Option<String>, Option<u64>, usize) {
+fn compute_revocation_etag(
+    st: &SharedWebState,
+    node_id: &str,
+) -> (String, Option<String>, Option<u64>, usize) {
     let topo = st.controller.topology_snapshot();
     let desc = topo
         .iter_nodes()
@@ -36,8 +39,13 @@ fn compute_revocation_etag(st: &SharedWebState, node_id: &str) -> (String, Optio
         .count();
     let pk = st.controller.node_pubkey_hex(node_id);
     let serial = st.controller.node_cert_serial(node_id);
-    let pk_tag = pk.as_deref().map(|h| &h[..h.len().min(12)]).unwrap_or("none");
-    let ser_tag = serial.map(|s| s.to_string()).unwrap_or_else(|| "none".into());
+    let pk_tag = pk
+        .as_deref()
+        .map(|h| &h[..h.len().min(12)])
+        .unwrap_or("none");
+    let ser_tag = serial
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "none".into());
     let etag = format!("rev:{node_id}:{pk_tag}:{ser_tag}:{desc}");
     (etag, pk, serial, desc)
 }
@@ -83,7 +91,9 @@ pub async fn put_revoke_node(
         match st.idempotency.check(ck, &body) {
             IdempotencyLookup::Hit(code, cached) => {
                 let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
-                return Ok((status, [(header::CONTENT_TYPE, "application/json")], cached).into_response());
+                return Ok(
+                    (status, [(header::CONTENT_TYPE, "application/json")], cached).into_response(),
+                );
             }
             IdempotencyLookup::Conflict => {
                 return Err(ApiError::conflict(
@@ -103,8 +113,8 @@ pub async fn put_revoke_node(
             ApiError::precondition_required("吊销操作必须先拉取预览并携带 If-Match 版本头。")
         })?;
 
-    let req: RevokeConfirmReq = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::bad_request("吊销请求体格式无效。"))?;
+    let req: RevokeConfirmReq =
+        serde_json::from_slice(&body).map_err(|_| ApiError::bad_request("吊销请求体格式无效。"))?;
     if !req.confirmed {
         return Err(ApiError::bad_request("吊销身份必须显式 confirmed: true。"));
     }
@@ -143,7 +153,9 @@ pub async fn post_shutdown_node(
 ) -> Result<Json<Value>, ApiError> {
     let p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
     if !req.confirmed {
-        return Err(ApiError::bad_request("优雅下线必须显式确认 confirmed: true。"));
+        return Err(ApiError::bad_request(
+            "优雅下线必须显式确认 confirmed: true。",
+        ));
     }
     st.controller
         .shutdown_node(&id)

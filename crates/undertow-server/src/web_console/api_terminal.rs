@@ -78,10 +78,7 @@ pub async fn ws_node_terminal(
     Ok(ws
         .max_message_size(64 * 1024)
         .on_upgrade(move |socket| async move {
-            handle_terminal_ws(
-                socket, st, node_id, kind, cookie_sid, actor, role, auth_rev,
-            )
-            .await;
+            handle_terminal_ws(socket, st, node_id, kind, cookie_sid, actor, role, auth_rev).await;
         }))
 }
 
@@ -104,7 +101,9 @@ async fn handle_terminal_ws(
             Err(e) => {
                 let _ = ws_tx
                     .send(WsMessage::Text(
-                        json!({"type":"error","message": e.to_string()}).to_string().into(),
+                        json!({"type":"error","message": e.to_string()})
+                            .to_string()
+                            .into(),
                     ))
                     .await;
                 return;
@@ -113,7 +112,9 @@ async fn handle_terminal_ws(
     } else {
         let _ = ws_tx
             .send(WsMessage::Text(
-                json!({"type":"await_ssh_auth","node_id": node_id}).to_string().into(),
+                json!({"type":"await_ssh_auth","node_id": node_id})
+                    .to_string()
+                    .into(),
             ))
             .await;
         let Some(Ok(WsMessage::Text(first))) =
@@ -155,7 +156,9 @@ async fn handle_terminal_ws(
             Err(e) => {
                 let _ = ws_tx
                     .send(WsMessage::Text(
-                        json!({"type":"error","message": e.to_string()}).to_string().into(),
+                        json!({"type":"error","message": e.to_string()})
+                            .to_string()
+                            .into(),
                     ))
                     .await;
                 return;

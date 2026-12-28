@@ -45,7 +45,14 @@ async fn enterprise_http_connect_basic_and_ntlmv2_keepalive_and_proxy_chain() {
         for _ in 0..2 {
             let (mut cli, _) = basic_l.accept().await.unwrap();
             let head = read_http_head(&mut cli).await;
-            let dst = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().to_string();
+            let dst = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .to_string();
             if find_header(&head, "proxy-authorization") != Some(exp_b.as_str()) {
                 cli.write_all(b"HTTP/1.1 407 Proxy Auth Required\r\nProxy-Authenticate: Basic realm=\"corp\"\r\nContent-Length: 0\r\n\r\n")
                     .await
@@ -66,7 +73,10 @@ async fn enterprise_http_connect_basic_and_ntlmv2_keepalive_and_proxy_chain() {
         proxy: UpstreamProxy::parse_spec(&format!("http://corp_user:wrong@{basic_addr}")).unwrap(),
         ..Default::default()
     };
-    assert!(bad_cli.connect(&target_addr.to_string(), CONTROLLER_UUID, None).await.is_err());
+    assert!(bad_cli
+        .connect(&target_addr.to_string(), CONTROLLER_UUID, None)
+        .await
+        .is_err());
 
     // Valid Basic credentials -> full Undertow handshake & frame roundtrip
     let srv_cfg = EndpointConfig {
@@ -74,18 +84,24 @@ async fn enterprise_http_connect_basic_and_ntlmv2_keepalive_and_proxy_chain() {
         ..Default::default()
     };
     let good_cli = EndpointConfig {
-        proxy: UpstreamProxy::parse_spec(&format!("http://corp_user:s3cr3t!@{basic_addr}")).unwrap(),
+        proxy: UpstreamProxy::parse_spec(&format!("http://corp_user:s3cr3t!@{basic_addr}"))
+            .unwrap(),
         ..srv_cfg.clone()
     };
     let srv_t = tokio::spawn(async move {
         let (tcp, _) = target_l.accept().await.unwrap();
         let (mut r, _, _) = srv_cfg.accept(tcp, "1111111111", None).await.unwrap();
         match r.read_frame().await.unwrap() {
-            InboundFrame::Local { message, .. } => assert_eq!(message, Message::Heartbeat { ping: 7 }),
+            InboundFrame::Local { message, .. } => {
+                assert_eq!(message, Message::Heartbeat { ping: 7 })
+            }
             _ => panic!("expected local"),
         }
     });
-    let (_r, tx, _w) = good_cli.connect(&target_addr.to_string(), CONTROLLER_UUID, None).await.unwrap();
+    let (_r, tx, _w) = good_cli
+        .connect(&target_addr.to_string(), CONTROLLER_UUID, None)
+        .await
+        .unwrap();
     tx.send_message(
         Header::new(CONTROLLER_UUID, "1111111111", msg_type::HEARTBEAT, "").unwrap(),
         &Message::Heartbeat { ping: 7 },
@@ -111,7 +127,10 @@ async fn enterprise_http_connect_basic_and_ntlmv2_keepalive_and_proxy_chain() {
             .decode(auth1.strip_prefix("NTLM ").unwrap())
             .unwrap();
         assert_eq!(&raw1[0..8], b"NTLMSSP\0");
-        assert_eq!(u32::from_le_bytes([raw1[8], raw1[9], raw1[10], raw1[11]]), 1);
+        assert_eq!(
+            u32::from_le_bytes([raw1[8], raw1[9], raw1[10], raw1[11]]),
+            1
+        );
 
         // Build synthetic MS-NLMP Type 2 Challenge with TargetInfo (MsvAvEOL)
         let mut t2 = vec![0u8; 52];
@@ -133,13 +152,23 @@ async fn enterprise_http_connect_basic_and_ntlmv2_keepalive_and_proxy_chain() {
 
         // Round 2: expect NTLM Type 3 on SAME keep-alive TCP connection & verify NTProofStr!
         let h2 = read_http_head(&mut cli).await;
-        let dst = h2.lines().next().unwrap().split_whitespace().nth(1).unwrap().to_string();
+        let dst = h2
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_string();
         let auth2 = find_header(&h2, "proxy-authorization").expect("Type 3 header");
         let raw3 = base64::engine::general_purpose::STANDARD
             .decode(auth2.strip_prefix("NTLM ").unwrap())
             .unwrap();
         assert_eq!(&raw3[0..8], b"NTLMSSP\0");
-        assert_eq!(u32::from_le_bytes([raw3[8], raw3[9], raw3[10], raw3[11]]), 3);
+        assert_eq!(
+            u32::from_le_bytes([raw3[8], raw3[9], raw3[10], raw3[11]]),
+            3
+        );
         let nt_len = usize::from(u16::from_le_bytes([raw3[20], raw3[21]]));
         let nt_off = u32::from_le_bytes([raw3[24], raw3[25], raw3[26], raw3[27]]) as usize;
         let nt_resp = &raw3[nt_off..nt_off + nt_len];
@@ -150,7 +179,10 @@ async fn enterprise_http_connect_basic_and_ntlmv2_keepalive_and_proxy_chain() {
         check_in.extend_from_slice(&srv_chal);
         check_in.extend_from_slice(blob);
         let exp_proof = hmac_md5(&key_nt, &check_in);
-        assert_eq!(got_proof, &exp_proof, "server verified exact NTLMv2 NTProofStr");
+        assert_eq!(
+            got_proof, &exp_proof,
+            "server verified exact NTLMv2 NTProofStr"
+        );
 
         let mut up = TcpStream::connect(&dst).await.unwrap();
         cli.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -172,7 +204,9 @@ async fn enterprise_http_connect_basic_and_ntlmv2_keepalive_and_proxy_chain() {
         let (tcp, _) = target2_l.accept().await.unwrap();
         let (mut r, _, _) = srv_cfg2.accept(tcp, "2222222222", None).await.unwrap();
         match r.read_frame().await.unwrap() {
-            InboundFrame::Local { message, .. } => assert_eq!(message, Message::Heartbeat { ping: 88 }),
+            InboundFrame::Local { message, .. } => {
+                assert_eq!(message, Message::Heartbeat { ping: 88 })
+            }
             _ => panic!("expected local"),
         }
     });
@@ -200,13 +234,28 @@ async fn enterprise_http_connect_basic_and_ntlmv2_keepalive_and_proxy_chain() {
     let hop1_task = tokio::spawn(async move {
         let (mut cli, _) = hop1_l.accept().await.unwrap();
         let head = read_http_head(&mut cli).await;
-        let dst = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().to_string();
+        let dst = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_string();
         assert_eq!(
             find_header(&head, "proxy-authorization"),
-            Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("h1:p1")).as_str())
+            Some(
+                format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode("h1:p1")
+                )
+                .as_str()
+            )
         );
         let mut up = TcpStream::connect(&dst).await.unwrap();
-        cli.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+        cli.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
         let _ = tokio::io::copy_bidirectional(&mut cli, &mut up).await;
     });
 
@@ -225,7 +274,9 @@ async fn enterprise_http_connect_basic_and_ntlmv2_keepalive_and_proxy_chain() {
         let ip = std::net::Ipv4Addr::new(req[4], req[5], req[6], req[7]);
         let port = u16::from_be_bytes([req[8], req[9]]);
         let mut up = TcpStream::connect((ip, port)).await.unwrap();
-        cli.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await.unwrap();
+        cli.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            .await
+            .unwrap();
         let _ = tokio::io::copy_bidirectional(&mut cli, &mut up).await;
     });
 
@@ -242,7 +293,9 @@ async fn enterprise_http_connect_basic_and_ntlmv2_keepalive_and_proxy_chain() {
         let (tcp, _) = target3_l.accept().await.unwrap();
         let (mut r, _, _) = srv_cfg3.accept(tcp, "3333333333", None).await.unwrap();
         match r.read_frame().await.unwrap() {
-            InboundFrame::Local { message, .. } => assert_eq!(message, Message::Heartbeat { ping: 123 }),
+            InboundFrame::Local { message, .. } => {
+                assert_eq!(message, Message::Heartbeat { ping: 123 })
+            }
             _ => panic!("expected local"),
         }
     });

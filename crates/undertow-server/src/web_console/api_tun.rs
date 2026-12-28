@@ -49,7 +49,10 @@ pub async fn post_create_tun(
         AuditEvent::new(AuditAction::TunnelOpened, AuditOutcome::Success)
             .with_actor(&p.actor)
             .with_subject(&view.name)
-            .with_detail(&format!("web_tun_created cidr={} mtu={}", view.cidr, view.mtu)),
+            .with_detail(&format!(
+                "web_tun_created cidr={} mtu={}",
+                view.cidr, view.mtu
+            )),
     );
     Ok((StatusCode::CREATED, Json(json!(view))))
 }

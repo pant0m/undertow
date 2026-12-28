@@ -545,7 +545,12 @@ fn load_entries_from_file(path: &Path) -> anyhow::Result<LoadedOperators> {
         if !seen_hashes.insert(hash) {
             anyhow::bail!("duplicate token_sha256 across operators ({})", item.name);
         }
-        let api_key_hash = match item.api_key_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let api_key_hash = match item
+            .api_key_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(ak_hex) => {
                 let ab = hex::decode(ak_hex)?;
                 if ab.len() != 32 {

@@ -269,10 +269,13 @@ async fn binary_nodes_ws_tls_and_rehost_flags_work_end_to_end() {
     // Wait until undertow-server binds the listener before dialing with a no-reconnect node.
     let mut cli_stdout = BufReader::new(cli.stdout.take().unwrap());
     let mut ready_line = String::new();
-    timeout(Duration::from_secs(10), cli_stdout.read_line(&mut ready_line))
-        .await
-        .expect("ws server startup line timeout")
-        .unwrap();
+    timeout(
+        Duration::from_secs(10),
+        cli_stdout.read_line(&mut ready_line),
+    )
+    .await
+    .expect("ws server startup line timeout")
+    .unwrap();
     assert!(
         ready_line.contains("listening on"),
         "unexpected ws server startup stdout: {ready_line}"
@@ -391,13 +394,7 @@ async fn binary_cli_and_node_ssh_password_key_sshtunnel_and_file_transfer() {
         });
     }
 
-    expect_out(
-        &mut cli_stdout,
-        &mut out_acc,
-        &mut cursor,
-        "listening on",
-    )
-    .await;
+    expect_out(&mut cli_stdout, &mut out_acc, &mut cursor, "listening on").await;
 
     // 2. Start real root client node binary (`undertow-node -c`).
     let mut n0_proc = Command::new(node_bin())

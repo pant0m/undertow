@@ -54,9 +54,7 @@ impl ProxyHop {
 /// - bare `host:port` (defaults to HTTP CONNECT without auth)
 pub fn parse_proxy_uri(raw: &str) -> Result<ProxyHop, TransportError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        || trimmed.len() > 1024
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) || trimmed.len() > 1024
     {
         return Err(TransportError::Proxy(format!(
             "invalid proxy URI {raw:?}: empty, too long, or contains whitespace/control chars"
@@ -226,8 +224,7 @@ fn percent_decode(s: &str) -> Result<String, TransportError> {
             i += 1;
         }
     }
-    String::from_utf8(out)
-        .map_err(|_| TransportError::Proxy("non-UTF-8 proxy credentials".into()))
+    String::from_utf8(out).map_err(|_| TransportError::Proxy("non-UTF-8 proxy credentials".into()))
 }
 
 fn from_hex(b: u8) -> Result<u8, TransportError> {
@@ -267,7 +264,10 @@ pub fn extract_host(target_addr: &str) -> &str {
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
         IpAddr::V4(v4) => IpAddr::V4(v4),
     }
 }
@@ -597,14 +597,16 @@ mod tests {
         assert!(parse_proxy_uri("http://u:p%0d%0aInjected@1.2.3.4:8080").is_err());
         assert!(parse_proxy_uri("http://1.2.3.4:8080\r\nX").is_err());
 
-        let chain =
-            parse_proxy_chain("http://u:p@10.0.0.1:3128;socks5://10.0.0.2:1080").unwrap();
+        let chain = parse_proxy_chain("http://u:p@10.0.0.1:3128;socks5://10.0.0.2:1080").unwrap();
         assert_eq!(chain.len(), 2);
     }
 
     #[test]
     fn matches_no_proxy_and_os_system_proxy_parsers() {
-        assert!(matches_no_proxy("10.20.30.40:443", "localhost,10.0.0.0/8,.corp.local"));
+        assert!(matches_no_proxy(
+            "10.20.30.40:443",
+            "localhost,10.0.0.0/8,.corp.local"
+        ));
         assert!(matches_no_proxy("[::ffff:10.20.30.40]:443", "10.0.0.0/8"));
         assert!(matches_no_proxy("[0:0:0:0:0:0:0:1]:443", "::1"));
         assert!(matches_no_proxy("127.0.0.1:8080", "127.0.0.1:8080"));
@@ -614,7 +616,10 @@ mod tests {
         assert!(matches_no_proxy("api.corp.local:443", ".corp.local"));
         assert!(!matches_no_proxy("evilcorp.local:443", ".corp.local"));
         assert!(matches_no_proxy("intranet:443", "<local>"));
-        assert!(!matches_no_proxy("external.example.com:443", "10.0.0.0/8,<local>"));
+        assert!(!matches_no_proxy(
+            "external.example.com:443",
+            "10.0.0.0/8,<local>"
+        ));
 
         let scutil = r#"
 <dictionary> {
@@ -653,6 +658,9 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
                 auth: HttpProxyAuth::None,
             })
         );
-        assert_eq!(parse_windows_inet_settings(win_reg, "db.internal:443"), None);
+        assert_eq!(
+            parse_windows_inet_settings(win_reg, "db.internal:443"),
+            None
+        );
     }
 }

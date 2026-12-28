@@ -24,12 +24,12 @@ use undertow_transport::endpoint::WireMode;
 use undertow_transport::profile::WireProfile;
 use undertow_transport::{validate_private_file, write_private_file};
 
-pub use spec::{ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView};
 use spec::{
     normalize_protocol, random_id, validate_dial_target_for_mode, validate_listener_wire_profile,
     validate_ws_path, ListenersStateFile, StoredActiveDial, StoredListener,
     LISTENERS_STATE_VERSION, MAX_MANAGED_DIALS, MAX_MANAGED_LISTENERS,
 };
+pub use spec::{ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView};
 
 use crate::app::ControllerInner;
 use crate::audit::{AuditAction, AuditEvent, AuditOutcome};
@@ -290,7 +290,11 @@ impl ServerListenerRegistry {
             .values()
             .map(|l| l.stored.to_view(l.local_addr, l.is_primary))
             .collect();
-        out.sort_by(|a, b| b.is_primary.cmp(&a.is_primary).then_with(|| a.local_addr.cmp(&b.local_addr)));
+        out.sort_by(|a, b| {
+            b.is_primary
+                .cmp(&a.is_primary)
+                .then_with(|| a.local_addr.cmp(&b.local_addr))
+        });
         out
     }
 
@@ -307,7 +311,10 @@ impl ServerListenerRegistry {
             g.shutting_down = true;
             g.pending_listeners.clear();
             g.pending_dials.clear();
-            (g.listeners.drain().map(|(_, v)| v).collect(), g.dials.drain().map(|(_, v)| v).collect())
+            (
+                g.listeners.drain().map(|(_, v)| v).collect(),
+                g.dials.drain().map(|(_, v)| v).collect(),
+            )
         };
         for mut l in listeners {
             let _ = stop_and_await(l.stop_tx.take(), l.done_rx.take(), l.abort.take()).await;
@@ -437,7 +444,11 @@ async fn add_listener_inner(
                 abort: Some(handle.abort_handle()),
             },
         );
-        if persist_after && spec.auto_restore { inner.listeners.persist_locked(&g) } else { Ok(()) }
+        if persist_after && spec.auto_restore {
+            inner.listeners.persist_locked(&g)
+        } else {
+            Ok(())
+        }
     };
     if let Err(e) = persist_res {
         let _ = stop_listener_entry_by_id(inner, &id).await;
@@ -461,7 +472,10 @@ pub(crate) async fn add_listener(
     add_listener_inner(inner, spec, true).await
 }
 
-async fn stop_listener_entry_by_id(inner: &Arc<ControllerInner>, id: &str) -> Result<Option<SocketAddr>> {
+async fn stop_listener_entry_by_id(
+    inner: &Arc<ControllerInner>,
+    id: &str,
+) -> Result<Option<SocketAddr>> {
     let removed = {
         let mut g = inner.listeners.state.lock().unwrap();
         if g.listeners.get(id).is_some_and(|e| e.is_primary) {
@@ -472,7 +486,13 @@ async fn stop_listener_entry_by_id(inner: &Arc<ControllerInner>, id: &str) -> Re
     let Some(mut entry) = removed else {
         return Ok(None);
     };
-    if !stop_and_await(entry.stop_tx.take(), entry.done_rx.take(), entry.abort.take()).await {
+    if !stop_and_await(
+        entry.stop_tx.take(),
+        entry.done_rx.take(),
+        entry.abort.take(),
+    )
+    .await
+    {
         bail!("停止监听 {} 超时，端口释放未确认", entry.local_addr);
     }
     Ok(Some(entry.local_addr))
@@ -566,9 +586,18 @@ async fn add_active_dial_inner(
         }
         g.dials.insert(
             id.clone(),
-            ManagedDial { stored, stop_tx: Some(stop_tx), done_rx: Some(done_rx), abort: handle.abort_handle() },
+            ManagedDial {
+                stored,
+                stop_tx: Some(stop_tx),
+                done_rx: Some(done_rx),
+                abort: handle.abort_handle(),
+            },
         );
-        if persist_after && spec.auto_restore { inner.listeners.persist_locked(&g) } else { Ok(()) }
+        if persist_after && spec.auto_restore {
+            inner.listeners.persist_locked(&g)
+        } else {
+            Ok(())
+        }
     };
     if let Err(e) = persist_res {
         let _ = stop_dial_entry_by_id(inner, &id).await;
@@ -596,8 +625,17 @@ async fn stop_dial_entry_by_id(inner: &Arc<ControllerInner>, id: &str) -> Result
     let Some(mut entry) = inner.listeners.state.lock().unwrap().dials.remove(id) else {
         return Ok(None);
     };
-    if !stop_and_await(entry.stop_tx.take(), entry.done_rx.take(), Some(entry.abort)).await {
-        bail!("断开主动外连 {} 超时，连接回收未确认", entry.stored.target_addr);
+    if !stop_and_await(
+        entry.stop_tx.take(),
+        entry.done_rx.take(),
+        Some(entry.abort),
+    )
+    .await
+    {
+        bail!(
+            "断开主动外连 {} 超时，连接回收未确认",
+            entry.stored.target_addr
+        );
     }
     Ok(Some(entry.stored.target_addr))
 }
@@ -636,13 +674,22 @@ pub(crate) fn spawn_restore_persisted(inner: Arc<ControllerInner>) {
         loop {
             let next_l = {
                 let mut g = inner.listeners.state.lock().unwrap();
-                if g.shutting_down || g.pending_listeners.is_empty() { None } else { Some(g.pending_listeners.remove(0)) }
+                if g.shutting_down || g.pending_listeners.is_empty() {
+                    None
+                } else {
+                    Some(g.pending_listeners.remove(0))
+                }
             };
             let Some(l) = next_l else { break };
             let spec = ListenerSpec {
-                name: l.name.clone(), bind_addr: l.bind_addr.clone(), protocol: l.protocol.clone(),
-                tls_enable: l.tls_enable, ws_path: l.ws_path.clone(), domain: l.domain.clone(),
-                wire_profile: l.wire_profile.clone(), auto_restore: l.auto_restore,
+                name: l.name.clone(),
+                bind_addr: l.bind_addr.clone(),
+                protocol: l.protocol.clone(),
+                tls_enable: l.tls_enable,
+                ws_path: l.ws_path.clone(),
+                domain: l.domain.clone(),
+                wire_profile: l.wire_profile.clone(),
+                auto_restore: l.auto_restore,
             };
             let mut res = Err(anyhow::anyhow!("not attempted"));
             for attempt in 0..10 {
@@ -662,22 +709,38 @@ pub(crate) fn spawn_restore_persisted(inner: Arc<ControllerInner>) {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             match res {
-                Ok(v) => info!(id = %v.id, addr = %v.local_addr, proto = %v.protocol, "restored dynamic server listener"),
+                Ok(v) => {
+                    info!(id = %v.id, addr = %v.local_addr, proto = %v.protocol, "restored dynamic server listener")
+                }
                 Err(e) => {
                     warn!(addr = %l.bind_addr, error = %e, "failed to restore persisted listener; keeping record");
-                    inner.listeners.state.lock().unwrap().failed_listeners.push(l);
+                    inner
+                        .listeners
+                        .state
+                        .lock()
+                        .unwrap()
+                        .failed_listeners
+                        .push(l);
                 }
             }
         }
         loop {
             let next_d = {
                 let mut g = inner.listeners.state.lock().unwrap();
-                if g.shutting_down || g.pending_dials.is_empty() { None } else { Some(g.pending_dials.remove(0)) }
+                if g.shutting_down || g.pending_dials.is_empty() {
+                    None
+                } else {
+                    Some(g.pending_dials.remove(0))
+                }
             };
             let Some(d) = next_d else { break };
             let spec = ActiveDialSpec {
-                target_addr: d.target_addr.clone(), protocol: d.protocol.clone(), tls_enable: d.tls_enable,
-                ws_path: d.ws_path.clone(), domain: d.domain.clone(), auto_restore: d.auto_restore,
+                target_addr: d.target_addr.clone(),
+                protocol: d.protocol.clone(),
+                tls_enable: d.tls_enable,
+                ws_path: d.ws_path.clone(),
+                domain: d.domain.clone(),
+                auto_restore: d.auto_restore,
             };
             if let Err(e) = add_active_dial_inner(&inner, spec, false).await {
                 warn!(target = %d.target_addr, error = %e, "failed to restore persisted dial; keeping record");

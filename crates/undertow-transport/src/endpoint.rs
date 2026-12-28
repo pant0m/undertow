@@ -11,9 +11,9 @@ use tokio::task::JoinHandle;
 use crate::channel::{
     spawn_frame_channel_with_security, ChannelSecurity, FrameReader, FrameSender,
 };
-use crate::envelope::EnvelopeKeyResolver;
 #[cfg(feature = "dns")]
 use crate::dns::{dns_connect_doh, dns_connect_udp, DnsListener};
+use crate::envelope::EnvelopeKeyResolver;
 #[cfg(feature = "grpc")]
 use crate::grpc::{grpc_client_upgrade, grpc_server_upgrade};
 #[cfg(feature = "icmp")]
@@ -38,8 +38,8 @@ use crate::tls::{
 use crate::ws::{ws_client_upgrade, ws_server_upgrade};
 use crate::{BoxStream, TransportError};
 
-pub use types::{EndpointConfig, EndpointEnvelopeMode, UpstreamProxy, WireMode};
 use types::HsChoice;
+pub use types::{EndpointConfig, EndpointEnvelopeMode, UpstreamProxy, WireMode};
 
 impl EndpointConfig {
     /// Returns `true` when the outer transport already provides TLS 1.3 record confidentiality

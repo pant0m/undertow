@@ -64,10 +64,10 @@ impl SocksRegistry {
     }
 
     fn insert_service(&self, node_uuid: String, entry: SocksServiceEntry) {
-        self.last_node_creds
-            .lock()
-            .unwrap()
-            .insert(node_uuid.clone(), (entry.username.clone(), entry.password.clone()));
+        self.last_node_creds.lock().unwrap().insert(
+            node_uuid.clone(),
+            (entry.username.clone(), entry.password.clone()),
+        );
         self.services.lock().unwrap().insert(node_uuid, entry);
     }
 
@@ -315,7 +315,9 @@ pub(crate) async fn start_socks(
                 let close_rx = inner.socks_tcp_mux.close_watch(seq);
                 inner.fin_tracker.register(seq);
                 seqs.lock().unwrap().insert(seq);
-                inner.socks.bind_seq(seq, node_uuid.clone(), local_ip, peer_ip);
+                inner
+                    .socks
+                    .bind_seq(seq, node_uuid.clone(), local_ip, peer_ip);
                 metrics.on_open();
 
                 let Some((route, tx)) = inner.route_and_sender(&node_uuid) else {

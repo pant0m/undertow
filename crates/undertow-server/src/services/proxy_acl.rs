@@ -142,7 +142,10 @@ impl CompiledRule {
         if s.contains('*') || s.contains(char::is_whitespace) {
             return Err(format!("invalid domain ACL rule {raw:?}"));
         }
-        Ok(Self::DomainExact { host: s.clone(), raw: s })
+        Ok(Self::DomainExact {
+            host: s.clone(),
+            raw: s,
+        })
     }
 
     fn matches(&self, host_lower: &str, parsed_ip: Option<IpAddr>) -> bool {
@@ -184,7 +187,11 @@ struct CompiledPolicy {
 }
 
 impl CompiledPolicy {
-    fn compile(mut policy: ProxyAclPolicy, version: u64, load_error: Option<String>) -> Result<Self, String> {
+    fn compile(
+        mut policy: ProxyAclPolicy,
+        version: u64,
+        load_error: Option<String>,
+    ) -> Result<Self, String> {
         policy.allow_rules = policy
             .allow_rules
             .into_iter()
@@ -252,7 +259,9 @@ impl ProxyAclRegistry {
                         // Fail-closed (P0-01): preserve corrupt file on disk and block proxy
                         // traffic until an admin fixes or explicitly replaces the policy.
                         warn!(path = %path.display(), error = %e, "proxy_acl.json failed to load; entering fail-closed block mode");
-                        load_error = Some(format!("proxy_acl.json 加载失败（已故障封闭拦截代理）：{e}"));
+                        load_error = Some(format!(
+                            "proxy_acl.json 加载失败（已故障封闭拦截代理）：{e}"
+                        ));
                     }
                 }
             }
@@ -486,7 +495,8 @@ mod tests {
             "blocked_cloud_metadata"
         );
         assert_eq!(
-            reg.check_target("metadata.google.internal", 80).unwrap_err(),
+            reg.check_target("metadata.google.internal", 80)
+                .unwrap_err(),
             "blocked_cloud_metadata"
         );
         assert_eq!(

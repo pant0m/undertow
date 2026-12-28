@@ -11,9 +11,9 @@ use undertow_transport::endpoint::{EndpointConfig, UpstreamProxy, WireMode};
 use undertow_transport::parse_ed25519_pubkey_hex;
 
 use crate::cli::{resolve_secret, NodeArgs};
-use crate::config_file::NodeFileConfig;
 #[cfg(unix)]
 use crate::config_file::load_node_config_file;
+use crate::config_file::NodeFileConfig;
 use crate::daemon::{
     acquire_pid_lock, cleanup_files, daemon_status, default_log_file, default_pid_file,
     spawn_daemon_child, stop_daemon, write_ready_file, DaemonLock,

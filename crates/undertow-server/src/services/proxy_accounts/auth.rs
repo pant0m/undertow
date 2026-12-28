@@ -7,13 +7,11 @@ use std::sync::Arc;
 use base64::Engine as _;
 use undertow_transport::{constant_time_eq, hmac_sha256, verify_pbkdf2_hmac_sha256};
 
-use crate::audit::{AuditAction, AuditEvent, AuditOutcome};
 use crate::app::ControllerInner;
+use crate::audit::{AuditAction, AuditEvent, AuditOutcome};
 use crate::services::telemetry::AccountDenyReason;
 
-use super::{
-    now_unix_ms, ProxyAccountLease, ProxyAccountRegistry, AUTH_CACHE_MAX,
-};
+use super::{now_unix_ms, ProxyAccountLease, ProxyAccountRegistry, AUTH_CACHE_MAX};
 
 pub(crate) enum ProxyAuthOutcome {
     StaticOrAnonymous,

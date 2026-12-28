@@ -330,13 +330,7 @@ async fn quic_multistream_buffers_early_e2e_frames_until_key_installed() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // 2) Now send E2eKeyEstablish on Control Stream #0.
-    let h_est = Header::new(
-        CONTROLLER_UUID,
-        node_uuid,
-        msg_type::E2E_KEY_ESTABLISH,
-        "",
-    )
-    .unwrap();
+    let h_est = Header::new(CONTROLLER_UUID, node_uuid, msg_type::E2E_KEY_ESTABLISH, "").unwrap();
     srv_sender
         .send_message(
             h_est,

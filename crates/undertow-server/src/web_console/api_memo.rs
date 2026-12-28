@@ -65,7 +65,9 @@ pub async fn put_node_memo(
         match st.idempotency.check(ck, &body) {
             IdempotencyLookup::Hit(code, cached) => {
                 let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
-                return Ok((status, [(header::CONTENT_TYPE, "application/json")], cached).into_response());
+                return Ok(
+                    (status, [(header::CONTENT_TYPE, "application/json")], cached).into_response(),
+                );
             }
             IdempotencyLookup::Conflict => {
                 return Err(ApiError::conflict(
@@ -133,7 +135,8 @@ pub async fn put_node_memo(
     .to_string();
 
     if let Some(ck) = idem_key {
-        st.idempotency.store(ck, &body, StatusCode::OK.as_u16(), payload.clone());
+        st.idempotency
+            .store(ck, &body, StatusCode::OK.as_u16(), payload.clone());
     }
 
     let mut resp = (

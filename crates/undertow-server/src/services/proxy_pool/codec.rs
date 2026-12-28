@@ -59,19 +59,29 @@ pub(super) async fn read_socks5_request(
     password: &str,
 ) -> Option<(ClientRequest, Option<ProxyAccountLease>)> {
     let mut h2 = [0u8; 2];
-    timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut h2)).await.ok()?.ok()?;
+    timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut h2))
+        .await
+        .ok()?
+        .ok()?;
     if h2[0] != 0x05 || h2[1] == 0 || h2[1] > 64 {
         let _ = conn.write_all(&[0x05, 0xFF]).await;
         return None;
     }
     let mut methods = vec![0u8; h2[1] as usize];
-    timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut methods)).await.ok()?.ok()?;
+    timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut methods))
+        .await
+        .ok()?
+        .ok()?;
 
     let has_static = !username.is_empty() || !password.is_empty();
     let require_acct = inner.proxy_accounts.require_auth();
     let has_accts = inner.proxy_accounts.has_active_accounts();
     let chosen = if has_static || require_acct {
-        if methods.contains(&0x02) { 0x02 } else { 0xFF }
+        if methods.contains(&0x02) {
+            0x02
+        } else {
+            0xFF
+        }
     } else if has_accts && methods.contains(&0x02) {
         0x02
     } else if methods.contains(&0x00) {
@@ -87,17 +97,29 @@ pub(super) async fn read_socks5_request(
     let mut account_lease = None;
     if chosen == 0x02 {
         let mut ah = [0u8; 2];
-        timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut ah)).await.ok()?.ok()?;
+        timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut ah))
+            .await
+            .ok()?
+            .ok()?;
         if ah[0] != 0x01 {
             let _ = conn.write_all(&[0x01, 0x01]).await;
             return None;
         }
         let mut u = vec![0u8; ah[1] as usize];
-        timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut u)).await.ok()?.ok()?;
+        timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut u))
+            .await
+            .ok()?
+            .ok()?;
         let mut pl = [0u8; 1];
-        timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut pl)).await.ok()?.ok()?;
+        timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut pl))
+            .await
+            .ok()?
+            .ok()?;
         let mut p = vec![0u8; pl[0] as usize];
-        timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut p)).await.ok()?.ok()?;
+        timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut p))
+            .await
+            .ok()?
+            .ok()?;
         let u_str = std::str::from_utf8(&u).ok();
         let p_str = std::str::from_utf8(&p).ok();
         let provided = match (u_str, p_str) {
@@ -128,7 +150,10 @@ pub(super) async fn read_socks5_request(
     }
 
     let mut rq = [0u8; 4];
-    timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut rq)).await.ok()?.ok()?;
+    timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut rq))
+        .await
+        .ok()?
+        .ok()?;
     if rq[0] != 0x05 {
         let _ = conn
             .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -147,15 +172,24 @@ pub(super) async fn read_socks5_request(
     match socks5::fixed_tail_len_for_atyp(atyp) {
         Ok(Some(tail)) => {
             let mut tb = vec![0u8; tail];
-            timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut tb)).await.ok()?.ok()?;
+            timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut tb))
+                .await
+                .ok()?
+                .ok()?;
             raw_addr.extend_from_slice(&tb);
         }
         Ok(None) => {
             let mut dl = [0u8; 1];
-            timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut dl)).await.ok()?.ok()?;
+            timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut dl))
+                .await
+                .ok()?
+                .ok()?;
             raw_addr.push(dl[0]);
             let mut db = vec![0u8; dl[0] as usize + 2];
-            timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut db)).await.ok()?.ok()?;
+            timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut db))
+                .await
+                .ok()?
+                .ok()?;
             raw_addr.extend_from_slice(&db);
         }
         Err(_) => {
@@ -195,7 +229,9 @@ pub(super) async fn read_http_request(
         }
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
             let _ = conn
-                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return None;
         }
@@ -218,9 +254,7 @@ pub(super) async fn read_http_request(
     let target_raw = parts.next()?;
     let version = parts.next().unwrap_or("HTTP/1.1");
     if parts.next().is_some()
-        || !method
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b == b'-')
+        || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
         || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
     {
         return None;
@@ -251,7 +285,10 @@ pub(super) async fn read_http_request(
             proxy_auth_header = Some(v.trim());
             continue;
         }
-        if matches!(kl.as_str(), "proxy-connection" | "connection" | "keep-alive") {
+        if matches!(
+            kl.as_str(),
+            "proxy-connection" | "connection" | "keep-alive"
+        ) {
             continue;
         }
         if kl == "transfer-encoding" {
@@ -264,9 +301,7 @@ pub(super) async fn read_http_request(
     }
 
     let parsed_creds = extract_basic_creds(proxy_auth_header);
-    let provided = parsed_creds
-        .as_ref()
-        .map(|(u, p)| (u.as_str(), p.as_str()));
+    let provided = parsed_creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
     let account_lease = match inner
         .proxy_accounts
         .authenticate_connection(

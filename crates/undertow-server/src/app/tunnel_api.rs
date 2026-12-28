@@ -4,7 +4,9 @@ use crate::config::{BackwardServiceInfo, ForwardServiceInfo, NodeStatusReport, S
 use crate::services::allowlist::{AllowlistEntryView, AllowlistUserStatsView};
 use crate::services::desired_cascades::{self, DesiredCascadeKind, DesiredCascadeView};
 use crate::services::desired_tunnels::DesiredTunnelView;
-use crate::services::listeners::{ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView};
+use crate::services::listeners::{
+    ActiveDialSpec, ActiveDialView, ListenerSpec, ServerListenerView,
+};
 use crate::services::proxy_acl::{ProxyAclPolicy, ProxyAclView};
 use crate::services::proxy_pool::{ProxyPoolSpec, ProxyPoolView};
 use crate::services::session::InteractiveSessionHandle;
@@ -59,7 +61,8 @@ impl Controller {
         auto_restore: bool,
         ttl_secs: Option<u64>,
     ) -> anyhow::Result<(SocketAddr, String, Option<u64>)> {
-        let addr = socks::start_socks(&self.inner, node_uuid, bind_spec, username, password).await?;
+        let addr =
+            socks::start_socks(&self.inner, node_uuid, bind_spec, username, password).await?;
         let (id, eff_ttl) = self.inner.desired_tunnels.record_socks_with_ttl(
             node_uuid,
             &addr.to_string(),
@@ -269,7 +272,8 @@ impl Controller {
         rport: Option<String>,
     ) -> anyhow::Result<usize> {
         let before = self.inner.backwards.info(node_uuid);
-        let removed = backward::stop_backward(&self.inner, node_uuid, choice, rport.clone()).await?;
+        let removed =
+            backward::stop_backward(&self.inner, node_uuid, choice, rport.clone()).await?;
         if choice == 0 && rport.is_none() {
             self.inner
                 .desired_tunnels
@@ -303,7 +307,10 @@ impl Controller {
         rule_id: &str,
         enabled: bool,
     ) -> anyhow::Result<Option<DesiredTunnelView>> {
-        let res = self.inner.desired_tunnels.set_auto_restore(rule_id, enabled)?;
+        let res = self
+            .inner
+            .desired_tunnels
+            .set_auto_restore(rule_id, enabled)?;
         if res.is_some() {
             self.inner.bump_epoch();
         }
@@ -386,7 +393,11 @@ impl Controller {
         self.inner.tun.list_views()
     }
 
-    pub fn add_tun_route(&self, iface_name: &str, spec: TunRouteSpec) -> anyhow::Result<TunRouteView> {
+    pub fn add_tun_route(
+        &self,
+        iface_name: &str,
+        spec: TunRouteSpec,
+    ) -> anyhow::Result<TunRouteView> {
         let view = self.inner.tun.add_route(iface_name, spec)?;
         self.inner.bump_epoch();
         Ok(view)

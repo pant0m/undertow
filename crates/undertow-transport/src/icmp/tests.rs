@@ -93,11 +93,26 @@ fn icmpv6_wire_codec_reflection_filter_and_dual_stack_bind_parsing() {
     assert!(decode_icmp_packet_for(&refl, ICMPV6_TYPE_ECHO_REPLY, MAGIC_S2C, true).is_none());
 
     // Dual-stack bind address parsing
-    assert_eq!(parse_icmp_bind_ip("0.0.0.0:0").unwrap(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    assert_eq!(parse_icmp_bind_ip("::").unwrap(), IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-    assert_eq!(parse_icmp_bind_ip("[::]:0").unwrap(), IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-    assert_eq!(parse_icmp_bind_ip("[::1]:0").unwrap(), IpAddr::V6(Ipv6Addr::LOCALHOST));
-    assert_eq!(parse_icmp_bind_ip("::1").unwrap(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+    assert_eq!(
+        parse_icmp_bind_ip("0.0.0.0:0").unwrap(),
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    );
+    assert_eq!(
+        parse_icmp_bind_ip("::").unwrap(),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    );
+    assert_eq!(
+        parse_icmp_bind_ip("[::]:0").unwrap(),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    );
+    assert_eq!(
+        parse_icmp_bind_ip("[::1]:0").unwrap(),
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    );
+    assert_eq!(
+        parse_icmp_bind_ip("::1").unwrap(),
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    );
 }
 
 #[test]
@@ -109,7 +124,11 @@ fn aimd_congestion_control_grows_on_acks_and_halves_with_rtt_cooldown() {
     for _ in 0..8 {
         cc.on_rtt_sample(Duration::from_millis(20));
     }
-    assert!(cc.rto() <= Duration::from_millis(120), "RTO should tighten on 20ms RTT: {:?}", cc.rto());
+    assert!(
+        cc.rto() <= Duration::from_millis(120),
+        "RTO should tighten on 20ms RTT: {:?}",
+        cc.rto()
+    );
 
     // Additive increase: grows smoothly up to MAX_CWND (32).
     for _ in 0..40 {
@@ -141,8 +160,14 @@ async fn sr_arq_recovers_20_percent_loss_reordering_kernel_reflections_and_512k_
 
     let cli_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
     let srv_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-    let cli_sender: Arc<dyn PacketSender> = Arc::new(SimNetSender { tx: c2s_tx, src_ip: cli_ip });
-    let srv_sender: Arc<dyn PacketSender> = Arc::new(SimNetSender { tx: s2c_tx.clone(), src_ip: srv_ip });
+    let cli_sender: Arc<dyn PacketSender> = Arc::new(SimNetSender {
+        tx: c2s_tx,
+        src_ip: cli_ip,
+    });
+    let srv_sender: Arc<dyn PacketSender> = Arc::new(SimNetSender {
+        tx: s2c_tx.clone(),
+        src_ip: srv_ip,
+    });
 
     let (accept_tx, mut accept_rx) = mpsc::channel::<(IcmpStream, SocketAddr)>(8);
     let sessions = Arc::new(Mutex::new(HashMap::new()));
@@ -222,8 +247,12 @@ async fn sr_arq_recovers_20_percent_loss_reordering_kernel_reflections_and_512k_
     .expect("ICMP SR-ARQ handshake over lossy channel");
     let (mut srv, _) = accept_rx.recv().await.expect("server accepted ICMP stream");
 
-    let payload_c2s: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
-    let payload_s2c: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+    let payload_c2s: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
+    let payload_s2c: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 17 + 3) & 0xff) as u8)
+        .collect();
     let exp_c2s = payload_c2s.clone();
     let exp_s2c = payload_s2c.clone();
 
@@ -250,8 +279,14 @@ async fn icmpv6_stream_and_instant_listener_stop_teardown() {
 
     let cli_ip = IpAddr::V6("fd00::2".parse().unwrap());
     let srv_ip = IpAddr::V6("fd00::1".parse().unwrap());
-    let cli_sender: Arc<dyn PacketSender> = Arc::new(SimNetSender { tx: c2s_tx, src_ip: cli_ip });
-    let srv_sender: Arc<dyn PacketSender> = Arc::new(SimNetSender { tx: s2c_tx, src_ip: srv_ip });
+    let cli_sender: Arc<dyn PacketSender> = Arc::new(SimNetSender {
+        tx: c2s_tx,
+        src_ip: cli_ip,
+    });
+    let srv_sender: Arc<dyn PacketSender> = Arc::new(SimNetSender {
+        tx: s2c_tx,
+        src_ip: srv_ip,
+    });
 
     let (accept_tx, mut accept_rx) = mpsc::channel::<(IcmpStream, SocketAddr)>(8);
     let sessions = Arc::new(Mutex::new(HashMap::new()));
@@ -263,7 +298,8 @@ async fn icmpv6_stream_and_instant_listener_stop_teardown() {
     let stop_tx_c = stop_tx.clone();
     tokio::spawn(async move {
         while let Some((src, raw)) = c2s_rx.recv().await {
-            if let Some(pkt) = decode_icmp_packet_for(&raw, ICMPV6_TYPE_ECHO_REQUEST, MAGIC_C2S, true)
+            if let Some(pkt) =
+                decode_icmp_packet_for(&raw, ICMPV6_TYPE_ECHO_REQUEST, MAGIC_C2S, true)
             {
                 dispatch_server_packet(
                     &srv_sessions,

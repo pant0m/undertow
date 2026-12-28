@@ -10,7 +10,9 @@ use std::time::{Duration, Instant as StdInstant};
 use bytes::Bytes;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
+use smoltcp::socket::tcp::{
+    Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState,
+};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
     HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, IpProtocol, IpVersion, Ipv4Packet,
@@ -96,8 +98,14 @@ impl TxToken for MemTxToken<'_> {
 }
 
 impl Device for MemoryPhy {
-    type RxToken<'a> = MemRxToken where Self: 'a;
-    type TxToken<'a> = MemTxToken<'a> where Self: 'a;
+    type RxToken<'a>
+        = MemRxToken
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = MemTxToken<'a>
+    where
+        Self: 'a;
 
     fn receive(&mut self, _ts: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx_queue.pop_front()?;
@@ -126,7 +134,10 @@ struct ActiveTcpFlow {
     remote_closed: bool,
 }
 
-pub(super) fn resolve_target_node(inner: &ControllerInner, target: &TunRouteTarget) -> Option<String> {
+pub(super) fn resolve_target_node(
+    inner: &ControllerInner,
+    target: &TunRouteTarget,
+) -> Option<String> {
     match target {
         TunRouteTarget::Node { node_uuid } => {
             if inner.route_and_sender(node_uuid).is_some() {
@@ -160,9 +171,8 @@ pub(super) async fn run_tun_stack(
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let start = StdInstant::now();
-    let now_smol = |s: StdInstant| -> SmolInstant {
-        SmolInstant::from_micros(s.elapsed().as_micros() as i64)
-    };
+    let now_smol =
+        |s: StdInstant| -> SmolInstant { SmolInstant::from_micros(s.elapsed().as_micros() as i64) };
 
     let mut phy = MemoryPhy::new(mtu as usize);
     let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
@@ -581,11 +591,7 @@ fn pump_tcp_flows(
     progressed
 }
 
-fn flush_phy_tx(
-    phy: &mut MemoryPhy,
-    out_tx: &mpsc::Sender<Vec<u8>>,
-    metrics: &TunMetrics,
-) {
+fn flush_phy_tx(phy: &mut MemoryPhy, out_tx: &mpsc::Sender<Vec<u8>>, metrics: &TunMetrics) {
     // Non-blocking L3 packet transmit: drop under TX backpressure rather than stalling the stack.
     while let Some(pkt) = phy.tx_queue.pop_front() {
         let len = pkt.len() as u64;
@@ -620,9 +626,12 @@ async fn drive_tun_tcp_bridge(
     let rx = inner.socks_tcp_mux.register_stream(seq, &node_uuid, 1024);
     let mut close_rx = inner.socks_tcp_mux.close_watch(seq);
     inner.fin_tracker.register(seq);
-    inner
-        .socks
-        .bind_seq(seq, node_uuid.clone(), IpAddr::V4(Ipv4Addr::LOCALHOST), None);
+    inner.socks.bind_seq(
+        seq,
+        node_uuid.clone(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        None,
+    );
 
     let established = drive_node_socks5_request(
         &tx,

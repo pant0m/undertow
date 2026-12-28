@@ -88,7 +88,9 @@ impl HaRole {
             "" | "standalone" => Ok(Self::Standalone),
             "primary" => Ok(Self::Primary),
             "standby" => Ok(Self::Standby),
-            other => bail!("invalid --ha-role {other:?} (expected standalone, primary, or standby)"),
+            other => {
+                bail!("invalid --ha-role {other:?} (expected standalone, primary, or standby)")
+            }
         }
     }
 }
@@ -121,9 +123,15 @@ impl std::fmt::Debug for HaConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HaConfig")
             .field("role", &self.role)
-            .field("primary_url", &self.primary_url.as_deref().map(redact_webhook_url))
+            .field(
+                "primary_url",
+                &self.primary_url.as_deref().map(redact_webhook_url),
+            )
             .field("sync_interval_secs", &self.sync_interval_secs)
-            .field("auto_promote_after_failures", &self.auto_promote_after_failures)
+            .field(
+                "auto_promote_after_failures",
+                &self.auto_promote_after_failures,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -216,7 +224,10 @@ impl HaSyncManager {
             .as_deref()
             .and_then(|p| load_ha_revisions(p).ok())
             .unwrap_or((0, 0));
-        let init_rev = now_unix_secs().max(persisted_exported).max(persisted_applied).max(1);
+        let init_rev = now_unix_secs()
+            .max(persisted_exported)
+            .max(persisted_applied)
+            .max(1);
         let role = config.role;
         Self {
             config,
@@ -309,7 +320,10 @@ impl HaSyncManager {
             proxy_accounts: inner.proxy_accounts.export_persisted(),
             webhooks: inner.webhooks.export_stored(),
         };
-        let bundle_revision = self.export_rev.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        let bundle_revision = self
+            .export_rev
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         let applied_rev = self.state.lock().unwrap().applied_revision;
         let _ = self.persist_revisions(applied_rev, bundle_revision);
         let root_id = inner.security.server_identity();
@@ -357,7 +371,10 @@ impl HaSyncManager {
             bail!("only a Standby controller may apply incoming HA sync bundles");
         }
         if bundle.schema_version != HA_BUNDLE_SCHEMA_VERSION {
-            bail!("unsupported HA bundle schema_version {}", bundle.schema_version);
+            bail!(
+                "unsupported HA bundle schema_version {}",
+                bundle.schema_version
+            );
         }
         let signer_pk = parse_ed25519_pubkey_hex(&bundle.primary_root_pubkey_hex)
             .map_err(|e| anyhow::anyhow!("invalid primary_root_pubkey_hex: {e}"))?;
@@ -438,9 +455,8 @@ impl HaSyncManager {
         {
             let snap = FleetStateSnapshot::from_hex(snap_hex)
                 .map_err(|e| anyhow::anyhow!("parse HA fleet snapshot failed: {e}"))?;
-            let (_, _, _, _, conflicts, _) = fleet
-                .preview_snapshot(&snap)
-                .map_err(anyhow::Error::msg)?;
+            let (_, _, _, _, conflicts, _) =
+                fleet.preview_snapshot(&snap).map_err(anyhow::Error::msg)?;
             if conflicts > 0 {
                 bail!("refusing HA fleet snapshot with {conflicts} identity binding conflicts");
             }

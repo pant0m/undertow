@@ -134,7 +134,11 @@ pub async fn spawn_web_console(
         );
     }
     let _ = cfg.allow_non_loopback;
-    spawn_web_console_v4(controller, WebConsoleOptions::monitor(cfg.bind, cfg.token_file)).await
+    spawn_web_console_v4(
+        controller,
+        WebConsoleOptions::monitor(cfg.bind, cfg.token_file),
+    )
+    .await
 }
 
 pub async fn spawn_web_console_v4(
@@ -262,9 +266,7 @@ pub async fn spawn_web_console_from_cli(
         bail!("conflicting flags: specify either --web-console (read-only) or --web-manage (read/write), not both");
     }
 
-    let enabled = args.web_console
-        || args.web_manage
-        || explicit_flags.contains("web-bind");
+    let enabled = args.web_console || args.web_manage || explicit_flags.contains("web-bind");
     if !enabled {
         return Ok(None);
     }

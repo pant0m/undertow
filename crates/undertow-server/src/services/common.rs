@@ -198,12 +198,7 @@ pub async fn bridge_local_tcp(
             if let Some((reg, owner)) = &user_traffic {
                 reg.record_tx(owner, initial_tx_to_node.len());
             }
-            match Header::new(
-                CONTROLLER_UUID,
-                &node_uuid,
-                kind.data_type(),
-                route.clone(),
-            ) {
+            match Header::new(CONTROLLER_UUID, &node_uuid, kind.data_type(), route.clone()) {
                 Ok(hdr) => {
                     if tx
                         .send_message(hdr, &kind.data_msg(seq, initial_tx_to_node))

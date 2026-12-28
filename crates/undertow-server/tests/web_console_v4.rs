@@ -87,7 +87,14 @@ async fn login_cookie_and_csrf(port: u16, token: &str) -> (String, String) {
     let sid = extract_cookie(&head, "ut_session").expect("missing ut_session cookie");
     assert_ne!(sid, token, "cookie SID must be decoupled from static token");
     let cookie_hdr = format!("ut_session={sid}");
-    let (st2, _, b2) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &cookie_hdr)], &[]).await;
+    let (st2, _, b2) = http_req(
+        port,
+        "GET",
+        "/api/v1/session",
+        &[("Cookie", &cookie_hdr)],
+        &[],
+    )
+    .await;
     assert_eq!(st2, 200, "session endpoint failed: {b2}");
     let v: Value = serde_json::from_str(&b2).unwrap();
     let csrf = v["csrf_token"].as_str().unwrap().to_string();
@@ -172,7 +179,10 @@ async fn v4_a1_a2_nonloopback_https_and_shared_token_readonly_enforcement() {
         br#"{"text":"should-fail"}"#,
     )
     .await;
-    assert_eq!(st, 403, "shared web.token must NEVER gain write access: {body}");
+    assert_eq!(
+        st, 403,
+        "shared web.token must NEVER gain write access: {body}"
+    );
     assert!(body.contains("shared_token_readonly"), "{body}");
 
     // Verify GET /login sends Referrer-Policy: same-origin (so Chromium preserves Origin on form POST)
@@ -212,7 +222,10 @@ async fn v4_a1_a2_nonloopback_https_and_shared_token_readonly_enforcement() {
         b"token=wrong-token-value",
     )
     .await;
-    assert_eq!(rl_code, 429, "6th login failure must trigger 429 rate limit");
+    assert_eq!(
+        rl_code, 429,
+        "6th login failure must trigger 429 rate limit"
+    );
     assert!(
         rl_head.to_ascii_lowercase().contains("retry-after:"),
         "429 must include Retry-After: {rl_head}"
@@ -289,7 +302,9 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         up,
     );
     let node = spawn_node(ncfg).await.unwrap();
-    ctrl.wait_until_ready(Duration::from_secs(10)).await.unwrap();
+    ctrl.wait_until_ready(Duration::from_secs(10))
+        .await
+        .unwrap();
     let node_uuid = ctrl.root_uuid().unwrap();
     ctrl.wait_for_topology(Duration::from_secs(10), |t| {
         t.iter_nodes()
@@ -340,7 +355,12 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "PUT",
         &memo_path,
-        &[("Cookie", &op_ck), ("Origin", &origin), ("If-Match", "v1"), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("If-Match", "v1"),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"text":"no-csrf"}"#,
     )
     .await;
@@ -350,7 +370,12 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "PUT",
         &memo_path,
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"text":"no-if-match"}"#,
     )
     .await;
@@ -360,7 +385,13 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "PUT",
         &memo_path,
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("If-Match", "v99"), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+            ("If-Match", "v99"),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"text":"stale"}"#,
     )
     .await;
@@ -400,7 +431,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         br#"{"text":"different-body"}"#,
     )
     .await;
-    assert_eq!(st, 409, "reusing idempotency key with different body must return 409");
+    assert_eq!(
+        st, 409,
+        "reusing idempotency key with different body must return 409"
+    );
 
     // 3) Start SOCKS5, Forward, Backward via V4 API + test Dynamic IP Allowlist enforcement!
     let echo = spawn_echo_srv().await;
@@ -408,7 +442,12 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "POST",
         &format!("/api/v1/nodes/{node_uuid}/socks"),
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"bind":"127.0.0.1:0","generate_password":true,"auto_restore":true}"#,
     )
     .await;
@@ -421,14 +460,22 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     // GET /api/v1/tunnels must NEVER leak SOCKS5 password!
     let (st, _, tb) = http_req(port, "GET", "/api/v1/tunnels", &[("Cookie", &view_ck)], &[]).await;
     assert_eq!(st, 200);
-    assert!(!tb.contains(&socks_pw), "SOCKS5 password must never leak into /api/v1/tunnels");
+    assert!(
+        !tb.contains(&socks_pw),
+        "SOCKS5 password must never leak into /api/v1/tunnels"
+    );
 
     // Create Forward + Backward.
     let (st, _, _) = http_req(
         port,
         "POST",
         &format!("/api/v1/nodes/{node_uuid}/forwards"),
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+            ("Content-Type", "application/json"),
+        ],
         format!(r#"{{"local_bind":"127.0.0.1:0","remote_addr":"{echo}"}}"#).as_bytes(),
     )
     .await;
@@ -438,7 +485,12 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "POST",
         &format!("/api/v1/nodes/{node_uuid}/backwards"),
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+            ("Content-Type", "application/json"),
+        ],
         format!(r#"{{"rport":"{bwd_port}","lport":"{echo}"}}"#).as_bytes(),
     )
     .await;
@@ -449,7 +501,12 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "PUT",
         "/api/v1/allowlist/policy",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"enforced":true}"#,
     )
     .await;
@@ -459,8 +516,13 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         let mut s = TcpStream::connect(socks_addr).await.unwrap();
         let _ = s.write_all(&[0x05, 0x01, 0x02]).await;
         let mut buf = [0u8; 2];
-        let r = timeout(Duration::from_secs(2), s.read_exact(&mut buf)).await.unwrap();
-        assert!(r.is_err(), "un-allowlisted SOCKS5 client must be dropped before handshake");
+        let r = timeout(Duration::from_secs(2), s.read_exact(&mut buf))
+            .await
+            .unwrap();
+        assert!(
+            r.is_err(),
+            "un-allowlisted SOCKS5 client must be dropped before handshake"
+        );
     }
 
     // Knock with isolated API key -> OpenResty check returns allowed:true -> SOCKS5 handshake succeeds!
@@ -474,7 +536,14 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     .await;
     assert_eq!(st, 200, "knock failed: {kb}");
 
-    let (st, _, cb) = http_req(port, "GET", "/api/v1/allowlist/check?ip=127.0.0.1", &[], &[]).await;
+    let (st, _, cb) = http_req(
+        port,
+        "GET",
+        "/api/v1/allowlist/check?ip=127.0.0.1",
+        &[],
+        &[],
+    )
+    .await;
     assert_eq!(st, 200);
     assert!(cb.contains("\"allowed\":true"), "check endpoint: {cb}");
 
@@ -486,7 +555,11 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(buf, [0x05, 0x02], "allowlisted SOCKS5 client must complete handshake");
+        assert_eq!(
+            buf,
+            [0x05, 0x02],
+            "allowlisted SOCKS5 client must complete handshake"
+        );
     }
 
     // Revoke IP from allowlist -> blocked again!
@@ -494,7 +567,11 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "DELETE",
         "/api/v1/allowlist/127.0.0.1",
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf)],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+        ],
         &[],
     )
     .await;
@@ -505,7 +582,12 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "POST",
         "/api/v1/fleet/enroll-token",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"ttl_secs":300,"scene":"quic","connect_addr":"127.0.0.1:9000"}"#,
     )
     .await;
@@ -521,7 +603,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     )
     .await;
     assert_eq!(st1, 200);
-    assert!(cfg_txt.contains("reconnect = 3"), "generated node.toml must default to auto-reconnect");
+    assert!(
+        cfg_txt.contains("reconnect = 3"),
+        "generated node.toml must default to auto-reconnect"
+    );
     let (st2, _, _) = http_req(
         port,
         "GET",
@@ -530,7 +615,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         &[],
     )
     .await;
-    assert_eq!(st2, 404, "one-time delivery must be consumed after first download");
+    assert_eq!(
+        st2, 404,
+        "one-time delivery must be consumed after first download"
+    );
 
     // 4b) CDN onboarding: edge IP + bound Host domain + ws:80 (tls_enable=false) & invalid domain/path rejection!
     let (st, _, cdn_eb) = http_req(
@@ -553,11 +641,26 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     )
     .await;
     assert_eq!(st_cdn_dl, 200);
-    assert!(cdn_cfg_txt.contains("connect = \"122.228.223.14:80\""), "cdn node.toml connect: {cdn_cfg_txt}");
-    assert!(cdn_cfg_txt.contains("up = \"ws\""), "cdn node.toml up: {cdn_cfg_txt}");
-    assert!(cdn_cfg_txt.contains("tls_enable = false"), "cdn node.toml tls_enable=false: {cdn_cfg_txt}");
-    assert!(cdn_cfg_txt.contains("domain = \"edge.example.com\""), "cdn node.toml domain: {cdn_cfg_txt}");
-    assert!(cdn_cfg_txt.contains("ws_path = \"/api/v1/stream\""), "cdn node.toml ws_path: {cdn_cfg_txt}");
+    assert!(
+        cdn_cfg_txt.contains("connect = \"122.228.223.14:80\""),
+        "cdn node.toml connect: {cdn_cfg_txt}"
+    );
+    assert!(
+        cdn_cfg_txt.contains("up = \"ws\""),
+        "cdn node.toml up: {cdn_cfg_txt}"
+    );
+    assert!(
+        cdn_cfg_txt.contains("tls_enable = false"),
+        "cdn node.toml tls_enable=false: {cdn_cfg_txt}"
+    );
+    assert!(
+        cdn_cfg_txt.contains("domain = \"edge.example.com\""),
+        "cdn node.toml domain: {cdn_cfg_txt}"
+    );
+    assert!(
+        cdn_cfg_txt.contains("ws_path = \"/api/v1/stream\""),
+        "cdn node.toml ws_path: {cdn_cfg_txt}"
+    );
 
     let (st_bad_dom, _, _) = http_req(
         port,
@@ -567,7 +670,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         br#"{"ttl_secs":300,"scene":"ws","connect_addr":"122.228.223.14:80","domain":"https://bad/host"}"#,
     )
     .await;
-    assert_eq!(st_bad_dom, 400, "invalid CDN domain must be rejected with 400");
+    assert_eq!(
+        st_bad_dom, 400,
+        "invalid CDN domain must be rejected with 400"
+    );
 
     let (st_bad_wp, _, _) = http_req(
         port,
@@ -577,7 +683,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         br#"{"ttl_secs":300,"scene":"ws","connect_addr":"122.228.223.14:80","domain":"edge.example.com","ws_path":"no-leading-slash"}"#,
     )
     .await;
-    assert_eq!(st_bad_wp, 400, "ws_path without leading / must be rejected with 400");
+    assert_eq!(
+        st_bad_wp, 400,
+        "ws_path without leading / must be rejected with 400"
+    );
 
     // 4c) Dynamic Covert WireProfile listener + one-click offline bundle+node.toml (decoy stripped!)
     let (st_cov_ls, _, cov_ls_body) = http_req(
@@ -588,7 +697,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         br#"{"name":"covert-edge","bind_addr":"127.0.0.1:0","protocol":"wss","tls_enable":true,"domain":"covert.example.com","ws_path":"/api/v2/feed","auto_restore":false,"wire_profile":{"name":"covert-edge","mode":"ws","host":"covert.example.com","path":"/api/v2/feed","auth_kind":"cookie","auth_name":"ut_sid","decoy":{"kind":"proxy","upstream":"127.0.0.1:18881"},"padding":{"buckets":[256,1024],"max_pad":256,"jitter_ms":5},"tls_webpki":false,"ticket_ttl_secs":60}}"#,
     )
     .await;
-    assert_eq!(st_cov_ls, 201, "dynamic covert listener failed: {cov_ls_body}");
+    assert_eq!(
+        st_cov_ls, 201,
+        "dynamic covert listener failed: {cov_ls_body}"
+    );
     let cov_ls: Value = serde_json::from_str(&cov_ls_body).unwrap();
     let cov_ls_id = cov_ls["id"].as_str().unwrap();
     assert_eq!(cov_ls["wire_profile"]["auth_kind"].as_str(), Some("cookie"));
@@ -606,11 +718,19 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "POST",
         "/api/v1/fleet/issue-cert",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+            ("Content-Type", "application/json"),
+        ],
         issue_payload.to_string().as_bytes(),
     )
     .await;
-    assert_eq!(st_ic, 201, "issue-cert with covert node.toml failed: {ic_body}");
+    assert_eq!(
+        st_ic, 201,
+        "issue-cert with covert node.toml failed: {ic_body}"
+    );
     let ic_v: Value = serde_json::from_str(&ic_body).unwrap();
     let ic_cfg_dlv = ic_v["config_delivery_id"].as_str().unwrap();
     let (st_ic_cfg, _, ic_cfg_txt) = http_req(
@@ -622,10 +742,22 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     )
     .await;
     assert_eq!(st_ic_cfg, 200);
-    assert!(ic_cfg_txt.contains("[profile]"), "must embed [profile]: {ic_cfg_txt}");
-    assert!(ic_cfg_txt.contains("auth_kind = \"cookie\""), "must preserve auth_kind: {ic_cfg_txt}");
-    assert!(ic_cfg_txt.contains("tls_enable = false"), "must honor explicit ws:80 tls_enable=false: {ic_cfg_txt}");
-    assert!(!ic_cfg_txt.contains("18881"), "must NEVER leak server-side decoy upstream into node.toml: {ic_cfg_txt}");
+    assert!(
+        ic_cfg_txt.contains("[profile]"),
+        "must embed [profile]: {ic_cfg_txt}"
+    );
+    assert!(
+        ic_cfg_txt.contains("auth_kind = \"cookie\""),
+        "must preserve auth_kind: {ic_cfg_txt}"
+    );
+    assert!(
+        ic_cfg_txt.contains("tls_enable = false"),
+        "must honor explicit ws:80 tls_enable=false: {ic_cfg_txt}"
+    );
+    assert!(
+        !ic_cfg_txt.contains("18881"),
+        "must NEVER leak server-side decoy upstream into node.toml: {ic_cfg_txt}"
+    );
     let parsed_cfg: undertow_node::config_file::NodeFileConfig =
         toml::from_str(&ic_cfg_txt).expect("generated covert node.toml must parse cleanly");
     parsed_cfg
@@ -639,7 +771,11 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "DELETE",
         &format!("/api/v1/listeners/{cov_ls_id}"),
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf)],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+        ],
         &[],
     )
     .await;
@@ -654,7 +790,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         br#"{"name":"grpc-edge","bind_addr":"127.0.0.1:0","protocol":"grpcs","tls_enable":true,"domain":"grpc.example.com","ws_path":"/corp.v1.Sync/Stream","auto_restore":false}"#,
     )
     .await;
-    assert_eq!(st_grpc_ls, 201, "dynamic grpcs listener failed: {grpc_ls_body}");
+    assert_eq!(
+        st_grpc_ls, 201,
+        "dynamic grpcs listener failed: {grpc_ls_body}"
+    );
     let grpc_ls: Value = serde_json::from_str(&grpc_ls_body).unwrap();
     let grpc_ls_id = grpc_ls["id"].as_str().unwrap();
     assert_eq!(grpc_ls["protocol"].as_str(), Some("grpcs"));
@@ -668,7 +807,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         br#"{"ttl_secs":300,"scene":"grpcs","tls_enable":true,"connect_addr":"122.228.223.14:443","domain":"grpc.example.com","ws_path":"/corp.v1.Sync/Stream"}"#,
     )
     .await;
-    assert_eq!(st_grpc_tok, 201, "grpcs enroll-token failed: {grpc_tok_body}");
+    assert_eq!(
+        st_grpc_tok, 201,
+        "grpcs enroll-token failed: {grpc_tok_body}"
+    );
     let grpc_tok: Value = serde_json::from_str(&grpc_tok_body).unwrap();
     let grpc_cfg_dlv = grpc_tok["config_delivery_id"].as_str().unwrap();
     let (st_grpc_cfg, _, grpc_cfg_txt) = http_req(
@@ -682,12 +824,21 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     assert_eq!(st_grpc_cfg, 200);
     assert!(grpc_cfg_txt.contains("up = \"grpc\""), "{grpc_cfg_txt}");
     assert!(grpc_cfg_txt.contains("tls_enable = true"), "{grpc_cfg_txt}");
-    assert!(grpc_cfg_txt.contains("ws_path = \"/corp.v1.Sync/Stream\""), "{grpc_cfg_txt}");
-    assert!(grpc_cfg_txt.contains("domain = \"grpc.example.com\""), "{grpc_cfg_txt}");
+    assert!(
+        grpc_cfg_txt.contains("ws_path = \"/corp.v1.Sync/Stream\""),
+        "{grpc_cfg_txt}"
+    );
+    assert!(
+        grpc_cfg_txt.contains("domain = \"grpc.example.com\""),
+        "{grpc_cfg_txt}"
+    );
     let parsed_grpc_cfg: undertow_node::config_file::NodeFileConfig =
         toml::from_str(&grpc_cfg_txt).expect("generated grpcs node.toml must parse cleanly");
     assert_eq!(
-        parsed_grpc_cfg.network.as_ref().and_then(|n| n.up.as_deref()),
+        parsed_grpc_cfg
+            .network
+            .as_ref()
+            .and_then(|n| n.up.as_deref()),
         Some("grpc")
     );
 
@@ -695,7 +846,11 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "DELETE",
         &format!("/api/v1/listeners/{grpc_ls_id}"),
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf)],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+        ],
         &[],
     )
     .await;
@@ -710,7 +865,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         br#"{"ttl_secs":300,"scene":"raw","connect_addr":"10.0.0.1:9000","connect_endpoints":["10.0.0.2:9000","backup.example.com:9000"]}"#,
     )
     .await;
-    assert_eq!(st_bak, 201, "connect_endpoints enroll-token failed: {bak_body}");
+    assert_eq!(
+        st_bak, 201,
+        "connect_endpoints enroll-token failed: {bak_body}"
+    );
     let bak_v: Value = serde_json::from_str(&bak_body).unwrap();
     let bak_cfg_dlv = bak_v["config_delivery_id"].as_str().unwrap();
     let (st_bak_cfg, _, bak_cfg_txt) = http_req(
@@ -722,11 +880,19 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     )
     .await;
     assert_eq!(st_bak_cfg, 200);
-    assert!(bak_cfg_txt.contains("connect_endpoints = [\"10.0.0.2:9000\", \"backup.example.com:9000\"]"), "{bak_cfg_txt}");
+    assert!(
+        bak_cfg_txt
+            .contains("connect_endpoints = [\"10.0.0.2:9000\", \"backup.example.com:9000\"]"),
+        "{bak_cfg_txt}"
+    );
     let parsed_bak: undertow_node::config_file::NodeFileConfig =
         toml::from_str(&bak_cfg_txt).expect("generated connect_endpoints node.toml must parse");
     assert_eq!(
-        parsed_bak.network.as_ref().and_then(|n| n.connect_endpoints.as_ref()).map(|v| v.len()),
+        parsed_bak
+            .network
+            .as_ref()
+            .and_then(|n| n.connect_endpoints.as_ref())
+            .map(|v| v.len()),
         Some(2)
     );
 
@@ -738,34 +904,67 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         br#"{"ttl_secs":300,"scene":"raw","connect_addr":"10.0.0.1:9000","connect_endpoints":["443"]}"#,
     )
     .await;
-    assert_eq!(st_bad_bak, 400, "bare port without host must be rejected with 400");
+    assert_eq!(
+        st_bad_bak, 400,
+        "bare port without host must be rejected with 400"
+    );
 
     let cas_port = free_port();
     let (st_cas_l, _, cas_l_body) = http_req(
         port,
         "POST",
         &format!("/api/v1/nodes/{node_uuid}/listen"),
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+            ("Content-Type", "application/json"),
+        ],
         format!(r#"{{"method":0,"addr":"127.0.0.1:{cas_port}","auto_restore":true}}"#).as_bytes(),
     )
     .await;
-    assert_eq!(st_cas_l, 200, "cascade listen with auto_restore failed: {cas_l_body}");
+    assert_eq!(
+        st_cas_l, 200,
+        "cascade listen with auto_restore failed: {cas_l_body}"
+    );
     let cas_v: Value = serde_json::from_str(&cas_l_body).unwrap();
     let cas_rule_id = cas_v["rule_id"].as_str().expect("rule_id returned");
 
     // Viewer snapshot must redact desired_cascades; operator/admin sees it.
-    let (_, _, vsnap_cas) = http_req(port, "GET", "/api/v1/snapshot", &[("Cookie", &view_ck)], &[]).await;
+    let (_, _, vsnap_cas) = http_req(
+        port,
+        "GET",
+        "/api/v1/snapshot",
+        &[("Cookie", &view_ck)],
+        &[],
+    )
+    .await;
     let vsnap_v: Value = serde_json::from_str(&vsnap_cas).unwrap();
     assert_eq!(vsnap_v["desired_cascades"].as_array().unwrap().len(), 0);
-    let (_, _, asnap_cas) = http_req(port, "GET", "/api/v1/snapshot", &[("Cookie", &admin_ck)], &[]).await;
+    let (_, _, asnap_cas) = http_req(
+        port,
+        "GET",
+        "/api/v1/snapshot",
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
     let asnap_v: Value = serde_json::from_str(&asnap_cas).unwrap();
-    assert!(asnap_v["desired_cascades"].as_array().unwrap().iter().any(|c| c["id"].as_str() == Some(cas_rule_id)));
+    assert!(asnap_v["desired_cascades"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"].as_str() == Some(cas_rule_id)));
 
     let (st_del_cas, _, _) = http_req(
         port,
         "DELETE",
         &format!("/api/v1/desired-cascades/{cas_rule_id}"),
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf)],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+        ],
         &[],
     )
     .await;
@@ -776,7 +975,12 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "POST",
         &format!("/api/v1/nodes/{node_uuid}/listen"),
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"method":3,"addr":"127.0.0.1:9999","auto_restore":false}"#,
     )
     .await;
@@ -789,7 +993,12 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "POST",
         "/api/v1/fleet/issue-cert",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+            ("Content-Type", "application/json"),
+        ],
         serde_json::json!({
             "node_pubkey": passive_pub,
             "ttl_secs": 3600,
@@ -804,7 +1013,9 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     .await;
     assert_eq!(st_pas_ic, 201, "passive issue-cert failed: {pas_ic_body}");
     let pas_ic: Value = serde_json::from_str(&pas_ic_body).unwrap();
-    let pas_cfg_id = pas_ic["config_delivery_id"].as_str().expect("passive config_delivery_id");
+    let pas_cfg_id = pas_ic["config_delivery_id"]
+        .as_str()
+        .expect("passive config_delivery_id");
     let (st_pas_cfg, _, pas_cfg_txt) = http_req(
         port,
         "GET",
@@ -814,7 +1025,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     )
     .await;
     assert_eq!(st_pas_cfg, 200);
-    assert!(pas_cfg_txt.contains("listen = \"0.0.0.0:9009\""), "{pas_cfg_txt}");
+    assert!(
+        pas_cfg_txt.contains("listen = \"0.0.0.0:9009\""),
+        "{pas_cfg_txt}"
+    );
     assert!(!pas_cfg_txt.contains("connect ="), "{pas_cfg_txt}");
     assert!(!pas_cfg_txt.contains("tls_enable = true"), "{pas_cfg_txt}");
 
@@ -823,7 +1037,12 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "POST",
         "/api/v1/fleet/issue-cert",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+            ("Content-Type", "application/json"),
+        ],
         serde_json::json!({
             "node_pubkey": passive_pub,
             "connect_addr": "10.0.0.1:9009",
@@ -833,18 +1052,29 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         .as_bytes(),
     )
     .await;
-    assert_eq!(st_both_ic, 400, "connect_addr + listen_addr together must return 400");
+    assert_eq!(
+        st_both_ic, 400,
+        "connect_addr + listen_addr together must return 400"
+    );
 
     // 4f) ICMP Ping-tunnel onboarding config generation (`up = "icmp"`, zero TLS)
     let (st_icmp_tok, _, icmp_tok_body) = http_req(
         port,
         "POST",
         "/api/v1/fleet/enroll-token",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"ttl_secs":300,"scene":"icmp","connect_addr":"120.26.130.166:0"}"#,
     )
     .await;
-    assert_eq!(st_icmp_tok, 201, "icmp enroll-token failed: {icmp_tok_body}");
+    assert_eq!(
+        st_icmp_tok, 201,
+        "icmp enroll-token failed: {icmp_tok_body}"
+    );
     let icmp_tok: Value = serde_json::from_str(&icmp_tok_body).unwrap();
     let icmp_cfg_dlv = icmp_tok["config_delivery_id"].as_str().unwrap();
     let (st_icmp_cfg, _, icmp_cfg_txt) = http_req(
@@ -857,7 +1087,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     .await;
     assert_eq!(st_icmp_cfg, 200);
     assert!(icmp_cfg_txt.contains("up = \"icmp\""), "{icmp_cfg_txt}");
-    assert!(!icmp_cfg_txt.contains("tls_enable = true"), "{icmp_cfg_txt}");
+    assert!(
+        !icmp_cfg_txt.contains("tls_enable = true"),
+        "{icmp_cfg_txt}"
+    );
     let parsed_icmp: undertow_node::config_file::NodeFileConfig =
         toml::from_str(&icmp_cfg_txt).expect("generated icmp node.toml must parse cleanly");
     assert_eq!(
@@ -877,7 +1110,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         &[],
     )
     .await;
-    assert_eq!(st_bs1, 200, "first fetch of bootstrap_delivery_id failed: {bs_body}");
+    assert_eq!(
+        st_bs1, 200,
+        "first fetch of bootstrap_delivery_id failed: {bs_body}"
+    );
     let bs_json: Value = serde_json::from_str(&bs_body).expect("bootstrap JSON");
     for field in [
         "linux_daemon",
@@ -903,7 +1139,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         &[],
     )
     .await;
-    assert_eq!(st_bs2, 404, "bootstrap_delivery_id must be strictly one-time");
+    assert_eq!(
+        st_bs2, 404,
+        "bootstrap_delivery_id must be strictly one-time"
+    );
 
     let (st_bad_bin, _, _) = http_req(
         port,
@@ -913,13 +1152,20 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         br#"{"ttl_secs":300,"scene":"raw","connect_addr":"10.0.0.1:9000","bin_url":"https://evil.example/x;rm -rf /"}"#,
     )
     .await;
-    assert_eq!(st_bad_bin, 400, "shell-injection bin_url must be rejected with 400");
+    assert_eq!(
+        st_bad_bin, 400,
+        "shell-injection bin_url must be rejected with 400"
+    );
 
     // 4h) Server-hosted 1-command download + dual SHA-256 verification directly over WS listener port!
     let fake_node_bins = dir.path.join("node-bins");
     std::fs::create_dir_all(&fake_node_bins).unwrap();
     let fake_bin_bytes = b"UNDERTOW-NODE-HOSTED-BINARY-TEST-PAYLOAD-V1";
-    std::fs::write(fake_node_bins.join("undertow-node-linux-amd64"), fake_bin_bytes).unwrap();
+    std::fs::write(
+        fake_node_bins.join("undertow-node-linux-amd64"),
+        fake_bin_bytes,
+    )
+    .unwrap();
     let mut exp_bin_h = undertow_protocol::Sha256Hasher::new();
     exp_bin_h.update(fake_bin_bytes);
     let exp_bin_sha = hex::encode(exp_bin_h.finish());
@@ -948,8 +1194,16 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "POST",
         "/api/v1/fleet/enroll-token",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
-        format!(r#"{{"ttl_secs":300,"listener_id":"{ws_ls_id}","connect_addr":"127.0.0.1:{ws_port}"}}"#).as_bytes(),
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+            ("Content-Type", "application/json"),
+        ],
+        format!(
+            r#"{{"ttl_secs":300,"listener_id":"{ws_ls_id}","connect_addr":"127.0.0.1:{ws_port}"}}"#
+        )
+        .as_bytes(),
     )
     .await;
     assert_eq!(st_htok, 201, "hosted enroll-token failed: {htok_body}");
@@ -1000,7 +1254,11 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     )
     .await;
     assert_eq!(st_bin, 200, "hosted binary fetch failed");
-    assert_eq!(bin_body.as_bytes(), fake_bin_bytes, "hosted binary payload mismatch");
+    assert_eq!(
+        bin_body.as_bytes(),
+        fake_bin_bytes,
+        "hosted binary payload mismatch"
+    );
 
     // Invalid token on the exact same WS listener MUST be indistinguishable from an unknown path!
     let (st_bad_tok, _, bad_tok_body) = http_req(
@@ -1011,14 +1269,8 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         &[],
     )
     .await;
-    let (st_plain_probe, _, plain_probe_body) = http_req(
-        ws_port,
-        "GET",
-        "/unrelated-probe-path",
-        &[],
-        &[],
-    )
-    .await;
+    let (st_plain_probe, _, plain_probe_body) =
+        http_req(ws_port, "GET", "/unrelated-probe-path", &[], &[]).await;
     assert_ne!(st_bad_tok, 200, "bad _utb token must never return 200");
     assert_eq!(
         (st_bad_tok, bad_tok_body),
@@ -1027,7 +1279,8 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     );
 
     // P3-B) Hosted binary catalog API & one-click direct push to online node (catalog file preserved!)
-    let (st_nb, _, nb_body) = http_req(port, "GET", "/api/v1/node-bins", &[("Cookie", &op_ck)], &[]).await;
+    let (st_nb, _, nb_body) =
+        http_req(port, "GET", "/api/v1/node-bins", &[("Cookie", &op_ck)], &[]).await;
     assert_eq!(st_nb, 200, "GET /api/v1/node-bins failed: {nb_body}");
     let nb_json: Value = serde_json::from_str(&nb_body).unwrap();
     assert!(
@@ -1035,7 +1288,8 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|i| i["platform"].as_str() == Some("linux-amd64") && i["sha256_hex"].as_str() == Some(exp_bin_sha.as_str())),
+            .any(|i| i["platform"].as_str() == Some("linux-amd64")
+                && i["sha256_hex"].as_str() == Some(exp_bin_sha.as_str())),
         "expected linux-amd64 in /api/v1/node-bins: {nb_body}"
     );
     // Viewer forbidden from pushing binary; bad platform returns 400.
@@ -1043,7 +1297,12 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "POST",
         &format!("/api/v1/nodes/{node_uuid}/push-binary"),
-        &[("Cookie", &view_ck), ("Origin", &origin), ("X-Undertow-CSRF", &view_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &view_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &view_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"platform":"linux-amd64","remote_path":"/tmp/x"}"#,
     )
     .await;
@@ -1052,17 +1311,30 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "POST",
         &format!("/api/v1/nodes/{node_uuid}/push-binary"),
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"platform":"../etc/passwd","remote_path":"/tmp/x"}"#,
     )
     .await;
-    assert_eq!(st_badplat, 400, "invalid platform traversal must return 400");
+    assert_eq!(
+        st_badplat, 400,
+        "invalid platform traversal must return 400"
+    );
     let pushed_dest = dir.path.join("pushed_node_bin");
     let (st_push, _, push_body) = http_req(
         port,
         "POST",
         &format!("/api/v1/nodes/{node_uuid}/push-binary"),
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+            ("Content-Type", "application/json"),
+        ],
         serde_json::json!({
             "platform": "linux-amd64",
             "remote_path": pushed_dest.to_string_lossy()
@@ -1094,7 +1366,11 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "DELETE",
         &format!("/api/v1/listeners/{ws_ls_id}"),
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf)],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+        ],
         &[],
     )
     .await;
@@ -1103,7 +1379,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
     // 5) Role-scoped audit visibility: viewer summary_only, operator self, admin global.
     let (st, _, av) = http_req(port, "GET", "/api/v1/audit", &[("Cookie", &view_ck)], &[]).await;
     assert_eq!(st, 200);
-    assert!(av.contains("\"scope\":\"summary_only\"") && av.contains("\"items\":[]"), "{av}");
+    assert!(
+        av.contains("\"scope\":\"summary_only\"") && av.contains("\"items\":[]"),
+        "{av}"
+    );
 
     // 6) A3: operator cannot call shutdown or open WebSocket terminal; REPL occupancy blocks WS with 409;
     //    admin WebSocket terminal executes command and NEVER logs terminal output to audit.jsonl!
@@ -1111,45 +1390,76 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
         port,
         "POST",
         &format!("/api/v1/nodes/{node_uuid}/shutdown"),
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"confirmed":true}"#,
     )
     .await;
-    assert_eq!(st, 403, "operator must not call node shutdown (admin-only per A3)");
+    assert_eq!(
+        st, 403,
+        "operator must not call node shutdown (admin-only per A3)"
+    );
 
     // Hold active REPL shell -> Web terminal returns 409 session_busy (no silent takeover!).
     let repl_shell = ctrl.shell_start(&node_uuid).await.unwrap();
-    let mut busy_req = format!("ws://127.0.0.1:{port}/api/v1/nodes/{node_uuid}/terminal?kind=shell")
-        .into_client_request()
-        .unwrap();
-    busy_req.headers_mut().insert("Origin", origin.parse().unwrap());
-    busy_req.headers_mut().insert("Cookie", admin_ck.parse().unwrap());
+    let mut busy_req =
+        format!("ws://127.0.0.1:{port}/api/v1/nodes/{node_uuid}/terminal?kind=shell")
+            .into_client_request()
+            .unwrap();
+    busy_req
+        .headers_mut()
+        .insert("Origin", origin.parse().unwrap());
+    busy_req
+        .headers_mut()
+        .insert("Cookie", admin_ck.parse().unwrap());
     let busy_res = tokio_tungstenite::connect_async(busy_req).await;
-    assert!(busy_res.is_err(), "active REPL shell must block Web terminal takeover");
+    assert!(
+        busy_res.is_err(),
+        "active REPL shell must block Web terminal takeover"
+    );
     repl_shell.close().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Cross-site Origin WebSocket upgrade must be rejected (CSWSH defense).
-    let mut bad_ws_req = format!("ws://127.0.0.1:{port}/api/v1/nodes/{node_uuid}/terminal?kind=shell")
-        .into_client_request()
-        .unwrap();
-    bad_ws_req.headers_mut().insert("Origin", "http://evil.example".parse().unwrap());
-    bad_ws_req.headers_mut().insert("Cookie", admin_ck.parse().unwrap());
+    let mut bad_ws_req =
+        format!("ws://127.0.0.1:{port}/api/v1/nodes/{node_uuid}/terminal?kind=shell")
+            .into_client_request()
+            .unwrap();
+    bad_ws_req
+        .headers_mut()
+        .insert("Origin", "http://evil.example".parse().unwrap());
+    bad_ws_req
+        .headers_mut()
+        .insert("Cookie", admin_ck.parse().unwrap());
     assert!(tokio_tungstenite::connect_async(bad_ws_req).await.is_err());
 
     // Legitimate admin WebSocket terminal runs real command cleanly!
     let mut ws_req = format!("ws://127.0.0.1:{port}/api/v1/nodes/{node_uuid}/terminal?kind=shell")
         .into_client_request()
         .unwrap();
-    ws_req.headers_mut().insert("Origin", origin.parse().unwrap());
-    ws_req.headers_mut().insert("Cookie", admin_ck.parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert("Origin", origin.parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert("Cookie", admin_ck.parse().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
-    let ready_msg = timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+    let ready_msg = timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(ready_msg.to_text().unwrap().contains("\"type\":\"ready\""));
 
-    ws.send(WsMsg::Text(r#"{"type":"input","data":"echo ut-v4-ws-secret-marker\n"}"#.into()))
-        .await
-        .unwrap();
+    ws.send(WsMsg::Text(
+        r#"{"type":"input","data":"echo ut-v4-ws-secret-marker\n"}"#.into(),
+    ))
+    .await
+    .unwrap();
     let mut saw_marker = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
@@ -1160,7 +1470,10 @@ async fn v4_full_rw_rbac_allowlist_files_revoke_and_gated_ws_terminal() {
             }
         }
     }
-    assert!(saw_marker, "WebSocket terminal must return live shell output");
+    assert!(
+        saw_marker,
+        "WebSocket terminal must return live shell output"
+    );
     let _ = ws.send(WsMsg::Text(r#"{"type":"close"}"#.into())).await;
     drop(ws);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1251,7 +1564,9 @@ async fn v4_file_staging_upload_download_https_and_operator_reload_revocation() 
         up,
     );
     let node = spawn_node(ncfg).await.unwrap();
-    ctrl.wait_until_ready(Duration::from_secs(10)).await.unwrap();
+    ctrl.wait_until_ready(Duration::from_secs(10))
+        .await
+        .unwrap();
     let node_uuid = ctrl.root_uuid().unwrap();
 
     let mut wopts = WebConsoleOptions::monitor("127.0.0.1:0".parse().unwrap(), None);
@@ -1297,10 +1612,14 @@ async fn v4_file_staging_upload_download_https_and_operator_reload_revocation() 
     // Poll until node receives uploaded file.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
-        if remote_dest.exists() && std::fs::read(&remote_dest).unwrap_or_default() == payload_bytes {
+        if remote_dest.exists() && std::fs::read(&remote_dest).unwrap_or_default() == payload_bytes
+        {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "uploaded file did not arrive on node");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "uploaded file did not arrive on node"
+        );
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
@@ -1335,7 +1654,10 @@ async fn v4_file_staging_upload_download_https_and_operator_reload_revocation() 
         if ready {
             break;
         }
-        assert!(tokio::time::Instant::now() < dl_deadline, "download job never became ready: {jb}");
+        assert!(
+            tokio::time::Instant::now() < dl_deadline,
+            "download job never became ready: {jb}"
+        );
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
@@ -1348,7 +1670,9 @@ async fn v4_file_staging_upload_download_https_and_operator_reload_revocation() 
     )
     .await;
     assert_eq!(dst, 200);
-    assert!(dhead.to_ascii_lowercase().contains("content-disposition: attachment"));
+    assert!(dhead
+        .to_ascii_lowercase()
+        .contains("content-disposition: attachment"));
     assert_eq!(dbody.as_bytes(), payload_bytes);
 
     // 2) Operator config permission widening (0644) immediately invalidates active session!
@@ -1380,11 +1704,13 @@ async fn v4_file_staging_upload_download_https_and_operator_reload_revocation() 
     let th = spawn_web_console_v4(ctrl.clone(), tls_opts).await.unwrap();
     assert!(th.is_https);
     let tport = th.local_addr.port();
-    let tls_client = undertow_transport::tls::build_client_tls_config(None, &[b"http/1.1"]).unwrap();
+    let tls_client =
+        undertow_transport::tls::build_client_tls_config(None, &[b"http/1.1"]).unwrap();
     let raw_tcp = TcpStream::connect(("127.0.0.1", tport)).await.unwrap();
-    let mut tls_s = undertow_transport::tls::wrap_tls_client_strict(raw_tcp, tls_client, "127.0.0.1")
-        .await
-        .unwrap();
+    let mut tls_s =
+        undertow_transport::tls::wrap_tls_client_strict(raw_tcp, tls_client, "127.0.0.1")
+            .await
+            .unwrap();
     let login_body = format!("token={admin_tok}");
     let req = format!(
         "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{tport}\r\nOrigin: https://127.0.0.1:{tport}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{login_body}",
@@ -1399,8 +1725,14 @@ async fn v4_file_staging_upload_download_https_and_operator_reload_revocation() 
         .unwrap();
     let out_txt = String::from_utf8_lossy(&out);
     assert!(out_txt.starts_with("HTTP/1.1 303"), "{out_txt}");
-    assert!(out_txt.contains("Set-Cookie: __Host-ut_session="), "{out_txt}");
-    assert!(out_txt.contains("Secure; HttpOnly; SameSite=Strict"), "{out_txt}");
+    assert!(
+        out_txt.contains("Set-Cookie: __Host-ut_session="),
+        "{out_txt}"
+    );
+    assert!(
+        out_txt.contains("Secure; HttpOnly; SameSite=Strict"),
+        "{out_txt}"
+    );
     assert!(out_txt.contains("Strict-Transport-Security:"), "{out_txt}");
 
     drop(th);
@@ -1434,7 +1766,8 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
 
     // Last-admin protection check at registry layer (even when called by a different acting actor).
     assert!(
-        ops.delete_operator("alice", "external-actor", |_, _| {}).is_err(),
+        ops.delete_operator("alice", "external-actor", |_, _| {})
+            .is_err(),
         "last admin must never be deletable"
     );
 
@@ -1464,22 +1797,44 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
     // 1) Non-admin sees summary_only and is forbidden (403) from creating/rotating/deleting.
     let (st, _, ob) = http_req(port, "GET", "/api/v1/operators", &[("Cookie", &op_ck)], &[]).await;
     assert_eq!(st, 200);
-    assert!(ob.contains("\"scope\":\"summary_only\"") && ob.contains("\"items\":[]"), "{ob}");
-    let (st, _, vb) = http_req(port, "GET", "/api/v1/operators", &[("Cookie", &view_ck)], &[]).await;
+    assert!(
+        ob.contains("\"scope\":\"summary_only\"") && ob.contains("\"items\":[]"),
+        "{ob}"
+    );
+    let (st, _, vb) = http_req(
+        port,
+        "GET",
+        "/api/v1/operators",
+        &[("Cookie", &view_ck)],
+        &[],
+    )
+    .await;
     assert_eq!(st, 200);
     assert!(vb.contains("\"scope\":\"summary_only\""), "{vb}");
     let (st, _, _) = http_req(
         port,
         "POST",
         "/api/v1/operators",
-        &[("Cookie", &op_ck), ("Origin", &origin), ("X-Undertow-CSRF", &op_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &op_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &op_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"name":"unauth","role":"viewer","with_api_key":false}"#,
     )
     .await;
     assert_eq!(st, 403);
 
     // 2) Admin lists full details & opens live SSE stream (must NOT receive auth.expired on create/other-rotate!).
-    let (st, _, ab) = http_req(port, "GET", "/api/v1/operators", &[("Cookie", &admin_ck)], &[]).await;
+    let (st, _, ab) = http_req(
+        port,
+        "GET",
+        "/api/v1/operators",
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
     assert_eq!(st, 200);
     let av: Value = serde_json::from_str(&ab).unwrap();
     assert_eq!(av["scope"].as_str(), Some("full"));
@@ -1498,19 +1853,31 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
         .unwrap()
         .unwrap();
     let init_sse = String::from_utf8_lossy(&sse_buf[..n0]);
-    assert!(init_sse.contains("200 OK"), "SSE connect failed: {init_sse}");
+    assert!(
+        init_sse.contains("200 OK"),
+        "SSE connect failed: {init_sse}"
+    );
 
     // 3) Admin creates `charlie` (operator + isolated API key): 201 + Cache-Control: no-store + 0600 kept!
     let (st, hdrs, cb) = http_req(
         port,
         "POST",
         "/api/v1/operators",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"name":"charlie","role":"operator","with_api_key":true}"#,
     )
     .await;
     assert_eq!(st, 201, "create operator failed: {cb}");
-    assert!(hdrs.to_ascii_lowercase().contains("cache-control: no-store"), "{hdrs}");
+    assert!(
+        hdrs.to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "{hdrs}"
+    );
     let cv: Value = serde_json::from_str(&cb).unwrap();
     let ch_tok = cv["token_once"].as_str().unwrap().to_string();
     let ch_ak = cv["api_key_once"].as_str().unwrap().to_string();
@@ -1519,7 +1886,10 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&ops_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "operators.toml must remain 0600 after atomic write");
+        assert_eq!(
+            mode, 0o600,
+            "operators.toml must remain 0600 after atomic write"
+        );
     }
 
     // Calling admin AND unaffected bob remain authenticated, AND admin's live SSE receives view.changed (NOT auth.expired)!
@@ -1532,10 +1902,20 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
         !post_create_sse.contains("auth.expired"),
         "admin's live SSE must NEVER receive auth.expired after creating an operator: {post_create_sse}"
     );
-    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &admin_ck)], &[]).await;
+    let (st, _, _) = http_req(
+        port,
+        "GET",
+        "/api/v1/session",
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
     assert_eq!(st, 200, "admin session must survive creating operator");
     let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &op_ck)], &[]).await;
-    assert_eq!(st, 200, "unaffected operator session must survive creating another operator");
+    assert_eq!(
+        st, 200,
+        "unaffected operator session must survive creating another operator"
+    );
 
     // charlie logs in with token_once, knocks with api_key_once, and cannot knock with login token!
     let (ch_sid, _) = login_cookie_and_csrf(port, &ch_tok).await;
@@ -1548,7 +1928,10 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
         &[],
     )
     .await;
-    assert_eq!(st, 401, "login token must never be accepted for allowlist knock");
+    assert_eq!(
+        st, 401,
+        "login token must never be accepted for allowlist knock"
+    );
     let (st, _, _) = http_req(
         port,
         "POST",
@@ -1557,24 +1940,37 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
         &[],
     )
     .await;
-    assert_eq!(st, 200, "issued api_key_once must succeed for allowlist knock");
+    assert_eq!(
+        st, 200,
+        "issued api_key_once must succeed for allowlist knock"
+    );
 
     // 4) Rotate ONLY charlie's api_key -> charlie's console session survives, old key fails, new key works!
     let (st, hdrs, r1b) = http_req(
         port,
         "POST",
         "/api/v1/operators/charlie/rotate",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"rotate_token":false,"rotate_api_key":true}"#,
     )
     .await;
     assert_eq!(st, 200, "api_key rotate failed: {r1b}");
-    assert!(hdrs.to_ascii_lowercase().contains("cache-control: no-store"));
+    assert!(hdrs
+        .to_ascii_lowercase()
+        .contains("cache-control: no-store"));
     let r1v: Value = serde_json::from_str(&r1b).unwrap();
     assert!(r1v["token_once"].is_null());
     let ch_ak2 = r1v["api_key_once"].as_str().unwrap().to_string();
     let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &ch_ck)], &[]).await;
-    assert_eq!(st, 200, "rotating only api_key must not disrupt console session");
+    assert_eq!(
+        st, 200,
+        "rotating only api_key must not disrupt console session"
+    );
     let (st, _, _) = http_req(
         port,
         "POST",
@@ -1607,7 +2003,12 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
         port,
         "POST",
         "/api/v1/operators/charlie/rotate",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"rotate_token":true,"rotate_api_key":false}"#,
     )
     .await;
@@ -1628,10 +2029,23 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
             _ => break,
         }
     }
-    assert!(saw_ch_expired, "charlie's open SSE must immediately receive auth.expired on login token rotation");
+    assert!(
+        saw_ch_expired,
+        "charlie's open SSE must immediately receive auth.expired on login token rotation"
+    );
     let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &ch_ck)], &[]).await;
-    assert_eq!(st, 401, "rotated operator session must be immediately invalidated");
-    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &admin_ck)], &[]).await;
+    assert_eq!(
+        st, 401,
+        "rotated operator session must be immediately invalidated"
+    );
+    let (st, _, _) = http_req(
+        port,
+        "GET",
+        "/api/v1/session",
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
     assert_eq!(st, 200, "calling admin must remain logged in");
     drop(admin_sse);
     drop(ch_sse);
@@ -1643,7 +2057,11 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
         port,
         "DELETE",
         "/api/v1/operators/alice",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf)],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+        ],
         &[],
     )
     .await;
@@ -1654,14 +2072,28 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
         port,
         "DELETE",
         "/api/v1/operators/charlie",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf)],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+        ],
         &[],
     )
     .await;
     assert_eq!(st, 200);
     let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &ch_ck2)], &[]).await;
-    assert_eq!(st, 401, "deleted operator session must be immediately invalidated");
-    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &admin_ck)], &[]).await;
+    assert_eq!(
+        st, 401,
+        "deleted operator session must be immediately invalidated"
+    );
+    let (st, _, _) = http_req(
+        port,
+        "GET",
+        "/api/v1/session",
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
     assert_eq!(st, 200);
 
     // 8) Admin rotates own login token -> self_rotated=true, old session invalidated (401), new token logs in!
@@ -1669,7 +2101,12 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
         port,
         "POST",
         "/api/v1/operators/alice/rotate",
-        &[("Cookie", &admin_ck), ("Origin", &origin), ("X-Undertow-CSRF", &admin_csrf), ("Content-Type", "application/json")],
+        &[
+            ("Cookie", &admin_ck),
+            ("Origin", &origin),
+            ("X-Undertow-CSRF", &admin_csrf),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"rotate_token":true,"rotate_api_key":false}"#,
     )
     .await;
@@ -1677,11 +2114,28 @@ async fn v4_operators_crud_rotation_session_isolation_and_permissions() {
     let rsv: Value = serde_json::from_str(&rsb).unwrap();
     assert_eq!(rsv["self_rotated"].as_bool(), Some(true));
     let new_admin_tok = rsv["token_once"].as_str().unwrap();
-    let (st, _, _) = http_req(port, "GET", "/api/v1/session", &[("Cookie", &admin_ck)], &[]).await;
-    assert_eq!(st, 401, "self-rotated admin's old session must be immediately invalidated");
+    let (st, _, _) = http_req(
+        port,
+        "GET",
+        "/api/v1/session",
+        &[("Cookie", &admin_ck)],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        st, 401,
+        "self-rotated admin's old session must be immediately invalidated"
+    );
     let (new_asid, _) = login_cookie_and_csrf(port, new_admin_tok).await;
     let new_ack = format!("ut_session={new_asid}");
-    let (st, _, _) = http_req(port, "GET", "/api/v1/operators", &[("Cookie", &new_ack)], &[]).await;
+    let (st, _, _) = http_req(
+        port,
+        "GET",
+        "/api/v1/operators",
+        &[("Cookie", &new_ack)],
+        &[],
+    )
+    .await;
     assert_eq!(st, 200, "new admin token must authenticate immediately");
 
     drop(wh);

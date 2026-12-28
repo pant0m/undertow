@@ -52,7 +52,11 @@ pub struct CapabilityItem {
 
 impl Principal {
     /// Enforces locked A1: shared `web.token` NEVER gains write privileges, even under `--web-manage`.
-    pub fn require_manage(&self, mode: WebConsoleMode, min_role: OperatorRole) -> Result<(), ApiError> {
+    pub fn require_manage(
+        &self,
+        mode: WebConsoleMode,
+        min_role: OperatorRole,
+    ) -> Result<(), ApiError> {
         if !mode.allows_manage() {
             return Err(ApiError::read_only());
         }
@@ -105,33 +109,69 @@ impl Principal {
             },
         };
         let fleet_write = if !fleet_enabled {
-            Err(ApiError::forbidden("fleet_disabled", "当前未启用证书集群（--enable-fleet）。"))
+            Err(ApiError::forbidden(
+                "fleet_disabled",
+                "当前未启用证书集群（--enable-fleet）。",
+            ))
         } else if fleet_read_only {
-            Err(ApiError::forbidden("fleet_read_only", "当前处于冷备只读模式。"))
+            Err(ApiError::forbidden(
+                "fleet_read_only",
+                "当前处于冷备只读模式。",
+            ))
         } else {
             self.require_manage(mode, OperatorRole::Admin)
         };
         let enroll_write = if fleet_read_only {
-            Err(ApiError::forbidden("fleet_read_only", "当前处于冷备只读模式。"))
+            Err(ApiError::forbidden(
+                "fleet_read_only",
+                "当前处于冷备只读模式。",
+            ))
         } else if fleet_enabled && !enroll_enabled {
-            Err(ApiError::forbidden("enroll_disabled", "在线注册功能已关闭。"))
+            Err(ApiError::forbidden(
+                "enroll_disabled",
+                "在线注册功能已关闭。",
+            ))
         } else {
             self.require_manage(mode, OperatorRole::Admin)
         };
         let revoke_write = if fleet_read_only {
-            Err(ApiError::forbidden("fleet_read_only", "当前处于冷备/热备只读模式。"))
+            Err(ApiError::forbidden(
+                "fleet_read_only",
+                "当前处于冷备/热备只读模式。",
+            ))
         } else {
             self.require_manage(mode, OperatorRole::Admin)
         };
         vec![
-            cap("memo_write", self.require_manage(mode, OperatorRole::Operator)),
-            cap("tunnels_write", self.require_manage(mode, OperatorRole::Operator)),
-            cap("cascade_write", self.require_manage(mode, OperatorRole::Operator)),
-            cap("files_transfer", self.require_manage(mode, OperatorRole::Operator)),
-            cap("node_shutdown", self.require_manage(mode, OperatorRole::Admin)),
+            cap(
+                "memo_write",
+                self.require_manage(mode, OperatorRole::Operator),
+            ),
+            cap(
+                "tunnels_write",
+                self.require_manage(mode, OperatorRole::Operator),
+            ),
+            cap(
+                "cascade_write",
+                self.require_manage(mode, OperatorRole::Operator),
+            ),
+            cap(
+                "files_transfer",
+                self.require_manage(mode, OperatorRole::Operator),
+            ),
+            cap(
+                "node_shutdown",
+                self.require_manage(mode, OperatorRole::Admin),
+            ),
             cap("node_revoke", revoke_write),
-            cap("listeners_admin", self.require_manage(mode, OperatorRole::Admin)),
-            cap("proxy_acl_admin", self.require_manage(mode, OperatorRole::Admin)),
+            cap(
+                "listeners_admin",
+                self.require_manage(mode, OperatorRole::Admin),
+            ),
+            cap(
+                "proxy_acl_admin",
+                self.require_manage(mode, OperatorRole::Admin),
+            ),
             cap("enroll_admin", enroll_write),
             cap("fleet_admin", fleet_write),
             cap("web_terminal", self.require_exec(mode)),

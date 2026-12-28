@@ -73,7 +73,9 @@ async fn spawn_mock_webhook_receiver() -> (SocketAddr, Arc<Mutex<Vec<CapturedReq
                     });
                 }
                 let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await;
             });
         }
@@ -89,7 +91,10 @@ async fn http_req(
     body: Option<&str>,
 ) -> (u16, String, String) {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n", addr.port());
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
+        addr.port()
+    );
     if let Some(t) = token {
         req.push_str(&format!("Authorization: Bearer {t}\r\n"));
     }
@@ -140,7 +145,10 @@ async fn p2_observability_prometheus_series_ssrf_and_webhooks_e2e() {
                 bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 mode: WebConsoleMode::Manage,
                 operators: Some(ops.clone()),
-                ..WebConsoleOptions::monitor(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), None)
+                ..WebConsoleOptions::monitor(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    None,
+                )
             },
         )
         .await
@@ -171,7 +179,10 @@ async fn p2_observability_prometheus_series_ssrf_and_webhooks_e2e() {
                 Some(&payload),
             )
             .await;
-            assert_eq!(code, 400, "SSRF URL {bad_url} must be rejected, got {code}: {body}");
+            assert_eq!(
+                code, 400,
+                "SSRF URL {bad_url} must be rejected, got {code}: {body}"
+            );
         }
         ctrl_strict.shutdown();
     }
@@ -223,7 +234,9 @@ async fn p2_observability_prometheus_series_ssrf_and_webhooks_e2e() {
     // Authenticated /metrics returns valid Prometheus exposition format
     let (c_m, h_m, b_m) = http_req(web.local_addr, "GET", "/metrics", Some(viewer_tok), None).await;
     assert_eq!(c_m, 200);
-    assert!(h_m.to_ascii_lowercase().contains("text/plain; version=0.0.4"));
+    assert!(h_m
+        .to_ascii_lowercase()
+        .contains("text/plain; version=0.0.4"));
     assert!(b_m.contains("undertow_up 1"));
     assert!(b_m.contains("undertow_nodes_online 1"));
     assert!(b_m.contains("undertow_node_rtt_ms_bucket{le=\"50\"}"));
@@ -277,13 +290,26 @@ async fn p2_observability_prometheus_series_ssrf_and_webhooks_e2e() {
     .await;
     assert_eq!(c_g, 201, "create generic failed: {b_g}");
     let wh_g: serde_json::Value = serde_json::from_str(&b_g).unwrap();
-    assert!(!b_g.contains("TOPSECRET"), "webhook query token must be redacted!");
-    assert!(!b_g.contains("wh-hmac-secret"), "webhook signing secret must never be returned!");
+    assert!(
+        !b_g.contains("TOPSECRET"),
+        "webhook query token must be redacted!"
+    );
+    assert!(
+        !b_g.contains("wh-hmac-secret"),
+        "webhook signing secret must never be returned!"
+    );
     assert_eq!(wh_g["has_secret"], true);
     let wh_g_id = wh_g["id"].as_str().unwrap().to_string();
 
     // Viewer GET /api/v1/webhooks gets summary_only with empty items
-    let (c_vg, _, b_vg) = http_req(web.local_addr, "GET", "/api/v1/webhooks", Some(viewer_tok), None).await;
+    let (c_vg, _, b_vg) = http_req(
+        web.local_addr,
+        "GET",
+        "/api/v1/webhooks",
+        Some(viewer_tok),
+        None,
+    )
+    .await;
     assert_eq!(c_vg, 200);
     let vg_json: serde_json::Value = serde_json::from_str(&b_vg).unwrap();
     assert_eq!(vg_json["scope"], "summary_only");
@@ -318,10 +344,30 @@ async fn p2_observability_prometheus_series_ssrf_and_webhooks_e2e() {
 
     // Create & test-fire Feishu, DingTalk, Telegram, Slack channels
     for (ch, url, chat_id, expect_key) in [
-        ("feishu", format!("http://{mock_addr}/feishu"), "", "\"msg_type\":\"text\""),
-        ("dingtalk", format!("http://{mock_addr}/dingtalk?access_token=dt"), "", "\"msgtype\":\"text\""),
-        ("telegram", format!("http://{mock_addr}/BOT123:ABC/sendMessage"), "-100999", "\"chat_id\":\"-100999\""),
-        ("slack", format!("http://{mock_addr}/slackToken123"), "", "\"text\":"),
+        (
+            "feishu",
+            format!("http://{mock_addr}/feishu"),
+            "",
+            "\"msg_type\":\"text\"",
+        ),
+        (
+            "dingtalk",
+            format!("http://{mock_addr}/dingtalk?access_token=dt"),
+            "",
+            "\"msgtype\":\"text\"",
+        ),
+        (
+            "telegram",
+            format!("http://{mock_addr}/BOT123:ABC/sendMessage"),
+            "-100999",
+            "\"chat_id\":\"-100999\"",
+        ),
+        (
+            "slack",
+            format!("http://{mock_addr}/slackToken123"),
+            "",
+            "\"text\":",
+        ),
     ] {
         let p = serde_json::json!({
             "name": format!("ch-{ch}"),
@@ -332,13 +378,26 @@ async fn p2_observability_prometheus_series_ssrf_and_webhooks_e2e() {
             "events": ["node_offline"],
         })
         .to_string();
-        let (cc, _, bc) = http_req(web.local_addr, "POST", "/api/v1/webhooks", Some(admin_tok), Some(&p)).await;
+        let (cc, _, bc) = http_req(
+            web.local_addr,
+            "POST",
+            "/api/v1/webhooks",
+            Some(admin_tok),
+            Some(&p),
+        )
+        .await;
         assert_eq!(cc, 201, "create {ch} failed: {bc}");
         if ch == "telegram" {
-            assert!(!bc.contains("123:ABC"), "telegram bot token must be redacted!");
+            assert!(
+                !bc.contains("123:ABC"),
+                "telegram bot token must be redacted!"
+            );
         }
         if ch == "slack" {
-            assert!(!bc.contains("slackToken123"), "single-segment webhook path secret must be redacted!");
+            assert!(
+                !bc.contains("slackToken123"),
+                "single-segment webhook path secret must be redacted!"
+            );
         }
         let wid = serde_json::from_str::<serde_json::Value>(&bc).unwrap()["id"]
             .as_str()
@@ -361,10 +420,18 @@ async fn p2_observability_prometheus_series_ssrf_and_webhooks_e2e() {
             last.body
         );
         if ch == "dingtalk" {
-            assert!(last.path.contains("&sign="), "dingtalk missing sign query: {}", last.path);
+            assert!(
+                last.path.contains("&sign="),
+                "dingtalk missing sign query: {}",
+                last.path
+            );
         }
         if ch == "feishu" {
-            assert!(last.body.contains("\"sign\""), "feishu missing sign field: {}", last.body);
+            assert!(
+                last.body.contains("\"sign\""),
+                "feishu missing sign field: {}",
+                last.body
+            );
         }
     }
 
@@ -379,7 +446,10 @@ async fn p2_observability_prometheus_series_ssrf_and_webhooks_e2e() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(fired, "NodeOffline audit event did not dispatch subscribed webhooks!");
+    assert!(
+        fired,
+        "NodeOffline audit event did not dispatch subscribed webhooks!"
+    );
 
     // Check Prometheus webhook_deliveries_total incremented
     let (_, _, b_m2) = http_req(web.local_addr, "GET", "/metrics", Some(admin_tok), None).await;

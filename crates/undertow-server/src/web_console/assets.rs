@@ -55,7 +55,11 @@ pub async fn get_view_js(axum::extract::Path(name): axum::extract::Path<String>)
         "terminal.js" => VIEW_TERMINAL_JS,
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
-    static_resp(StatusCode::OK, "application/javascript; charset=utf-8", body)
+    static_resp(
+        StatusCode::OK,
+        "application/javascript; charset=utf-8",
+        body,
+    )
 }
 
 #[cfg(test)]

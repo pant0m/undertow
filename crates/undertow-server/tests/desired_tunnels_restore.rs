@@ -112,11 +112,18 @@ async fn server_restart_auto_restores_socks_forward_backward_with_encrypted_cred
         .unwrap();
 
     // Verify 0600 file exists and NEVER contains plaintext SOCKS5 password.
-    assert!(tunnels_file.exists(), "tunnels_state.json should be written");
+    assert!(
+        tunnels_file.exists(),
+        "tunnels_state.json should be written"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&tunnels_file).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&tunnels_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
     }
     let raw_disk = std::fs::read_to_string(&tunnels_file).unwrap();

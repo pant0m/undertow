@@ -336,8 +336,7 @@ impl ProxyAccountLease {
             .fetch_add(rx, Ordering::Relaxed)
             .saturating_add(rx);
         self.registry.usage_dirty.store(true, Ordering::Relaxed);
-        if self.runtime.quota_bytes > 0
-            && new_tx.saturating_add(new_rx) > self.runtime.quota_bytes
+        if self.runtime.quota_bytes > 0 && new_tx.saturating_add(new_rx) > self.runtime.quota_bytes
         {
             if !self.runtime.quota_alerted.swap(true, Ordering::Relaxed) {
                 self.registry

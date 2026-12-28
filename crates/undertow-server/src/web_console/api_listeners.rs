@@ -127,7 +127,9 @@ pub async fn delete_dial(
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if !stopped {
-        return Err(ApiError::not_found("未找到该主动外连，可能已被断开或删除。"));
+        return Err(ApiError::not_found(
+            "未找到该主动外连，可能已被断开或删除。",
+        ));
     }
     st.next_event_rev();
     st.controller.audit_event(

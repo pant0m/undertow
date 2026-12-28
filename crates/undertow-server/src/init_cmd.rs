@@ -24,7 +24,10 @@ pub fn discover_default_config() -> Result<Option<PathBuf>> {
         if !env_val.is_empty() {
             let p = PathBuf::from(env_val);
             if !p.exists() {
-                bail!("UNDERTOW_CONFIG points to non-existent file: {}", p.display());
+                bail!(
+                    "UNDERTOW_CONFIG points to non-existent file: {}",
+                    p.display()
+                );
             }
             return Ok(Some(p));
         }
@@ -78,9 +81,8 @@ fn toml_quote(s: &str) -> String {
 fn shell_quote(p: &Path) -> String {
     let s = p.display().to_string();
     if !s.is_empty()
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':')
-        })
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':'))
     {
         s
     } else {
@@ -95,9 +97,13 @@ fn protocol_summary(down: &str, tls_enable: bool) -> &'static str {
         ("ws", false) => "WebSocket over TCP (RFC 6455 + V3 证书 + E2E 加密)",
         ("ws", true) | ("wss", _) => "WSS (WebSocket over TLS 1.3 + V3 证书 + E2E 加密)",
         ("grpc", false) => "gRPC over HTTP/2 h2c (RFC 9113 + V3 证书 + E2E 加密)",
-        ("grpc", true) | ("grpcs", _) => "gRPCS (gRPC over HTTP/2 + TLS 1.3 ALPN h2 + V3 证书 + E2E 加密)",
+        ("grpc", true) | ("grpcs", _) => {
+            "gRPCS (gRPC over HTTP/2 + TLS 1.3 ALPN h2 + V3 证书 + E2E 加密)"
+        }
         ("quic", _) => "QUIC over UDP (TLS 1.3 原生多路复用 + V3 证书 + E2E 加密)",
-        ("icmp", _) => "ICMP Echo 隧道 (Selective-Repeat ARQ + V3 证书 + Hop AEAD + E2E，服务端需 root)",
+        ("icmp", _) => {
+            "ICMP Echo 隧道 (Selective-Repeat ARQ + V3 证书 + Hop AEAD + E2E，服务端需 root)"
+        }
         _ => "custom",
     }
 }
@@ -106,7 +112,10 @@ pub fn run_init(args: &InitCliArgs) -> Result<()> {
     validate_admin_name(&args.admin_name)?;
 
     let down = args.down.trim().to_ascii_lowercase();
-    if !matches!(down.as_str(), "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic" | "icmp") {
+    if !matches!(
+        down.as_str(),
+        "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic" | "icmp"
+    ) {
         bail!("unsupported --down {down:?} (choose one of: raw, ws, wss, grpc, grpcs, quic, icmp)");
     }
     let tls_enable = if down == "icmp" {
@@ -281,13 +290,21 @@ path = \"audit.jsonl\"\n",
         println!("\n下一步（2 步即用）：");
         println!("  1) 零参数启动服务（自动加载 {}）：", cfg_path.display());
         println!("       undertow-server");
-        println!("  2) 浏览器打开 {}，从本机受保护文件 {} 读取令牌登录（勿在公共终端或群聊粘贴）：", web_url, shell_quote(&tok_file));
+        println!(
+            "  2) 浏览器打开 {}，从本机受保护文件 {} 读取令牌登录（勿在公共终端或群聊粘贴）：",
+            web_url,
+            shell_quote(&tok_file)
+        );
         println!("       cat {}", shell_quote(&tok_file));
     } else {
         println!("\n下一步（2 步即用）：");
         println!("  1) 启动服务：");
         println!("       undertow-server --config {}", shell_quote(&cfg_path));
-        println!("  2) 浏览器打开 {}，从本机受保护文件 {} 读取令牌登录（勿在公共终端或群聊粘贴）：", web_url, shell_quote(&tok_file));
+        println!(
+            "  2) 浏览器打开 {}，从本机受保护文件 {} 读取令牌登录（勿在公共终端或群聊粘贴）：",
+            web_url,
+            shell_quote(&tok_file)
+        );
         println!("       cat {}", shell_quote(&tok_file));
     }
     Ok(())

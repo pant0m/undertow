@@ -179,7 +179,9 @@ mod tests {
     #[test]
     fn parse_only_plain_http_get_and_skips_websocket_upgrades() {
         assert_eq!(
-            parse_non_upgrade_get_uri(b"GET /api/v1/stream?_utb=abc&t=sh HTTP/1.1\r\nHost: a\r\n\r\n"),
+            parse_non_upgrade_get_uri(
+                b"GET /api/v1/stream?_utb=abc&t=sh HTTP/1.1\r\nHost: a\r\n\r\n"
+            ),
             Some("/api/v1/stream?_utb=abc&t=sh")
         );
         assert_eq!(

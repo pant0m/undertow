@@ -134,7 +134,17 @@ pub fn load_server_config_file(path: &Path) -> anyhow::Result<ServerFileConfig> 
         if let Some(down) = &net.down {
             if !matches!(
                 down.to_ascii_lowercase().as_str(),
-                "raw" | "ws" | "wss" | "grpc" | "grpcs" | "quic" | "icmp" | "dns" | "doh" | "http" | "https"
+                "raw"
+                    | "ws"
+                    | "wss"
+                    | "grpc"
+                    | "grpcs"
+                    | "quic"
+                    | "icmp"
+                    | "dns"
+                    | "doh"
+                    | "http"
+                    | "https"
             ) {
                 bail!(
                     "unsupported network.down {down:?} in --config (expected raw, ws, wss, grpc, grpcs, quic, icmp, dns, doh, http, or https)"

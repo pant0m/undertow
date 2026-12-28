@@ -23,8 +23,8 @@ use crate::web_console::origin::apply_security_headers;
 use crate::web_console::state::SharedWebState;
 use crate::web_console::{
     api_accounts, api_allowlist, api_cascade, api_files, api_fleet, api_ha, api_listeners,
-    api_memo, api_operators, api_pools, api_read, api_revocations, api_telemetry, api_terminal, api_tun,
-    api_tunnels, assets, auth, events, legacy,
+    api_memo, api_operators, api_pools, api_read, api_revocations, api_telemetry, api_terminal,
+    api_tun, api_tunnels, assets, auth, events, legacy,
 };
 
 pub fn build_router(state: SharedWebState) -> Router {
@@ -120,7 +120,10 @@ pub fn build_router(state: SharedWebState) -> Router {
         )
         // V4 Cascade Child Node Management
         .route("/api/v1/nodes/{id}/listen", post(api_cascade::post_listen))
-        .route("/api/v1/nodes/{id}/connect", post(api_cascade::post_connect))
+        .route(
+            "/api/v1/nodes/{id}/connect",
+            post(api_cascade::post_connect),
+        )
         .route(
             "/api/v1/nodes/{id}/sshtunnel",
             post(api_cascade::post_sshtunnel),
@@ -141,13 +144,11 @@ pub fn build_router(state: SharedWebState) -> Router {
         )
         .route(
             "/api/v1/fleet/snapshot/preview",
-            post(api_fleet::post_preview_snapshot)
-                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            post(api_fleet::post_preview_snapshot).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
             "/api/v1/fleet/snapshot/import",
-            post(api_fleet::post_import_snapshot)
-                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            post(api_fleet::post_import_snapshot).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
             "/api/v1/fleet/snapshot/export",
@@ -159,8 +160,7 @@ pub fn build_router(state: SharedWebState) -> Router {
         .route("/api/v1/ha/sync-now", post(api_ha::post_ha_sync_now))
         .route(
             "/api/v1/ha/apply-bundle",
-            post(api_ha::post_ha_apply_bundle)
-                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            post(api_ha::post_ha_apply_bundle).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route("/api/v1/ha/promote", post(api_ha::post_ha_promote))
         // V4.5 Dynamic Multi-Protocol Server Listeners, Active Dials & Proxy Destination ACL
@@ -287,8 +287,8 @@ async fn host_and_security_middleware(
 ) -> Response {
     let is_https = st.origin.is_secure_transport();
     if !st.origin.host_allowed(req.headers()) {
-        let mut resp = ApiError::forbidden("forbidden_host", "非法的 Host 头，已拒绝访问。")
-            .into_response();
+        let mut resp =
+            ApiError::forbidden("forbidden_host", "非法的 Host 头，已拒绝访问。").into_response();
         apply_security_headers(&mut resp, is_https);
         return resp;
     }

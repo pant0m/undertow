@@ -644,7 +644,8 @@ async fn asymmetric_tls_cdn_proxy_ws_and_wss_interoperate() {
 
     let proxy2_task = tokio::spawn(async move {
         let (client_tcp, _) = proxy2_listener.accept().await.unwrap();
-        let srv_tls = build_server_tls_config("edge.example.com", None, None, &[b"http/1.1"]).unwrap();
+        let srv_tls =
+            build_server_tls_config("edge.example.com", None, None, &[b"http/1.1"]).unwrap();
         let mut client_tls = wrap_tls_server(client_tcp, srv_tls).await.unwrap();
         let mut upstream_plain = TcpStream::connect(origin2_addr).await.unwrap();
         let _ = tokio::io::copy_bidirectional(&mut client_tls, &mut upstream_plain).await;
@@ -699,10 +700,7 @@ async fn grpc_h2_grpcs_asymmetric_proxy_probe_rejection_and_flow_control() {
     };
     let origin_task = tokio::spawn(async move {
         let (tcp, _) = origin_listener.accept().await.unwrap();
-        let (mut r, tx, _w) = origin_cfg
-            .accept(tcp, CONTROLLER_UUID, None)
-            .await
-            .unwrap();
+        let (mut r, tx, _w) = origin_cfg.accept(tcp, CONTROLLER_UUID, None).await.unwrap();
         let mut total_bytes = 0usize;
         for seq in 0..96u64 {
             match r.read_frame().await.unwrap() {
@@ -805,10 +803,9 @@ async fn grpc_h2_grpcs_asymmetric_proxy_probe_rejection_and_flow_control() {
         let (mut client_plain, _) = proxy2_listener.accept().await.unwrap();
         let upstream_tcp = TcpStream::connect(origin2_addr).await.unwrap();
         let cli_tls = build_client_tls_config(None, &[b"h2"]).unwrap();
-        let mut upstream_tls =
-            wrap_tls_client(upstream_tcp, cli_tls, "grpc-edge.example.com")
-                .await
-                .unwrap();
+        let mut upstream_tls = wrap_tls_client(upstream_tcp, cli_tls, "grpc-edge.example.com")
+            .await
+            .unwrap();
         let _ = tokio::io::copy_bidirectional(&mut client_plain, &mut upstream_tls).await;
     });
 

@@ -189,8 +189,9 @@ impl BootstrapDownloadStore {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let is_archive =
-            name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz") || name_lower.ends_with(".zip");
+        let is_archive = name_lower.ends_with(".tar.gz")
+            || name_lower.ends_with(".tgz")
+            || name_lower.ends_with(".zip");
         Some(NodeBinEntry {
             platform,
             path: path.to_path_buf(),
@@ -500,7 +501,14 @@ mod tests {
         assert!(store.resolve_request(&uri).is_some());
         assert!(store.resolve_request(&uri).is_none());
         assert!(
-            store.grants.lock().unwrap().get(&tok).unwrap().scripts.is_empty(),
+            store
+                .grants
+                .lock()
+                .unwrap()
+                .get(&tok)
+                .unwrap()
+                .scripts
+                .is_empty(),
             "exhausted script buffer must be wiped and removed"
         );
 

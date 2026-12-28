@@ -207,7 +207,9 @@ impl ProxyAccountRegistry {
                 Err(e) => (
                     true, // fail-closed if account store is tampered/corrupted!
                     Vec::new(),
-                    Some(format!("proxy accounts state load failed (fail-closed): {e}")),
+                    Some(format!(
+                        "proxy accounts state load failed (fail-closed): {e}"
+                    )),
                 ),
             },
             _ => (false, Vec::new(), None),
@@ -217,7 +219,13 @@ impl ProxyAccountRegistry {
         for s in loaded_items {
             if let Ok(rt) = AccountRuntime::from_stored(&s) {
                 by_username.insert(s.username.clone(), s.id.clone());
-                by_id.insert(s.id.clone(), AccountEntry { stored: s, runtime: rt });
+                by_id.insert(
+                    s.id.clone(),
+                    AccountEntry {
+                        stored: s,
+                        runtime: rt,
+                    },
+                );
             }
         }
         Self {
@@ -279,15 +287,24 @@ impl ProxyAccountRegistry {
         snapshot_persisted(&g)
     }
 
-    pub(crate) fn validate_import_persisted(&self, persisted: &PersistedProxyAccounts) -> Result<()> {
+    pub(crate) fn validate_import_persisted(
+        &self,
+        persisted: &PersistedProxyAccounts,
+    ) -> Result<()> {
         if persisted.version != ACCOUNTS_STATE_VERSION {
-            bail!("unsupported proxy accounts HA payload version {}", persisted.version);
+            bail!(
+                "unsupported proxy accounts HA payload version {}",
+                persisted.version
+            );
         }
         let mut usernames = HashSet::new();
         for s in persisted.items.iter().take(MAX_PROXY_ACCOUNTS) {
             let u = validate_username(&s.username)?;
             if !usernames.insert(u) {
-                bail!("duplicate proxy account username {:?} in HA bundle", s.username);
+                bail!(
+                    "duplicate proxy account username {:?} in HA bundle",
+                    s.username
+                );
             }
             let _ = AccountRuntime::from_stored(s)?;
         }
@@ -302,13 +319,23 @@ impl ProxyAccountRegistry {
         let mut items_out = Vec::new();
         for mut s in persisted.items.into_iter().take(MAX_PROXY_ACCOUNTS) {
             if let Some(existing) = g.by_id.get(&s.id) {
-                s.used_tx_bytes = s.used_tx_bytes.max(existing.runtime.used_tx.load(Ordering::Relaxed));
-                s.used_rx_bytes = s.used_rx_bytes.max(existing.runtime.used_rx.load(Ordering::Relaxed));
+                s.used_tx_bytes = s
+                    .used_tx_bytes
+                    .max(existing.runtime.used_tx.load(Ordering::Relaxed));
+                s.used_rx_bytes = s
+                    .used_rx_bytes
+                    .max(existing.runtime.used_rx.load(Ordering::Relaxed));
             }
             let rt = AccountRuntime::from_stored(&s)?;
             items_out.push(s.clone());
             by_username.insert(s.username.clone(), s.id.clone());
-            by_id.insert(s.id.clone(), AccountEntry { stored: s, runtime: rt });
+            by_id.insert(
+                s.id.clone(),
+                AccountEntry {
+                    stored: s,
+                    runtime: rt,
+                },
+            );
         }
         let candidate = PersistedProxyAccounts {
             version: ACCOUNTS_STATE_VERSION,
@@ -327,7 +354,10 @@ impl ProxyAccountRegistry {
         Ok(())
     }
 
-    pub fn create(&self, spec: CreateProxyAccountSpec) -> Result<(ProxyAccountView, Option<String>)> {
+    pub fn create(
+        &self,
+        spec: CreateProxyAccountSpec,
+    ) -> Result<(ProxyAccountView, Option<String>)> {
         let username = validate_username(&spec.username)?;
         let (password, generated_once) = if spec.generate_password {
             let mut raw = [0u8; 15];
@@ -388,7 +418,11 @@ impl ProxyAccountRegistry {
         Ok((view, generated_once))
     }
 
-    pub fn update(&self, id: &str, patch: PatchProxyAccountSpec) -> Result<Option<ProxyAccountView>> {
+    pub fn update(
+        &self,
+        id: &str,
+        patch: PatchProxyAccountSpec,
+    ) -> Result<Option<ProxyAccountView>> {
         let mut g = self.state.lock().unwrap();
         if let Some(err) = &g.load_error {
             bail!("proxy accounts state file is corrupt/unreadable; refusing to overwrite: {err}");
@@ -514,8 +548,9 @@ impl ProxyAccountRegistry {
             return Ok(());
         };
         let plain = serde_json::to_vec(persisted)?;
-        let ct = chacha_seal_random_nonce(&plain, b"undertow-proxy-accounts-v1", Some(&*self.aead_key))
-            .map_err(|e| anyhow::anyhow!("encrypt proxy accounts failed: {e}"))?;
+        let ct =
+            chacha_seal_random_nonce(&plain, b"undertow-proxy-accounts-v1", Some(&*self.aead_key))
+                .map_err(|e| anyhow::anyhow!("encrypt proxy accounts failed: {e}"))?;
         let env = EncryptedAccountsFile {
             version: ACCOUNTS_STATE_VERSION,
             ciphertext_hex: hex::encode(ct),
@@ -662,7 +697,10 @@ fn load_encrypted(path: &PathBuf, key: &[u8; 32]) -> Result<PersistedProxyAccoun
         .map_err(|e| anyhow::anyhow!("decrypt proxy accounts failed: {e}"))?;
     let parsed: PersistedProxyAccounts = serde_json::from_slice(&plain)?;
     if parsed.version != ACCOUNTS_STATE_VERSION {
-        bail!("unsupported proxy accounts payload version {}", parsed.version);
+        bail!(
+            "unsupported proxy accounts payload version {}",
+            parsed.version
+        );
     }
     Ok(parsed)
 }

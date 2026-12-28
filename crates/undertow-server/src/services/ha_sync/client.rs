@@ -31,11 +31,7 @@ pub(super) async fn fetch_remote_bundle(
     let parsed = parse_url_parts(&full_url)?;
 
     let tok = bearer_token.trim();
-    if tok.is_empty()
-        || tok
-            .bytes()
-            .any(|b| b.is_ascii_control() || b == b' ')
-    {
+    if tok.is_empty() || tok.bytes().any(|b| b.is_ascii_control() || b == b' ') {
         bail!("HA sync token contains invalid characters or is empty");
     }
 
@@ -145,10 +141,7 @@ pub(super) async fn fetch_remote_bundle(
     Ok(bundle)
 }
 
-async fn read_bounded<S: tokio::io::AsyncRead + Unpin>(
-    s: &mut S,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+async fn read_bounded<S: tokio::io::AsyncRead + Unpin>(s: &mut S, out: &mut Vec<u8>) -> Result<()> {
     let mut tmp = [0u8; 8192];
     loop {
         let n = s.read(&mut tmp).await?;

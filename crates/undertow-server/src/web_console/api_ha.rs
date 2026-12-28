@@ -54,7 +54,10 @@ pub async fn post_ha_sync_now(
         AuditEvent::new(AuditAction::OperatorCommand, AuditOutcome::Success)
             .with_actor(&p.actor)
             .with_subject("ha_controller")
-            .with_detail(&format!("ha_manual_sync_ok:rev={}", summary.bundle_revision)),
+            .with_detail(&format!(
+                "ha_manual_sync_ok:rev={}",
+                summary.bundle_revision
+            )),
     );
     Ok(Json(json!(summary)))
 }
@@ -75,7 +78,10 @@ pub async fn post_ha_apply_bundle(
         AuditEvent::new(AuditAction::OperatorCommand, AuditOutcome::Success)
             .with_actor(&p.actor)
             .with_subject("ha_controller")
-            .with_detail(&format!("ha_bundle_applied:rev={}", summary.bundle_revision)),
+            .with_detail(&format!(
+                "ha_bundle_applied:rev={}",
+                summary.bundle_revision
+            )),
     );
     Ok(Json(json!(summary)))
 }

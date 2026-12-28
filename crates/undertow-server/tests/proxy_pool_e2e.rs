@@ -102,7 +102,9 @@ async fn http_connect_echo(
     payload: &[u8],
 ) -> Result<Vec<u8>, u16> {
     let mut s = TcpStream::connect(proxy_addr).await.map_err(|_| 0u16)?;
-    let mut req = format!("CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n");
+    let mut req = format!(
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
+    );
     if let Some(b64) = basic_b64 {
         req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
     }
@@ -235,7 +237,14 @@ async fn proxy_pool_failover_round_robin_routing_limits_persistence_and_rbac() {
 
     // Wrong password rejected; right password works via both SOCKS5 and HTTP CONNECT -> hits node_a.
     assert_eq!(
-        socks5_connect_and_echo(pool_addr, "127.0.0.1", echo_addr.port(), Some(("alice", "wrong")), b"x").await,
+        socks5_connect_and_echo(
+            pool_addr,
+            "127.0.0.1",
+            echo_addr.port(),
+            Some(("alice", "wrong")),
+            b"x"
+        )
+        .await,
         Err(0xFD)
     );
     let out1 = socks5_connect_and_echo(
@@ -403,9 +412,15 @@ async fn proxy_pool_failover_round_robin_routing_limits_persistence_and_rbac() {
         .await
         .unwrap();
     let direct_addr: SocketAddr = direct_pool.listen_addr.parse().unwrap();
-    let d_out = socks5_connect_and_echo(direct_addr, "127.0.0.1", echo_addr.port(), None, b"direct-ok")
-        .await
-        .unwrap();
+    let d_out = socks5_connect_and_echo(
+        direct_addr,
+        "127.0.0.1",
+        echo_addr.port(),
+        None,
+        b"direct-ok",
+    )
+    .await
+    .unwrap();
     assert_eq!(d_out, b"direct-ok");
     // Enable proxy_acl block_loopback -> Direct route to 127.0.0.1 is now blocked with 0x02!
     ctrl.update_proxy_acl(
@@ -424,7 +439,8 @@ async fn proxy_pool_failover_round_robin_routing_limits_persistence_and_rbac() {
         socks5_connect_and_echo(direct_addr, "127.0.0.1", echo_addr.port(), None, b"no").await,
         Err(0x02)
     );
-    ctrl.update_proxy_acl(ProxyAclPolicy::default(), None).unwrap();
+    ctrl.update_proxy_acl(ProxyAclPolicy::default(), None)
+        .unwrap();
     assert!(ctrl.stop_proxy_pool(&direct_pool.id).await.unwrap());
 
     // 4. Web V4 REST API RBAC check (Operator can create normal pool, NOT Direct; Viewer gets 403 + redacted rules).
@@ -432,7 +448,11 @@ async fn proxy_pool_failover_round_robin_routing_limits_persistence_and_rbac() {
     let adm_tok = "adm_token_secret_value_1234567890";
     let vw_tok = "vw_token_secret_value_1234567890";
     let operators = OperatorRegistry::from_entries(&[
-        ("op1".to_string(), OperatorRole::Operator, op_tok.to_string()),
+        (
+            "op1".to_string(),
+            OperatorRole::Operator,
+            op_tok.to_string(),
+        ),
         ("adm1".to_string(), OperatorRole::Admin, adm_tok.to_string()),
         ("vw1".to_string(), OperatorRole::Viewer, vw_tok.to_string()),
     ])
@@ -489,7 +509,10 @@ async fn proxy_pool_failover_round_robin_routing_limits_persistence_and_rbac() {
         direct_body.as_bytes(),
     )
     .await;
-    assert_eq!(st_od, 403, "operator must not be allowed to create direct egress rule");
+    assert_eq!(
+        st_od, 403,
+        "operator must not be allowed to create direct egress rule"
+    );
 
     // Operator CAN create a normal node pool with generated password, then delete it.
     let norm_body = serde_json::json!({
@@ -544,10 +567,17 @@ async fn proxy_pool_failover_round_robin_routing_limits_persistence_and_rbac() {
     let ctrl2 = Controller::start(cfg).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if ctrl2.list_proxy_pools().iter().any(|p| p.id == failover_pool.id) {
+        if ctrl2
+            .list_proxy_pools()
+            .iter()
+            .any(|p| p.id == failover_pool.id)
+        {
             break;
         }
-        assert!(Instant::now() < deadline, "persisted pool did not auto-restore");
+        assert!(
+            Instant::now() < deadline,
+            "persisted pool did not auto-restore"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let srv2_addr = ctrl2.local_addr().unwrap();
@@ -562,7 +592,14 @@ async fn proxy_pool_failover_round_robin_routing_limits_persistence_and_rbac() {
     // Verify password decryption via auth check on restored pool (wrong password -> 0xFD, right password -> 0x04 host unreachable since old members offline)!
     let _n_fresh = spawn_node(n2cfg).await.unwrap();
     assert_eq!(
-        socks5_connect_and_echo(pool_addr, "127.0.0.1", echo_addr.port(), Some(("alice", "wrong")), b"x").await,
+        socks5_connect_and_echo(
+            pool_addr,
+            "127.0.0.1",
+            echo_addr.port(),
+            Some(("alice", "wrong")),
+            b"x"
+        )
+        .await,
         Err(0xFD)
     );
     assert_eq!(

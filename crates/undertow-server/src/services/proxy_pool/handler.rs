@@ -199,7 +199,8 @@ pub(crate) async fn handle_pool_connection(
     let lease_restricts_udp = account_lease
         .as_ref()
         .is_some_and(|l| l.has_cidr_scope() || l.has_throttle_or_quota());
-    if is_udp_assoc && (rt.router.has_reject_rules() || rt.throttle.is_some() || lease_restricts_udp)
+    if is_udp_assoc
+        && (rt.router.has_reject_rules() || rt.throttle.is_some() || lease_restricts_udp)
     {
         rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
         send_client_denied(&mut conn, true).await;
@@ -397,19 +398,15 @@ async fn handle_direct_route(
 ) {
     let (host, port) = req.target();
     let deadline = tokio::time::Instant::now() + DIRECT_CONNECT_TIMEOUT;
-    let addrs: Vec<SocketAddr> = match tokio::time::timeout_at(
-        deadline,
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    {
-        Ok(Ok(iter)) => iter.take(8).collect(),
-        _ => {
-            send_client_bad_gateway(&mut conn, req.is_socks()).await;
-            finish_early(rt, &user_traffic);
-            return;
-        }
-    };
+    let addrs: Vec<SocketAddr> =
+        match tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port))).await {
+            Ok(Ok(iter)) => iter.take(8).collect(),
+            _ => {
+                send_client_bad_gateway(&mut conn, req.is_socks()).await;
+                finish_early(rt, &user_traffic);
+                return;
+            }
+        };
     if addrs.is_empty() {
         send_client_bad_gateway(&mut conn, req.is_socks()).await;
         finish_early(rt, &user_traffic);
@@ -561,8 +558,7 @@ async fn handle_node_route(
         } => {
             let bytes = if *cmd == 0x01 {
                 if let Some(ip) = pinned_ip {
-                    encode_socks_addr(&ip.to_string(), *port)
-                        .unwrap_or_else(|_| raw_addr.clone())
+                    encode_socks_addr(&ip.to_string(), *port).unwrap_or_else(|_| raw_addr.clone())
                 } else {
                     raw_addr.clone()
                 }
@@ -652,7 +648,10 @@ async fn handle_node_route(
     };
 
     if rt.strategy == PoolStrategy::Failover
-        && rt.members.first().is_some_and(|primary| primary != &node_uuid)
+        && rt
+            .members
+            .first()
+            .is_some_and(|primary| primary != &node_uuid)
     {
         inner.audit_event(
             AuditEvent::new(AuditAction::OperatorCommand, AuditOutcome::Success)

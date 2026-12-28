@@ -56,7 +56,11 @@ fn collect_windows_ipconfig(out: &mut Vec<IpAddr>) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let ipconfig_exe = std::env::var_os("SystemRoot")
-        .map(|sr| std::path::PathBuf::from(sr).join("System32").join("ipconfig.exe"))
+        .map(|sr| {
+            std::path::PathBuf::from(sr)
+                .join("System32")
+                .join("ipconfig.exe")
+        })
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\ipconfig.exe"));
     let mut cmd = std::process::Command::new(ipconfig_exe);
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -84,7 +88,12 @@ fn collect_windows_ipconfig(out: &mut Vec<IpAddr>) {
 
 /// Zero-packet UDP `connect()` route probes to discover default egress interface IPv4/IPv6.
 fn collect_udp_route_probes(out: &mut Vec<IpAddr>) {
-    for target in ["10.255.255.254:80", "172.16.0.1:80", "192.168.0.1:80", "192.0.2.1:80"] {
+    for target in [
+        "10.255.255.254:80",
+        "172.16.0.1:80",
+        "192.168.0.1:80",
+        "192.0.2.1:80",
+    ] {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
             if sock.connect(target).is_ok() {
                 if let Ok(local) = sock.local_addr() {
@@ -169,7 +178,13 @@ mod tests {
         let out = filter_and_sort_ips(ips);
         assert_eq!(
             out,
-            vec!["10.0.0.5", "192.168.1.20", "100.64.0.9", "8.8.8.8", "fd00::10"]
+            vec![
+                "10.0.0.5",
+                "192.168.1.20",
+                "100.64.0.9",
+                "8.8.8.8",
+                "fd00::10"
+            ]
         );
     }
 

@@ -28,14 +28,15 @@ struct IssuedNodeCreds {
     id_file: PathBuf,
 }
 
-fn issue_creds(
-    ctrl: &Controller,
-    dir: &TestDir,
-    label: &str,
-) -> IssuedNodeCreds {
+fn issue_creds(ctrl: &Controller, dir: &TestDir, label: &str) -> IssuedNodeCreds {
     let key = IdentityKeyPair::generate().unwrap();
     let (uuid, _serial, bundle_hex) = ctrl
-        .fleet_issue_cert_bundle_mem(&key.public_key_hex(), Some(3600), vec!["relay".into()], None)
+        .fleet_issue_cert_bundle_mem(
+            &key.public_key_hex(),
+            Some(3600),
+            vec!["relay".into()],
+            None,
+        )
         .unwrap();
     let bundle = NodeIdentityBundle::from_bytes(&hex::decode(bundle_hex.trim()).unwrap()).unwrap();
     assert_eq!(bundle.uuid(), uuid);
@@ -287,8 +288,7 @@ async fn eight_node_chain_fifth_node_dies_restarts_and_self_heals_via_server_des
     );
 
     // Leaf #7's persistent SOCKS5 must auto-restore on same port and pass 8-hop traffic!
-    wait_socks_restored_and_echo(&ctrl, &u7, socks_addr, echo_addr, b"after-5th-node-reborn")
-        .await;
+    wait_socks_restored_and_echo(&ctrl, &u7, socks_addr, echo_addr, b"after-5th-node-reborn").await;
 
     for n in nodes.into_iter().flatten() {
         n.shutdown();
@@ -368,7 +368,9 @@ async fn eight_node_chain_fifth_node_replaced_by_ninth_node_and_anti_split_brain
         let parent_u = creds[i - 1].bundle.uuid().to_string();
         let p = free_port();
         let la = format!("127.0.0.1:{p}");
-        ctrl.listen_with_auto(&parent_u, 0, &la, false).await.unwrap();
+        ctrl.listen_with_auto(&parent_u, 0, &la, false)
+            .await
+            .unwrap();
         listen_addrs[i - 1] = la.clone();
 
         let ci = issue_creds(&ctrl, &dir, &format!("n{i}"));
@@ -479,7 +481,11 @@ async fn eight_node_chain_fifth_node_replaced_by_ninth_node_and_anti_split_brain
     sleep(Duration::from_millis(400)).await;
 
     let topo = ctrl.topology_snapshot();
-    assert_eq!(topo.len(), 9, "all 9 nodes (#0..#8) should be cleanly online");
+    assert_eq!(
+        topo.len(),
+        9,
+        "all 9 nodes (#0..#8) should be cleanly online"
+    );
     assert_eq!(topo.node_by_uuid(&u4).unwrap().parent_uuid, u3);
     assert_eq!(topo.node_by_uuid(&u5).unwrap().parent_uuid, u8);
     assert!(ctrl
@@ -594,7 +600,13 @@ async fn eight_node_chain_zero_touch_connect_endpoints_failover() {
     let u6 = creds[6].bundle.uuid().to_string();
     let u7 = creds[7].bundle.uuid().to_string();
     assert_eq!(ctrl.topology_snapshot().len(), 9);
-    assert_eq!(ctrl.topology_snapshot().node_by_uuid(&u5).unwrap().parent_uuid, creds[4].bundle.uuid());
+    assert_eq!(
+        ctrl.topology_snapshot()
+            .node_by_uuid(&u5)
+            .unwrap()
+            .parent_uuid,
+        creds[4].bundle.uuid()
+    );
 
     let (socks_addr, _) = ctrl
         .socks_start_with_meta(&u7, "127.0.0.1:0", "u", "p", "leaf8auto", true)

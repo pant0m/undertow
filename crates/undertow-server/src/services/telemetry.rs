@@ -412,13 +412,30 @@ impl TelemetryRegistry {
 
     fn fold_monotonic_locked(m: &mut MonotonicMetrics, live: &LiveSnapshot, observe_rtt: bool) {
         let _ = m.reconnects.observe(live.total_reconnects);
-        let txs = [live.socks_tx, live.fwd_tx, live.bwd_tx, live.pool_tx, live.tun_tx];
-        let rxs = [live.socks_rx, live.fwd_rx, live.bwd_rx, live.pool_rx, live.tun_rx];
+        let txs = [
+            live.socks_tx,
+            live.fwd_tx,
+            live.bwd_tx,
+            live.pool_tx,
+            live.tun_tx,
+        ];
+        let rxs = [
+            live.socks_rx,
+            live.fwd_rx,
+            live.bwd_rx,
+            live.pool_rx,
+            live.tun_rx,
+        ];
         for i in 0..5 {
             let _ = m.traffic_tx[i].observe(txs[i]);
             let _ = m.traffic_rx[i].observe(rxs[i]);
         }
-        let pd = [live.pool_member_hits, live.pool_direct, live.pool_reject, live.pool_limit];
+        let pd = [
+            live.pool_member_hits,
+            live.pool_direct,
+            live.pool_reject,
+            live.pool_limit,
+        ];
         for (slot, val) in m.pool_decisions.iter_mut().zip(pd) {
             let _ = slot.observe(val);
         }
@@ -481,96 +498,205 @@ impl TelemetryRegistry {
         };
         let mut out = String::with_capacity(4096);
 
-        let _ = writeln!(out, "# HELP undertow_up Whether the Undertow controller process is up.");
+        let _ = writeln!(
+            out,
+            "# HELP undertow_up Whether the Undertow controller process is up."
+        );
         let _ = writeln!(out, "# TYPE undertow_up gauge");
         let _ = writeln!(out, "undertow_up 1");
 
-        let _ = writeln!(out, "# HELP undertow_process_start_time_seconds Controller start timestamp.");
-        let _ = writeln!(out, "# TYPE undertow_process_start_time_seconds gauge");
-        let _ = writeln!(out, "undertow_process_start_time_seconds {}", self.started_at_secs);
+        let emit = |out: &mut String, name: &str, kind: &str, help: &str, val: u64| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} {kind}");
+            let _ = writeln!(out, "{name} {val}");
+        };
+        let emit_lbl = |out: &mut String,
+                        name: &str,
+                        kind: &str,
+                        help: &str,
+                        lbl: &str,
+                        rows: &[(&str, u64)]| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} {kind}");
+            for (k, v) in rows {
+                let _ = writeln!(out, "{name}{{{lbl}=\"{k}\"}} {v}");
+            }
+        };
 
-        let _ = writeln!(out, "# HELP undertow_nodes_online Currently connected nodes across all roots.");
-        let _ = writeln!(out, "# TYPE undertow_nodes_online gauge");
-        let _ = writeln!(out, "undertow_nodes_online {}", live.nodes_online);
-
-        let _ = writeln!(out, "# HELP undertow_nodes_reconnects_total Cumulative observed node reconnects.");
-        let _ = writeln!(out, "# TYPE undertow_nodes_reconnects_total counter");
-        let _ = writeln!(out, "undertow_nodes_reconnects_total {reconnects_total}");
+        emit(
+            &mut out,
+            "undertow_process_start_time_seconds",
+            "gauge",
+            "Controller start timestamp.",
+            self.started_at_secs,
+        );
+        emit(
+            &mut out,
+            "undertow_nodes_online",
+            "gauge",
+            "Currently connected nodes across all roots.",
+            live.nodes_online as u64,
+        );
+        emit(
+            &mut out,
+            "undertow_nodes_reconnects_total",
+            "counter",
+            "Cumulative observed node reconnects.",
+            reconnects_total,
+        );
 
         // Cumulative node RTT latency histogram with fixed buckets (strictly monotonic).
-        let _ = writeln!(out, "# HELP undertow_node_rtt_ms Cumulative sampled RTT distribution across online nodes.");
+        let _ = writeln!(
+            out,
+            "# HELP undertow_node_rtt_ms Cumulative sampled RTT distribution across online nodes."
+        );
         let _ = writeln!(out, "# TYPE undertow_node_rtt_ms histogram");
         for (i, b) in RTT_BUCKETS_MS.iter().enumerate() {
-            let _ = writeln!(out, "undertow_node_rtt_ms_bucket{{le=\"{b}\"}} {}", rtt_buckets[i]);
+            let _ = writeln!(
+                out,
+                "undertow_node_rtt_ms_bucket{{le=\"{b}\"}} {}",
+                rtt_buckets[i]
+            );
         }
-        let _ = writeln!(out, "undertow_node_rtt_ms_bucket{{le=\"+Inf\"}} {rtt_count}");
+        let _ = writeln!(
+            out,
+            "undertow_node_rtt_ms_bucket{{le=\"+Inf\"}} {rtt_count}"
+        );
         let _ = writeln!(out, "undertow_node_rtt_ms_sum {rtt_sum}");
         let _ = writeln!(out, "undertow_node_rtt_ms_count {rtt_count}");
 
-        let _ = writeln!(out, "# HELP undertow_tunnels_active Active tunnel services by kind.");
-        let _ = writeln!(out, "# TYPE undertow_tunnels_active gauge");
-        let _ = writeln!(out, "undertow_tunnels_active{{kind=\"socks\"}} {}", live.socks_count);
-        let _ = writeln!(out, "undertow_tunnels_active{{kind=\"forward\"}} {}", live.fwd_count);
-        let _ = writeln!(out, "undertow_tunnels_active{{kind=\"backward\"}} {}", live.bwd_count);
-        let _ = writeln!(out, "undertow_tunnels_active{{kind=\"pool\"}} {}", live.pool_count);
-        let _ = writeln!(out, "undertow_tunnels_active{{kind=\"tun\"}} {}", live.tun_count);
+        emit_lbl(
+            &mut out,
+            "undertow_tunnels_active",
+            "gauge",
+            "Active tunnel services by kind.",
+            "kind",
+            &[
+                ("socks", live.socks_count as u64),
+                ("forward", live.fwd_count as u64),
+                ("backward", live.bwd_count as u64),
+                ("pool", live.pool_count as u64),
+                ("tun", live.tun_count as u64),
+            ],
+        );
+        emit_lbl(
+            &mut out,
+            "undertow_tunnel_connections_active",
+            "gauge",
+            "Active proxied connections by kind.",
+            "kind",
+            &[
+                ("socks", live.socks_conns),
+                ("forward", live.fwd_conns),
+                ("backward", live.bwd_conns),
+                ("pool", live.pool_conns),
+                ("tun", live.tun_conns),
+            ],
+        );
 
-        let _ = writeln!(out, "# HELP undertow_tunnel_connections_active Active proxied connections by kind.");
-        let _ = writeln!(out, "# TYPE undertow_tunnel_connections_active gauge");
-        let _ = writeln!(out, "undertow_tunnel_connections_active{{kind=\"socks\"}} {}", live.socks_conns);
-        let _ = writeln!(out, "undertow_tunnel_connections_active{{kind=\"forward\"}} {}", live.fwd_conns);
-        let _ = writeln!(out, "undertow_tunnel_connections_active{{kind=\"backward\"}} {}", live.bwd_conns);
-        let _ = writeln!(out, "undertow_tunnel_connections_active{{kind=\"pool\"}} {}", live.pool_conns);
-        let _ = writeln!(out, "undertow_tunnel_connections_active{{kind=\"tun\"}} {}", live.tun_conns);
-
-        let _ = writeln!(out, "# HELP undertow_traffic_bytes_total Cumulative traffic bytes by direction and kind.");
+        let _ = writeln!(
+            out,
+            "# HELP undertow_traffic_bytes_total Cumulative traffic bytes by direction and kind."
+        );
         let _ = writeln!(out, "# TYPE undertow_traffic_bytes_total counter");
-        for (i, kind) in ["socks", "forward", "backward", "pool", "tun"].iter().enumerate() {
-            let _ = writeln!(out, "undertow_traffic_bytes_total{{direction=\"tx\",kind=\"{kind}\"}} {}", tx_totals[i]);
-            let _ = writeln!(out, "undertow_traffic_bytes_total{{direction=\"rx\",kind=\"{kind}\"}} {}", rx_totals[i]);
+        for (i, kind) in ["socks", "forward", "backward", "pool", "tun"]
+            .iter()
+            .enumerate()
+        {
+            let _ = writeln!(
+                out,
+                "undertow_traffic_bytes_total{{direction=\"tx\",kind=\"{kind}\"}} {}",
+                tx_totals[i]
+            );
+            let _ = writeln!(
+                out,
+                "undertow_traffic_bytes_total{{direction=\"rx\",kind=\"{kind}\"}} {}",
+                rx_totals[i]
+            );
         }
 
-        let _ = writeln!(out, "# HELP undertow_proxy_pool_decisions_total Proxy pool routing and admission outcomes.");
-        let _ = writeln!(out, "# TYPE undertow_proxy_pool_decisions_total counter");
-        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"pool\"}} {}", pool_dec[0]);
-        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"direct\"}} {}", pool_dec[1]);
-        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"reject\"}} {}", pool_dec[2]);
-        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"limit\"}} {}", pool_dec[3]);
+        emit_lbl(
+            &mut out,
+            "undertow_proxy_pool_decisions_total",
+            "counter",
+            "Proxy pool routing and admission outcomes.",
+            "outcome",
+            &[
+                ("pool", pool_dec[0]),
+                ("direct", pool_dec[1]),
+                ("reject", pool_dec[2]),
+                ("limit", pool_dec[3]),
+            ],
+        );
+        emit_lbl(
+            &mut out,
+            "undertow_proxy_account_denials_total",
+            "counter",
+            "Multi-tenant proxy account denials by reason.",
+            "reason",
+            &[
+                ("auth", self.acct_deny_auth.load(Ordering::Relaxed)),
+                ("expired", self.acct_deny_expired.load(Ordering::Relaxed)),
+                ("quota", self.acct_deny_quota.load(Ordering::Relaxed)),
+                ("conns", self.acct_deny_conns.load(Ordering::Relaxed)),
+                ("scope", self.acct_deny_scope.load(Ordering::Relaxed)),
+            ],
+        );
 
-        let _ = writeln!(out, "# HELP undertow_proxy_account_denials_total Multi-tenant proxy account denials by reason.");
-        let _ = writeln!(out, "# TYPE undertow_proxy_account_denials_total counter");
-        let _ = writeln!(out, "undertow_proxy_account_denials_total{{reason=\"auth\"}} {}", self.acct_deny_auth.load(Ordering::Relaxed));
-        let _ = writeln!(out, "undertow_proxy_account_denials_total{{reason=\"expired\"}} {}", self.acct_deny_expired.load(Ordering::Relaxed));
-        let _ = writeln!(out, "undertow_proxy_account_denials_total{{reason=\"quota\"}} {}", self.acct_deny_quota.load(Ordering::Relaxed));
-        let _ = writeln!(out, "undertow_proxy_account_denials_total{{reason=\"conns\"}} {}", self.acct_deny_conns.load(Ordering::Relaxed));
-        let _ = writeln!(out, "undertow_proxy_account_denials_total{{reason=\"scope\"}} {}", self.acct_deny_scope.load(Ordering::Relaxed));
-
-        let _ = writeln!(out, "# HELP undertow_security_events_total Structured audit events by action.");
+        let _ = writeln!(
+            out,
+            "# HELP undertow_security_events_total Structured audit events by action."
+        );
         let _ = writeln!(out, "# TYPE undertow_security_events_total counter");
         for action in ALL_AUDIT_ACTIONS {
             let (idx, label) = audit_action_slot(action);
             let v = self.audit_counts[idx].load(Ordering::Relaxed);
-            let _ = writeln!(out, "undertow_security_events_total{{action=\"{label}\"}} {v}");
+            let _ = writeln!(
+                out,
+                "undertow_security_events_total{{action=\"{label}\"}} {v}"
+            );
         }
 
-        let _ = writeln!(out, "# HELP undertow_webhook_deliveries_total Alert webhook delivery attempts by status.");
-        let _ = writeln!(out, "# TYPE undertow_webhook_deliveries_total counter");
-        let _ = writeln!(out, "undertow_webhook_deliveries_total{{status=\"success\"}} {}", self.webhook_ok.load(Ordering::Relaxed));
-        let _ = writeln!(out, "undertow_webhook_deliveries_total{{status=\"error\"}} {}", self.webhook_err.load(Ordering::Relaxed));
-        let _ = writeln!(out, "undertow_webhook_deliveries_total{{status=\"ssrf_blocked\"}} {}", self.webhook_ssrf_blocked.load(Ordering::Relaxed));
-
-        let _ = writeln!(out, "# HELP undertow_ha_sync_revision Last applied HA synchronization revision.");
-        let _ = writeln!(out, "# TYPE undertow_ha_sync_revision gauge");
-        let _ = writeln!(out, "undertow_ha_sync_revision {}", self.ha_sync_revision.load(Ordering::Relaxed));
-
-        let _ = writeln!(out, "# HELP undertow_ha_sync_last_success_timestamp_seconds Unix timestamp of last successful HA sync.");
-        let _ = writeln!(out, "# TYPE undertow_ha_sync_last_success_timestamp_seconds gauge");
-        let _ = writeln!(out, "undertow_ha_sync_last_success_timestamp_seconds {}", self.ha_sync_last_ok_secs.load(Ordering::Relaxed));
-
-        let _ = writeln!(out, "# HELP undertow_ha_sync_total Cumulative HA synchronization outcomes.");
-        let _ = writeln!(out, "# TYPE undertow_ha_sync_total counter");
-        let _ = writeln!(out, "undertow_ha_sync_total{{status=\"success\"}} {}", self.ha_sync_ok.load(Ordering::Relaxed));
-        let _ = writeln!(out, "undertow_ha_sync_total{{status=\"error\"}} {}", self.ha_sync_err.load(Ordering::Relaxed));
+        emit_lbl(
+            &mut out,
+            "undertow_webhook_deliveries_total",
+            "counter",
+            "Alert webhook delivery attempts by status.",
+            "status",
+            &[
+                ("success", self.webhook_ok.load(Ordering::Relaxed)),
+                ("error", self.webhook_err.load(Ordering::Relaxed)),
+                (
+                    "ssrf_blocked",
+                    self.webhook_ssrf_blocked.load(Ordering::Relaxed),
+                ),
+            ],
+        );
+        emit(
+            &mut out,
+            "undertow_ha_sync_revision",
+            "gauge",
+            "Last applied HA synchronization revision.",
+            self.ha_sync_revision.load(Ordering::Relaxed),
+        );
+        emit(
+            &mut out,
+            "undertow_ha_sync_last_success_timestamp_seconds",
+            "gauge",
+            "Unix timestamp of last successful HA sync.",
+            self.ha_sync_last_ok_secs.load(Ordering::Relaxed),
+        );
+        emit_lbl(
+            &mut out,
+            "undertow_ha_sync_total",
+            "counter",
+            "Cumulative HA synchronization outcomes.",
+            "status",
+            &[
+                ("success", self.ha_sync_ok.load(Ordering::Relaxed)),
+                ("error", self.ha_sync_err.load(Ordering::Relaxed)),
+            ],
+        );
 
         out
     }

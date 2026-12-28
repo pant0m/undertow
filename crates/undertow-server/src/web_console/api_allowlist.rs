@@ -165,7 +165,10 @@ pub async fn get_allowlist(
     let user_stats: Vec<_> = if p.role == OperatorRole::Admin {
         all_stats
     } else {
-        all_stats.into_iter().filter(|s| s.owner == p.actor).collect()
+        all_stats
+            .into_iter()
+            .filter(|s| s.owner == p.actor)
+            .collect()
     };
     Ok(Json(json!({
         "enforced": enforced,
