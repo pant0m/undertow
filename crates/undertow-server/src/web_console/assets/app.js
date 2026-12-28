@@ -1035,7 +1035,7 @@
   }
 
   function buildCascadeChildHelper(m, shortTag, isPassiveChild) {
-    const canFleet = hasCap('fleet_admin');
+    const canFleet = h.hasCap('fleet_admin');
     const { requireCert, listenPort, defTarget, targetVal, cliCmd } = computeCascadeCliCmd(m, shortTag, isPassiveChild);
     const osKey = m.childOs === 'ps' ? 'ps' : 'posix';
     const activePaste = osKey === 'ps' ? (m.childPastePs || '') : (m.childPasteSh || '');
@@ -1612,7 +1612,7 @@
           ? `控制端已配置 ${esc(shortTag)} 主动连向 <code>${esc(m.connectAddr || '')}</code>。请在目标终端按下方启动被动节点。`
           : `${esc(shortTag)} 已开启下级监听 <code>${esc(m.listenAddr || '')}</code>。现在按下方步骤在目标终端启动下级节点即可自动接入拓扑。`}</div>
           ${buildCascadeChildHelper(m, shortTag, isPassive)}`;
-        const fleetReq = !!((st.snapshot && st.snapshot.fleet && st.snapshot.fleet.require_cert) && hasCap('fleet_admin'));
+        const fleetReq = !!((st.snapshot && st.snapshot.fleet && st.snapshot.fleet.require_cert) && h.hasCap('fleet_admin'));
         const footDonePrimary = !fleetReq || !!(m.childCert && (m.childPasteSh || m.childPastePs));
         foot = `${!m.fromGuide ? `<button class="btn" data-act="cas-back">返回修改监听</button>` : ''}<button class="btn${footDonePrimary ? ' primary' : ''}" data-act="close-modal">完成</button>`;
       } else {
@@ -1866,15 +1866,27 @@
 
   function renderModalLayer(opts = {}) {
     ensureShell();
-    syncOverlayInert();
     const layer = $('#ut-modal-layer');
     if (!layer) return;
     if (!st.modal) {
+      syncOverlayInert();
       if (!layer.querySelector('.backdrop.is-closing')) layer.innerHTML = '';
       return;
     }
-    const parts = buildModalParts();
-    if (!parts) return;
+    let parts;
+    try {
+      parts = buildModalParts();
+    } catch (err) {
+      st.modal = null;
+      syncOverlayInert();
+      throw err;
+    }
+    if (!parts) {
+      st.modal = null;
+      syncOverlayInert();
+      return;
+    }
+    syncOverlayInert();
     const gen = ++modalCloseGen;
 
     const existingBd = layer.querySelector('.backdrop');
