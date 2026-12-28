@@ -53,6 +53,10 @@ pub struct ControllerConfig {
     pub tunnels_state_file: Option<PathBuf>,
     pub auto_restore_tunnels: bool,
     pub proxy_require_allowlist: bool,
+    pub ha: crate::services::ha_sync::HaConfig,
+    /// Test-only escape hatch allowing loopback HTTP webhooks in automated tests (never exposed via CLI/API).
+    #[doc(hidden)]
+    pub allow_private_webhooks_for_test: bool,
 }
 
 impl std::fmt::Debug for ControllerConfig {
@@ -104,6 +108,8 @@ impl ControllerConfig {
             tunnels_state_file: None,
             auto_restore_tunnels: true,
             proxy_require_allowlist: false,
+            ha: crate::services::ha_sync::HaConfig::default(),
+            allow_private_webhooks_for_test: false,
         }
     }
 

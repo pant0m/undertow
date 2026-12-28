@@ -172,6 +172,42 @@ impl DesiredCascadeRegistry {
         self.inner.lock().unwrap().load_error.clone()
     }
 
+    pub(crate) fn export_ha_json(&self) -> Result<String> {
+        let g = self.inner.lock().unwrap();
+        let rules = g
+            .rules
+            .iter()
+            .filter(|e| e.stored.auto_restore)
+            .map(|e| e.stored.clone())
+            .collect();
+        Ok(serde_json::to_string(&StoredCascadeFile {
+            version: CASCADES_STATE_VERSION,
+            rules,
+        })?)
+    }
+
+    pub(crate) fn import_ha_json(&self, raw: &str) -> Result<usize> {
+        let doc: StoredCascadeFile = serde_json::from_str(raw)?;
+        if doc.version != CASCADES_STATE_VERSION {
+            anyhow::bail!("unsupported cascades HA payload version {}", doc.version);
+        }
+        let mut g = self.inner.lock().unwrap();
+        let mut next = Vec::new();
+        for r in doc.rules.into_iter().take(MAX_DESIRED_CASCADES) {
+            if r.auto_restore {
+                next.push(CascadeEntry {
+                    stored: r,
+                    status: CascadeRestoreStatus::WaitingNode,
+                });
+            }
+        }
+        let count = next.len();
+        g.rules = next;
+        g.load_error = None;
+        self.persist_locked(&g)?;
+        Ok(count)
+    }
+
     fn persist_locked(&self, g: &CascadeInner) -> Result<()> {
         let Some(path) = &self.state_file else {
             return Ok(());

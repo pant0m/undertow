@@ -53,6 +53,10 @@ pub async fn get_snapshot(
     let proxy_pools_count = all_pools.len();
     let proxy_pools_load_error = st.controller.proxy_pools_load_error();
     let all_tuns = st.controller.list_tun_interfaces();
+    let proxy_accounts_count = st.controller.list_proxy_accounts().len();
+    let proxy_accounts_require_auth = st.controller.proxy_accounts_require_auth();
+    let webhooks_count = st.controller.list_webhooks().len();
+    let ha_status = st.controller.ha_status();
     let mut proxy_acl = st.controller.proxy_acl_view();
     // P1-05: redact detailed listener targets, fleet.listen_addr & custom ACL/pool/TUN route lists for read-only viewer/shared accounts.
     let is_viewer_only = p.is_shared || p.role == OperatorRole::Viewer;
@@ -97,6 +101,10 @@ pub async fn get_snapshot(
         proxy_pools_load_error,
         proxy_pools,
         tun_interfaces,
+        proxy_accounts_count,
+        proxy_accounts_require_auth,
+        webhooks_count,
+        ha_status,
         proxy_acl,
         fleet: fleet.clone(),
         audit_health,

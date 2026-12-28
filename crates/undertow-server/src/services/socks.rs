@@ -354,16 +354,21 @@ pub(crate) async fn start_socks(
                         &inner, conn, &tx, rx, &node_uuid, &route, seq, &username, &password,
                     )
                     .await
-                } else if first_byte == 0x05 && inner.proxy_acl.is_enabled() {
+                } else if first_byte == 0x05
+                    && (inner.proxy_acl.is_enabled() || inner.proxy_accounts.has_active_accounts())
+                {
                     super::http_proxy::negotiate_acl_socks5(
                         &inner, conn, &tx, rx, &node_uuid, &route, seq, &username, &password,
                     )
                     .await
                 } else {
-                    Some((conn, rx, Bytes::new(), Bytes::new(), false))
+                    Some((conn, rx, Bytes::new(), Bytes::new(), false, None))
                 };
 
-                if let Some((conn, rx, pre_rx, pre_tx, client_tx_closed)) = negotiated {
+                if let Some((conn, rx, pre_rx, pre_tx, client_tx_closed, account_lease)) =
+                    negotiated
+                {
+                    let inner_for_acct = account_lease.map(|l| (inner.clone(), l));
                     bridge_local_tcp(
                         conn,
                         rx,
@@ -381,6 +386,7 @@ pub(crate) async fn start_socks(
                             initial_tx_to_node: pre_tx,
                             client_tx_closed,
                             user_traffic,
+                            account_lease: inner_for_acct,
                         },
                     )
                     .await;

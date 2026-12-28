@@ -15,11 +15,20 @@ use tokio::time::timeout;
 use undertow_protocol::socks5::{self, SocksAddr};
 use undertow_protocol::{Header, Message, CONTROLLER_UUID};
 use undertow_transport::channel::FrameSender;
-use undertow_transport::constant_time_eq;
 
 use crate::app::ControllerInner;
 use crate::audit::{AuditAction, AuditEvent, AuditOutcome};
 use crate::services::common::FinTracker;
+use crate::services::proxy_accounts::{extract_basic_creds, ProxyAccountLease, ProxyAuthOutcome};
+
+pub(crate) type NegotiatedProxy = (
+    TcpStream,
+    mpsc::Receiver<Bytes>,
+    Bytes,
+    Bytes,
+    bool,
+    Option<ProxyAccountLease>,
+);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -193,7 +202,7 @@ pub(crate) async fn negotiate_http_proxy(
     seq: u64,
     username: &str,
     password: &str,
-) -> Option<(TcpStream, mpsc::Receiver<Bytes>, Bytes, Bytes, bool)> {
+) -> Option<NegotiatedProxy> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let header_end = loop {
@@ -222,8 +231,6 @@ pub(crate) async fn negotiate_http_proxy(
     let target_raw = parts.next()?;
     let version = parts.next().unwrap_or("HTTP/1.1");
 
-    // Check Proxy-Authorization when credentials are configured and strip hop-by-hop headers.
-    let has_creds = !username.is_empty() || !password.is_empty();
     let mut proxy_auth_header: Option<&str> = None;
     let mut has_plain_body = false;
     let mut kept_headers: Vec<&str> = Vec::new();
@@ -250,16 +257,43 @@ pub(crate) async fn negotiate_http_proxy(
         kept_headers.push(line);
     }
 
-    if has_creds && !verify_basic_proxy_auth(proxy_auth_header, username, password) {
-        let _ = conn
-            .write_all(
-                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                  Proxy-Authenticate: Basic realm=\"Undertow\"\r\n\
-                  Content-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-        return None;
-    }
+    let parsed_creds = extract_basic_creds(proxy_auth_header);
+    let provided = parsed_creds
+        .as_ref()
+        .map(|(u, p)| (u.as_str(), p.as_str()));
+    let account_lease = match inner
+        .proxy_accounts
+        .authenticate_connection(
+            inner,
+            username,
+            password,
+            provided,
+            Some(node_uuid),
+            None,
+        )
+        .await
+    {
+        ProxyAuthOutcome::StaticOrAnonymous => None,
+        ProxyAuthOutcome::Tenant(lease) => Some(lease),
+        ProxyAuthOutcome::AuthRequired => {
+            let _ = conn
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"Undertow\"\r\n\
+                      Content-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return None;
+        }
+        ProxyAuthOutcome::Denied(reason) => {
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reason}",
+                reason.len()
+            );
+            let _ = conn.write_all(resp.as_bytes()).await;
+            return None;
+        }
+    };
 
     let is_connect = method.eq_ignore_ascii_case("CONNECT");
     if !is_connect && (has_plain_body || !trailing.is_empty()) {
@@ -297,7 +331,7 @@ pub(crate) async fn negotiate_http_proxy(
         (h, p, Some(rebuilt.into_bytes()))
     };
 
-    // Destination ACL check before dialing target on node!
+    // Destination ACL + per-account CIDR scope check before dialing target on node!
     if let Err(reason) = inner.proxy_acl.check_target(&host, port) {
         inner.audit_event(
             AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
@@ -310,6 +344,21 @@ pub(crate) async fn negotiate_http_proxy(
             )
             .await;
         return None;
+    }
+    if let Some(ref lease) = account_lease {
+        if let Err(reason) = lease.check_target_scope(&host, port, None).await {
+            inner.audit_event(
+                AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
+                    .with_subject(format!("{host}:{port}"))
+                    .with_detail(&format!("proxy_account_scope:{}:{reason}", lease.username())),
+            );
+            let _ = conn
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 27\r\nConnection: close\r\n\r\nBlocked by Undertow Scope\r\n",
+                )
+                .await;
+            return None;
+        }
     }
 
     let addr_bytes = match encode_socks_addr(&host, port) {
@@ -360,16 +409,16 @@ pub(crate) async fn negotiate_http_proxy(
         {
             return None;
         }
-        Some((conn, rx, node_leftover, trailing, false))
+        Some((conn, rx, node_leftover, trailing, false, account_lease))
     } else {
         let req_bytes = Bytes::from(rewritten_http.unwrap_or_default());
         // Single-shot plain HTTP: stop reading client bytes after forwarding the rewritten request!
-        Some((conn, rx, node_leftover, req_bytes, true))
+        Some((conn, rx, node_leftover, req_bytes, true, account_lease))
     }
 }
 
-/// Controller-side SOCKS5 handshake inspector used when Proxy Destination ACL is enabled.
-/// Enforces ACL before forwarding the dial request to the remote node.
+/// Controller-side SOCKS5 handshake inspector used when Proxy Destination ACL or multi-tenant
+/// proxy accounts are enabled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn negotiate_acl_socks5(
     inner: &Arc<ControllerInner>,
@@ -381,7 +430,7 @@ pub(crate) async fn negotiate_acl_socks5(
     seq: u64,
     username: &str,
     password: &str,
-) -> Option<(TcpStream, mpsc::Receiver<Bytes>, Bytes, Bytes, bool)> {
+) -> Option<NegotiatedProxy> {
     let mut h2 = [0u8; 2];
     timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut h2)).await.ok()?.ok()?;
     if h2[0] != 0x05 || h2[1] == 0 || h2[1] > 64 {
@@ -391,9 +440,13 @@ pub(crate) async fn negotiate_acl_socks5(
     let mut methods = vec![0u8; h2[1] as usize];
     timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut methods)).await.ok()?.ok()?;
 
-    let has_creds = !username.is_empty() || !password.is_empty();
-    let chosen = if has_creds {
+    let has_static = !username.is_empty() || !password.is_empty();
+    let require_acct = inner.proxy_accounts.require_auth();
+    let has_accts = inner.proxy_accounts.has_active_accounts();
+    let chosen = if has_static || require_acct {
         if methods.contains(&0x02) { 0x02 } else { 0xFF }
+    } else if has_accts && methods.contains(&0x02) {
+        0x02
     } else if methods.contains(&0x00) {
         0x00
     } else {
@@ -404,6 +457,7 @@ pub(crate) async fn negotiate_acl_socks5(
         return None;
     }
 
+    let mut account_lease = None;
     if chosen == 0x02 {
         let mut ah = [0u8; 2];
         timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut ah)).await.ok()?.ok()?;
@@ -417,11 +471,28 @@ pub(crate) async fn negotiate_acl_socks5(
         timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut pl)).await.ok()?.ok()?;
         let mut p = vec![0u8; pl[0] as usize];
         timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut p)).await.ok()?.ok()?;
-        let ok = constant_time_eq(&u, username.as_bytes())
-            && constant_time_eq(&p, password.as_bytes());
-        if !ok {
-            let _ = conn.write_all(&[0x01, 0x01]).await;
-            return None;
+        let provided = match (std::str::from_utf8(&u).ok(), std::str::from_utf8(&p).ok()) {
+            (Some(us), Some(ps)) => Some((us, ps)),
+            _ => None,
+        };
+        match inner
+            .proxy_accounts
+            .authenticate_connection(
+                inner,
+                username,
+                password,
+                provided,
+                Some(node_uuid),
+                None,
+            )
+            .await
+        {
+            ProxyAuthOutcome::StaticOrAnonymous => {}
+            ProxyAuthOutcome::Tenant(lease) => account_lease = Some(lease),
+            ProxyAuthOutcome::AuthRequired | ProxyAuthOutcome::Denied(_) => {
+                let _ = conn.write_all(&[0x01, 0x01]).await;
+                return None;
+            }
         }
         conn.write_all(&[0x01, 0x00]).await.ok()?;
     }
@@ -456,6 +527,16 @@ pub(crate) async fn negotiate_acl_socks5(
     }
 
     let (target, _) = SocksAddr::decode_from(&raw_addr).ok()?;
+    if cmd == 0x03
+        && account_lease
+            .as_ref()
+            .is_some_and(|l| l.has_cidr_scope() || l.has_throttle_or_quota())
+    {
+        let _ = conn
+            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return None;
+    }
     if cmd == 0x01 {
         let (host, port) = socks_addr_host_port(&target);
         if let Err(reason) = inner.proxy_acl.check_target(&host, port) {
@@ -469,6 +550,19 @@ pub(crate) async fn negotiate_acl_socks5(
                 .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
             return None;
+        }
+        if let Some(ref lease) = account_lease {
+            if let Err(reason) = lease.check_target_scope(&host, port, None).await {
+                inner.audit_event(
+                    AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
+                        .with_subject(format!("{host}:{port}"))
+                        .with_detail(&format!("proxy_account_scope:{}:{reason}", lease.username())),
+                );
+                let _ = conn
+                    .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                return None;
+            }
         }
     }
 
@@ -498,7 +592,7 @@ pub(crate) async fn negotiate_acl_socks5(
     if reply.get(1).copied().unwrap_or(1) != 0x00 {
         return None;
     }
-    Some((conn, rx, node_leftover, Bytes::new(), false))
+    Some((conn, rx, node_leftover, Bytes::new(), false, account_lease))
 }
 
 pub(crate) fn socks_addr_host_port(addr: &SocksAddr) -> (String, u16) {
@@ -548,64 +642,4 @@ pub(crate) fn parse_http_proxy_url(raw: &str) -> Option<(String, u16, String)> {
     };
     let (host, port) = parse_host_port_strict(authority, 80)?;
     Some((host, port, path.to_string()))
-}
-
-pub(crate) fn verify_basic_proxy_auth(header_val: Option<&str>, username: &str, password: &str) -> bool {
-    let Some(val) = header_val else {
-        return false;
-    };
-    let mut sp = val.split_whitespace();
-    let Some(scheme) = sp.next() else {
-        return false;
-    };
-    let Some(b64) = sp.next() else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("Basic") {
-        return false;
-    }
-    let Some(decoded) = decode_base64(b64.as_bytes()) else {
-        return false;
-    };
-    let expected = format!("{username}:{password}");
-    constant_time_eq(&decoded, expected.as_bytes())
-}
-
-fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if !clean.len().is_multiple_of(4) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.chunks_exact(4) {
-        let mut vals = [0u8; 4];
-        let mut pad = 0usize;
-        for (i, &b) in chunk.iter().enumerate() {
-            if b == b'=' {
-                pad += 1;
-                vals[i] = 0;
-            } else {
-                vals[i] = match b {
-                    b'A'..=b'Z' => b - b'A',
-                    b'a'..=b'z' => b - b'a' + 26,
-                    b'0'..=b'9' => b - b'0' + 52,
-                    b'+' => 62,
-                    b'/' => 63,
-                    _ => return None,
-                };
-            }
-        }
-        out.push((vals[0] << 2) | (vals[1] >> 4));
-        if pad < 2 {
-            out.push((vals[1] << 4) | (vals[2] >> 2));
-        }
-        if pad == 0 {
-            out.push((vals[2] << 6) | vals[3]);
-        }
-    }
-    Some(out)
 }

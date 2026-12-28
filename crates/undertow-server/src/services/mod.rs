@@ -10,14 +10,18 @@ pub mod desired_cascades;
 pub mod desired_tunnels;
 pub mod file;
 pub mod forward;
+pub mod ha_sync;
 pub mod http_proxy;
 pub mod listeners;
 pub mod node_bins;
+pub mod proxy_accounts;
 pub mod proxy_acl;
 pub mod proxy_pool;
 pub mod session;
 pub mod socks;
+pub mod telemetry;
 pub mod tun;
+pub mod webhooks;
 
 /// Stops local controller listeners/bridges tied to `node_uuid` (called on node offline and cleanup).
 pub(crate) async fn cleanup_node_services(inner: &Arc<ControllerInner>, node_uuid: &str) {

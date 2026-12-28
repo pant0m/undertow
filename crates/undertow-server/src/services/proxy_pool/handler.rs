@@ -7,26 +7,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit};
+use tokio::sync::{watch, OwnedSemaphorePermit};
 use tokio::time::timeout;
-use undertow_core::{wait_closed, TunnelMetrics};
-use undertow_protocol::{Header, Message, CONTROLLER_UUID};
+use undertow_core::TunnelMetrics;
 
 use crate::app::ControllerInner;
 use crate::audit::{AuditAction, AuditEvent, AuditOutcome};
 use crate::services::allowlist::ProxyAllowlistRegistry;
 use crate::services::common::local_ip_of;
 use crate::services::http_proxy::{drive_node_socks5_request, encode_socks_addr, looks_like_http};
+use crate::services::proxy_accounts::ProxyAccountLease;
 
+use super::bridge::{bridge_direct_tcp, bridge_pool_node_tcp, cleanup_failed_attempt};
 use super::codec::{read_http_request, read_socks5_request, ClientRequest};
 use super::router::{select_candidates, AsyncTokenBucket, PoolRouter, PoolStrategy, RouteAction};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const THROTTLED_CHUNK_BYTES: usize = 16_384;
-const UNTHROTTLED_CHUNK_BYTES: usize = 20_480;
 
 pub(crate) struct PoolRuntime {
     pool_id: String,
@@ -37,13 +36,13 @@ pub(crate) struct PoolRuntime {
     password: String,
     rr_counter: AtomicU64,
     pub(super) metrics: Arc<TunnelMetrics>,
-    throttle: Option<Arc<AsyncTokenBucket>>,
+    pub(super) throttle: Option<Arc<AsyncTokenBucket>>,
     active_seqs: Mutex<HashSet<(u64, String)>>,
     per_member_hits: Mutex<HashMap<String, u64>>,
     pub(super) direct_hits: AtomicU64,
     pub(super) rejected_hits: AtomicU64,
     pub(super) rejected_conns: AtomicU64,
-    stop_rx: watch::Receiver<bool>,
+    pub(super) stop_rx: watch::Receiver<bool>,
 }
 
 impl PoolRuntime {
@@ -106,7 +105,7 @@ impl PoolRuntime {
             .insert((seq, node_uuid.to_string()));
     }
 
-    fn untrack_seq(&self, seq: u64, node_uuid: &str) {
+    pub(super) fn untrack_seq(&self, seq: u64, node_uuid: &str) {
         self.active_seqs
             .lock()
             .unwrap()
@@ -154,8 +153,8 @@ pub(crate) async fn handle_pool_connection(
         }
     };
 
-    let req = if looks_like_http(first_byte) {
-        match read_http_request(&mut conn, &rt.username, &rt.password).await {
+    let (req, account_lease) = if looks_like_http(first_byte) {
+        match read_http_request(&inner, &rt.pool_id, &mut conn, &rt.username, &rt.password).await {
             Some(r) => r,
             None => {
                 finish_early(&rt, &user_traffic);
@@ -163,7 +162,8 @@ pub(crate) async fn handle_pool_connection(
             }
         }
     } else if first_byte == 0x05 {
-        match read_socks5_request(&mut conn, &rt.username, &rt.password).await {
+        match read_socks5_request(&inner, &rt.pool_id, &mut conn, &rt.username, &rt.password).await
+        {
             Some(r) => r,
             None => {
                 finish_early(&rt, &user_traffic);
@@ -178,16 +178,19 @@ pub(crate) async fn handle_pool_connection(
     let (host, port) = req.target();
     let is_udp_assoc = matches!(&req, ClientRequest::Socks5 { cmd: 0x03, .. });
 
-    // Refuse SOCKS5 UDP ASSOCIATE when pool enforces Reject rules or bandwidth caps so UDP
-    // cannot bypass pool rules or bandwidth limits (normal unconstrained pools still allow UDP).
-    if is_udp_assoc && (rt.router.has_reject_rules() || rt.throttle.is_some()) {
+    // Refuse SOCKS5 UDP ASSOCIATE when pool or tenant enforces Reject/CIDR rules or throttling/quotas.
+    let lease_restricts_udp = account_lease
+        .as_ref()
+        .is_some_and(|l| l.has_cidr_scope() || l.has_throttle_or_quota());
+    if is_udp_assoc && (rt.router.has_reject_rules() || rt.throttle.is_some() || lease_restricts_udp)
+    {
         rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
         send_client_denied(&mut conn, true).await;
         finish_early(&rt, &user_traffic);
         return;
     }
 
-    // Destination SSRF / ACL check BEFORE routing (applies to Node, Pool, AND Direct!).
+    // Destination SSRF / ACL + per-account CIDR scope check BEFORE routing!
     if !is_udp_assoc {
         if let Err(reason) = inner.proxy_acl.check_target(host, port) {
             rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
@@ -199,6 +202,22 @@ pub(crate) async fn handle_pool_connection(
             send_client_denied(&mut conn, req.is_socks()).await;
             finish_early(&rt, &user_traffic);
             return;
+        }
+        if let Some(ref lease) = account_lease {
+            if let Err(reason) = lease.check_target_scope(host, port, None).await {
+                rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
+                inner.audit_event(
+                    AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
+                        .with_subject(format!("{host}:{port}"))
+                        .with_detail(&format!(
+                            "proxy_account_scope:{}:{reason}",
+                            lease.username()
+                        )),
+                );
+                send_client_denied(&mut conn, req.is_socks()).await;
+                finish_early(&rt, &user_traffic);
+                return;
+            }
         }
     }
 
@@ -221,10 +240,28 @@ pub(crate) async fn handle_pool_connection(
         }
         RouteAction::Direct => {
             rt.direct_hits.fetch_add(1, Ordering::Relaxed);
-            handle_direct_route(&inner, &rt, conn, req, user_traffic).await;
+            handle_direct_route(&inner, &rt, conn, req, user_traffic, account_lease).await;
         }
         RouteAction::Node { node_uuid } => {
-            handle_node_route(&inner, &rt, conn, req, vec![node_uuid], peer_ip, user_traffic).await;
+            if let Some(ref lease) = account_lease {
+                if !lease.check_node_scope(&node_uuid, Some(&rt.pool_id)) {
+                    rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
+                    send_client_denied(&mut conn, req.is_socks()).await;
+                    finish_early(&rt, &user_traffic);
+                    return;
+                }
+            }
+            handle_node_route(
+                &inner,
+                &rt,
+                conn,
+                req,
+                vec![node_uuid],
+                peer_ip,
+                user_traffic,
+                account_lease,
+            )
+            .await;
         }
         RouteAction::Pool => {
             let candidates =
@@ -240,12 +277,22 @@ pub(crate) async fn handle_pool_connection(
                 finish_early(&rt, &user_traffic);
                 return;
             }
-            handle_node_route(&inner, &rt, conn, req, candidates, peer_ip, user_traffic).await;
+            handle_node_route(
+                &inner,
+                &rt,
+                conn,
+                req,
+                candidates,
+                peer_ip,
+                user_traffic,
+                account_lease,
+            )
+            .await;
         }
     }
 }
 
-fn finish_early(
+pub(super) fn finish_early(
     rt: &PoolRuntime,
     user_traffic: &Option<(Arc<ProxyAllowlistRegistry>, String)>,
 ) {
@@ -303,6 +350,7 @@ async fn handle_direct_route(
     mut conn: TcpStream,
     req: ClientRequest,
     user_traffic: Option<(Arc<ProxyAllowlistRegistry>, String)>,
+    account_lease: Option<ProxyAccountLease>,
 ) {
     let (host, port) = req.target();
     let deadline = tokio::time::Instant::now() + DIRECT_CONNECT_TIMEOUT;
@@ -349,6 +397,22 @@ async fn handle_direct_route(
                     AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
                         .with_subject(sa.to_string())
                         .with_detail(&format!("proxy_pool_direct_acl:{}:{reason}", rt.pool_id)),
+                );
+                send_client_denied(&mut conn, req.is_socks()).await;
+                finish_early(rt, &user_traffic);
+                return;
+            }
+        }
+        if let Some(ref lease) = account_lease {
+            if let Err(reason) = lease.check_target_scope(host, port, Some(sa.ip())).await {
+                rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
+                inner.audit_event(
+                    AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
+                        .with_subject(sa.to_string())
+                        .with_detail(&format!(
+                            "proxy_account_direct_scope:{}:{reason}",
+                            lease.username()
+                        )),
                 );
                 send_client_denied(&mut conn, req.is_socks()).await;
                 finish_early(rt, &user_traffic);
@@ -403,6 +467,13 @@ async fn handle_direct_route(
         if let Some(ref tb) = rt.throttle {
             tb.consume(initial_tx.len()).await;
         }
+        if let Some(ref lease) = account_lease {
+            lease.throttle_bytes(initial_tx.len()).await;
+            if !lease.consume_bytes(inner, initial_tx.len() as u64, 0) {
+                finish_early(rt, &user_traffic);
+                return;
+            }
+        }
         if upstream.write_all(&initial_tx).await.is_err() {
             finish_early(rt, &user_traffic);
             return;
@@ -413,72 +484,16 @@ async fn handle_direct_route(
         }
     }
 
-    bridge_direct_tcp(conn, upstream, rt, client_tx_closed, user_traffic).await;
-}
-
-async fn bridge_direct_tcp(
-    client: TcpStream,
-    upstream: TcpStream,
-    rt: &Arc<PoolRuntime>,
-    client_tx_closed: bool,
-    user_traffic: Option<(Arc<ProxyAllowlistRegistry>, String)>,
-) {
-    let _ = client.set_nodelay(true);
-    let _ = upstream.set_nodelay(true);
-    let (mut c_rd, mut c_wr) = tokio::io::split(client);
-    let (mut u_rd, mut u_wr) = tokio::io::split(upstream);
-    let chunk = if rt.throttle.is_some() {
-        THROTTLED_CHUNK_BYTES
-    } else {
-        UNTHROTTLED_CHUNK_BYTES
-    };
-    let mut c_buf = vec![0u8; chunk];
-    let mut u_buf = vec![0u8; chunk];
-    let mut stop_rx = rt.stop_rx.clone();
-
-    loop {
-        tokio::select! {
-            biased;
-            _ = wait_closed(&mut stop_rx) => break,
-            res = u_rd.read(&mut u_buf) => {
-                match res {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Some(ref tb) = rt.throttle {
-                            tb.consume(n).await;
-                        }
-                        if c_wr.write_all(&u_buf[..n]).await.is_err() {
-                            break;
-                        }
-                        rt.metrics.record_rx(n);
-                        if let Some((reg, owner)) = &user_traffic {
-                            reg.record_rx(owner, n);
-                        }
-                    }
-                }
-            }
-            res = c_rd.read(&mut c_buf), if !client_tx_closed => {
-                match res {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Some(ref tb) = rt.throttle {
-                            tb.consume(n).await;
-                        }
-                        if u_wr.write_all(&c_buf[..n]).await.is_err() {
-                            break;
-                        }
-                        rt.metrics.record_tx(n);
-                        if let Some((reg, owner)) = &user_traffic {
-                            reg.record_tx(owner, n);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let _ = c_wr.shutdown().await;
-    let _ = u_wr.shutdown().await;
-    finish_early(rt, &user_traffic);
+    bridge_direct_tcp(
+        inner,
+        conn,
+        upstream,
+        rt,
+        client_tx_closed,
+        user_traffic,
+        account_lease,
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -490,6 +505,7 @@ async fn handle_node_route(
     candidates: Vec<String>,
     peer_ip: Option<std::net::IpAddr>,
     user_traffic: Option<(Arc<ProxyAllowlistRegistry>, String)>,
+    account_lease: Option<ProxyAccountLease>,
 ) {
     let local_ip = local_ip_of(&conn);
     let (cmd, addr_bytes) = match &req {
@@ -499,7 +515,9 @@ async fn handle_node_route(
             Ok(b) => (0x01u8, b),
             Err(_) => {
                 let _ = conn
-                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
                     .await;
                 finish_early(rt, &user_traffic);
                 return;
@@ -567,6 +585,16 @@ async fn handle_node_route(
         return;
     };
 
+    if rt.strategy == PoolStrategy::Failover
+        && rt.members.first().is_some_and(|primary| primary != &node_uuid)
+    {
+        inner.audit_event(
+            AuditEvent::new(AuditAction::OperatorCommand, AuditOutcome::Success)
+                .with_subject(&rt.pool_id)
+                .with_detail(&format!("pool_failover:to={node_uuid}")),
+        );
+    }
+
     rt.record_member_hit(&node_uuid);
 
     let (pre_tx, client_tx_closed) = match req {
@@ -607,180 +635,7 @@ async fn handle_node_route(
         pre_tx,
         client_tx_closed,
         user_traffic,
+        account_lease,
     )
     .await;
-}
-
-async fn cleanup_failed_attempt(
-    inner: &ControllerInner,
-    rt: &PoolRuntime,
-    seq: u64,
-    node_uuid: &str,
-    route: &str,
-    tx: &undertow_transport::channel::FrameSender,
-) {
-    inner.socks_tcp_mux.remove(seq);
-    if inner.fin_tracker.bridge_exit_claim_fin(seq) {
-        if let Ok(hdr) = Header::new(
-            CONTROLLER_UUID,
-            node_uuid,
-            undertow_protocol::msg_type::SOCKS_TCP_FIN,
-            route.to_string(),
-        ) {
-            let _ = tx.send_message(hdr, &Message::SocksTcpFin { seq }).await;
-        }
-    }
-    rt.untrack_seq(seq, node_uuid);
-    inner.socks.unbind_seq_and_abort_udp(seq);
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn bridge_pool_node_tcp(
-    inner: &Arc<ControllerInner>,
-    rt: &Arc<PoolRuntime>,
-    stream: TcpStream,
-    mut rx: mpsc::Receiver<Bytes>,
-    mut close_rx: Option<watch::Receiver<bool>>,
-    seq: u64,
-    node_uuid: String,
-    route: String,
-    tx: undertow_transport::channel::FrameSender,
-    initial_rx: Bytes,
-    initial_tx: Bytes,
-    client_tx_closed: bool,
-    user_traffic: Option<(Arc<ProxyAllowlistRegistry>, String)>,
-) {
-    let _ = stream.set_nodelay(true);
-    let (mut rd, mut wr) = tokio::io::split(stream);
-    let chunk = if rt.throttle.is_some() {
-        THROTTLED_CHUNK_BYTES
-    } else {
-        UNTHROTTLED_CHUNK_BYTES
-    };
-    let mut buf = vec![0u8; chunk];
-    let mut stop_rx = rt.stop_rx.clone();
-    let mut pre_failed = false;
-
-    if !initial_rx.is_empty() {
-        if let Some(ref tb) = rt.throttle {
-            tb.consume(initial_rx.len()).await;
-        }
-        if wr.write_all(&initial_rx).await.is_err() {
-            pre_failed = true;
-        } else {
-            rt.metrics.record_rx(initial_rx.len());
-            if let Some((reg, owner)) = &user_traffic {
-                reg.record_rx(owner, initial_rx.len());
-            }
-        }
-    }
-
-    if !pre_failed && !initial_tx.is_empty() {
-        if let Some(ref tb) = rt.throttle {
-            tb.consume(initial_tx.len()).await;
-        }
-        match Header::new(
-            CONTROLLER_UUID,
-            &node_uuid,
-            undertow_protocol::msg_type::SOCKS_TCP_DATA,
-            route.clone(),
-        ) {
-            Ok(hdr) => {
-                if tx
-                    .send_message(
-                        hdr,
-                        &Message::SocksTcpData {
-                            seq,
-                            data: initial_tx.clone(),
-                        },
-                    )
-                    .await
-                    .is_err()
-                {
-                    pre_failed = true;
-                } else {
-                    inner.fin_tracker.mark_remote_started(seq);
-                    rt.metrics.record_tx(initial_tx.len());
-                    if let Some((reg, owner)) = &user_traffic {
-                        reg.record_tx(owner, initial_tx.len());
-                    }
-                }
-            }
-            Err(_) => pre_failed = true,
-        }
-    }
-
-    if !pre_failed {
-        loop {
-            tokio::select! {
-                biased;
-                _ = wait_closed(&mut stop_rx) => break,
-                _ = async {
-                    if let Some(w) = close_rx.as_mut() {
-                        wait_closed(w).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => break,
-                maybe = rx.recv() => {
-                    match maybe {
-                        Some(data) => {
-                            if let Some(ref tb) = rt.throttle {
-                                tb.consume(data.len()).await;
-                            }
-                            if wr.write_all(&data).await.is_err() {
-                                break;
-                            }
-                            rt.metrics.record_rx(data.len());
-                            if let Some((reg, owner)) = &user_traffic {
-                                reg.record_rx(owner, data.len());
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                res = rd.read(&mut buf), if !client_tx_closed => {
-                    match res {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if let Some(ref tb) = rt.throttle {
-                                tb.consume(n).await;
-                            }
-                            let hdr = match Header::new(
-                                CONTROLLER_UUID,
-                                &node_uuid,
-                                undertow_protocol::msg_type::SOCKS_TCP_DATA,
-                                route.clone(),
-                            ) {
-                                Ok(h) => h,
-                                Err(_) => break,
-                            };
-                            if tx
-                                .send_message(
-                                    hdr,
-                                    &Message::SocksTcpData {
-                                        seq,
-                                        data: Bytes::copy_from_slice(&buf[..n]),
-                                    },
-                                )
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                            inner.fin_tracker.mark_remote_started(seq);
-                            rt.metrics.record_tx(n);
-                            if let Some((reg, owner)) = &user_traffic {
-                                reg.record_tx(owner, n);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let _ = wr.shutdown().await;
-    cleanup_failed_attempt(inner, rt, seq, &node_uuid, &route, &tx).await;
-    finish_early(rt, &user_traffic);
 }

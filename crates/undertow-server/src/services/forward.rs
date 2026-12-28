@@ -246,6 +246,7 @@ pub(crate) async fn start_forward(
                                 initial_tx_to_node: bytes::Bytes::new(),
                                 client_tx_closed: false,
                                 user_traffic: user_traffic.clone(),
+                                account_lease: None,
                             },
                         )
                         .await;

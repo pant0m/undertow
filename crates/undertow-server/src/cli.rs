@@ -256,6 +256,30 @@ pub struct CliArgs {
     #[arg(long = "control-addr")]
     pub control_addr: Option<String>,
 
+    /// High-availability controller role: standalone (default), primary, or standby
+    #[arg(long = "ha-role", default_value = "standalone")]
+    pub ha_role: String,
+
+    /// Primary controller base URL (https://... or loopback http://...) pulled by Standby
+    #[arg(long = "ha-primary-url")]
+    pub ha_primary_url: Option<String>,
+
+    /// `0600` admin bearer token file used by Standby to authenticate HA sync requests
+    #[arg(long = "ha-sync-token-file")]
+    pub ha_sync_token_file: Option<PathBuf>,
+
+    /// Standby HA synchronization interval in seconds (1..=300, default 10)
+    #[arg(long = "ha-sync-interval", default_value_t = 10)]
+    pub ha_sync_interval: u64,
+
+    /// Optional 64-hex SHA-256 TLS certificate fingerprint pin for Standby -> Primary HTTPS sync
+    #[arg(long = "ha-tls-pin-sha256")]
+    pub ha_tls_pin_sha256: Option<String>,
+
+    /// Auto-promote Standby to Primary after N consecutive sync failures (0 = manual only)
+    #[arg(long = "ha-auto-promote", default_value_t = 0)]
+    pub ha_auto_promote: u32,
+
     #[command(subcommand)]
     pub command: Option<ServerSubcommand>,
 }

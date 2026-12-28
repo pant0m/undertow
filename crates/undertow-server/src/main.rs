@@ -224,6 +224,7 @@ async fn main() -> Result<()> {
     }
 
     undertow_server::fleet_cli::apply_server_fleet_config(&mut config, &args);
+    undertow_server::app::p2_api::apply_server_ha_config(&mut config, &args)?;
     let profile = match args.profile.as_deref() {
         Some(spec) => Some(
             undertow_transport::profile::WireProfile::resolve(spec)

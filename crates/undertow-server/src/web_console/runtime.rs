@@ -22,8 +22,9 @@ use crate::web_console::error::ApiError;
 use crate::web_console::origin::apply_security_headers;
 use crate::web_console::state::SharedWebState;
 use crate::web_console::{
-    api_allowlist, api_cascade, api_files, api_fleet, api_listeners, api_memo, api_pools,
-    api_read, api_revocations, api_terminal, api_tun, api_tunnels, assets, auth, events, legacy,
+    api_accounts, api_allowlist, api_cascade, api_files, api_fleet, api_ha, api_listeners,
+    api_memo, api_pools, api_read, api_revocations, api_telemetry, api_terminal, api_tun,
+    api_tunnels, assets, auth, events, legacy,
 };
 
 pub fn build_router(state: SharedWebState) -> Router {
@@ -42,6 +43,23 @@ pub fn build_router(state: SharedWebState) -> Router {
         .route("/api/logout", post(auth::post_logout))
         .route("/api/v1/session", get(auth::get_session))
         // V4 Read projection endpoints
+        .route("/metrics", get(api_telemetry::get_prometheus_metrics))
+        .route(
+            "/api/v1/telemetry/series",
+            get(api_telemetry::get_telemetry_series),
+        )
+        .route(
+            "/api/v1/webhooks",
+            get(api_telemetry::get_webhooks).post(api_telemetry::post_create_webhook),
+        )
+        .route(
+            "/api/v1/webhooks/{id}",
+            patch(api_telemetry::patch_webhook).delete(api_telemetry::delete_webhook),
+        )
+        .route(
+            "/api/v1/webhooks/{id}/test",
+            post(api_telemetry::post_test_webhook),
+        )
         .route("/api/v1/snapshot", get(api_read::get_snapshot))
         .route("/api/v1/nodes", get(api_read::get_nodes))
         .route("/api/v1/nodes/{id}", get(api_read::get_node_detail))
@@ -122,6 +140,16 @@ pub fn build_router(state: SharedWebState) -> Router {
             "/api/v1/fleet/snapshot/export",
             post(api_fleet::post_export_snapshot),
         )
+        // P2 High-Availability (HA) Primary/Standby Sync & Promotion
+        .route("/api/v1/ha/status", get(api_ha::get_ha_status))
+        .route("/api/v1/ha/bundle", get(api_ha::get_ha_bundle))
+        .route("/api/v1/ha/sync-now", post(api_ha::post_ha_sync_now))
+        .route(
+            "/api/v1/ha/apply-bundle",
+            post(api_ha::post_ha_apply_bundle)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/api/v1/ha/promote", post(api_ha::post_ha_promote))
         // V4.5 Dynamic Multi-Protocol Server Listeners, Active Dials & Proxy Destination ACL
         .route(
             "/api/v1/listeners",
@@ -145,6 +173,23 @@ pub fn build_router(state: SharedWebState) -> Router {
         .route(
             "/api/v1/proxy-pools/{id}",
             delete(api_pools::delete_stop_proxy_pool),
+        )
+        // P2 Multi-Tenant Proxy Accounts & Quotas
+        .route(
+            "/api/v1/proxy-accounts",
+            get(api_accounts::get_proxy_accounts).post(api_accounts::post_create_proxy_account),
+        )
+        .route(
+            "/api/v1/proxy-accounts/policy",
+            put(api_accounts::put_proxy_accounts_policy),
+        )
+        .route(
+            "/api/v1/proxy-accounts/{id}",
+            patch(api_accounts::patch_proxy_account).delete(api_accounts::delete_proxy_account),
+        )
+        .route(
+            "/api/v1/proxy-accounts/{id}/reset-usage",
+            post(api_accounts::post_reset_proxy_account_usage),
         )
         // P1 L3 TUN Virtual NIC & CIDR Transparent Routing
         .route(

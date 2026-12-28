@@ -223,6 +223,58 @@ impl ServerListenerRegistry {
         self.state.lock().unwrap().load_error.clone()
     }
 
+    pub(crate) fn export_ha_json(&self) -> Result<String> {
+        let g = self.state.lock().unwrap();
+        let mut listeners: Vec<StoredListener> = g
+            .listeners
+            .values()
+            .filter(|m| !m.is_primary && m.stored.auto_restore)
+            .map(|m| m.stored.clone())
+            .collect();
+        listeners.extend(g.pending_listeners.iter().cloned());
+        let mut active_dials: Vec<StoredActiveDial> = g
+            .dials
+            .values()
+            .filter(|d| d.stored.auto_restore)
+            .map(|d| d.stored.clone())
+            .collect();
+        active_dials.extend(g.pending_dials.iter().cloned());
+        Ok(serde_json::to_string(&ListenersStateFile {
+            version: LISTENERS_STATE_VERSION,
+            listeners,
+            active_dials,
+        })?)
+    }
+
+    /// Stages HA-synced dynamic listeners & dials on Standby until promotion.
+    pub(crate) fn stage_ha_json(&self, raw: &str) -> Result<usize> {
+        let doc: ListenersStateFile = serde_json::from_str(raw)?;
+        if doc.version != LISTENERS_STATE_VERSION {
+            anyhow::bail!("unsupported listeners HA payload version {}", doc.version);
+        }
+        let mut g = self.state.lock().unwrap();
+        let listeners: Vec<StoredListener> = doc
+            .listeners
+            .into_iter()
+            .filter(|l| l.auto_restore)
+            .take(MAX_MANAGED_LISTENERS)
+            .collect();
+        let dials: Vec<StoredActiveDial> = doc
+            .active_dials
+            .into_iter()
+            .filter(|d| d.auto_restore)
+            .take(MAX_MANAGED_DIALS)
+            .collect();
+        let count = listeners.len() + dials.len();
+        g.pending_listeners = listeners;
+        g.pending_dials = dials;
+        g.failed_listeners.clear();
+        g.failed_dials.clear();
+        g.load_error = None;
+        self.persist_locked(&g)?;
+        Ok(count)
+    }
+
     pub fn list_listeners(&self) -> Vec<ServerListenerView> {
         let g = self.state.lock().unwrap();
         let mut out: Vec<ServerListenerView> = g
@@ -584,7 +636,24 @@ pub(crate) fn spawn_restore_persisted(inner: Arc<ControllerInner>) {
                 tls_enable: l.tls_enable, ws_path: l.ws_path.clone(), domain: l.domain.clone(),
                 wire_profile: l.wire_profile.clone(), auto_restore: l.auto_restore,
             };
-            match add_listener_inner(&inner, spec, false).await {
+            let mut res = Err(anyhow::anyhow!("not attempted"));
+            for attempt in 0..10 {
+                res = add_listener_inner(&inner, spec.clone(), false).await;
+                let retryable = match &res {
+                    Err(e) => {
+                        let s = format!("{e:#}");
+                        (s.contains("Address already in use") || s.contains("AddrInUse"))
+                            && attempt < 9
+                            && !inner.is_shutdown()
+                    }
+                    Ok(_) => false,
+                };
+                if !retryable {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            match res {
                 Ok(v) => info!(id = %v.id, addr = %v.local_addr, proto = %v.protocol, "restored dynamic server listener"),
                 Err(e) => {
                     warn!(addr = %l.bind_addr, error = %e, "failed to restore persisted listener; keeping record");

@@ -13,7 +13,9 @@ use undertow_core::{wait_closed, StreamMux, TunnelMetrics};
 use undertow_protocol::{Header, Message, CONTROLLER_UUID};
 use undertow_transport::channel::FrameSender;
 
+use crate::app::ControllerInner;
 use crate::services::allowlist::ProxyAllowlistRegistry;
+use crate::services::proxy_accounts::ProxyAccountLease;
 
 #[derive(Default)]
 struct FinState {
@@ -138,6 +140,7 @@ pub struct BridgeParams {
     pub initial_tx_to_node: Bytes,
     pub client_tx_closed: bool,
     pub user_traffic: Option<(Arc<ProxyAllowlistRegistry>, String)>,
+    pub account_lease: Option<(Arc<ControllerInner>, ProxyAccountLease)>,
 }
 
 pub async fn bridge_local_tcp(
@@ -159,6 +162,7 @@ pub async fn bridge_local_tcp(
         initial_tx_to_node,
         client_tx_closed,
         user_traffic,
+        account_lease,
     } = params;
     let _ = stream.set_nodelay(true);
     let (mut rd, mut wr) = tokio::io::split(stream);
@@ -166,9 +170,15 @@ pub async fn bridge_local_tcp(
     let mut pre_failed = false;
 
     if !initial_rx_to_client.is_empty() {
-        if wr.write_all(&initial_rx_to_client).await.is_err() {
+        if let Some((ref inner, ref lease)) = account_lease {
+            lease.throttle_bytes(initial_rx_to_client.len()).await;
+            if !lease.consume_bytes(inner, 0, initial_rx_to_client.len() as u64) {
+                pre_failed = true;
+            }
+        }
+        if !pre_failed && wr.write_all(&initial_rx_to_client).await.is_err() {
             pre_failed = true;
-        } else {
+        } else if !pre_failed {
             metrics.record_rx(initial_rx_to_client.len());
             if let Some((reg, owner)) = &user_traffic {
                 reg.record_rx(owner, initial_rx_to_client.len());
@@ -177,28 +187,36 @@ pub async fn bridge_local_tcp(
     }
 
     if !pre_failed && !initial_tx_to_node.is_empty() {
-        metrics.record_tx(initial_tx_to_node.len());
-        if let Some((reg, owner)) = &user_traffic {
-            reg.record_tx(owner, initial_tx_to_node.len());
-        }
-        match Header::new(
-            CONTROLLER_UUID,
-            &node_uuid,
-            kind.data_type(),
-            route.clone(),
-        ) {
-            Ok(hdr) => {
-                if tx
-                    .send_message(hdr, &kind.data_msg(seq, initial_tx_to_node))
-                    .await
-                    .is_err()
-                {
-                    pre_failed = true;
-                } else {
-                    fin_tracker.mark_remote_started(seq);
-                }
+        if let Some((ref inner, ref lease)) = account_lease {
+            lease.throttle_bytes(initial_tx_to_node.len()).await;
+            if !lease.consume_bytes(inner, initial_tx_to_node.len() as u64, 0) {
+                pre_failed = true;
             }
-            Err(_) => pre_failed = true,
+        }
+        if !pre_failed {
+            metrics.record_tx(initial_tx_to_node.len());
+            if let Some((reg, owner)) = &user_traffic {
+                reg.record_tx(owner, initial_tx_to_node.len());
+            }
+            match Header::new(
+                CONTROLLER_UUID,
+                &node_uuid,
+                kind.data_type(),
+                route.clone(),
+            ) {
+                Ok(hdr) => {
+                    if tx
+                        .send_message(hdr, &kind.data_msg(seq, initial_tx_to_node))
+                        .await
+                        .is_err()
+                    {
+                        pre_failed = true;
+                    } else {
+                        fin_tracker.mark_remote_started(seq);
+                    }
+                }
+                Err(_) => pre_failed = true,
+            }
         }
     }
 
@@ -216,6 +234,12 @@ pub async fn bridge_local_tcp(
                 maybe = rx.recv() => {
                     match maybe {
                         Some(data) => {
+                            if let Some((ref inner, ref lease)) = account_lease {
+                                lease.throttle_bytes(data.len()).await;
+                                if !lease.consume_bytes(inner, 0, data.len() as u64) {
+                                    break;
+                                }
+                            }
                             if wr.write_all(&data).await.is_err() {
                                 break;
                             }
@@ -231,6 +255,12 @@ pub async fn bridge_local_tcp(
                     match res {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
+                            if let Some((ref inner, ref lease)) = account_lease {
+                                lease.throttle_bytes(n).await;
+                                if !lease.consume_bytes(inner, n as u64, 0) {
+                                    break;
+                                }
+                            }
                             metrics.record_tx(n);
                             if let Some((reg, owner)) = &user_traffic {
                                 reg.record_tx(owner, n);

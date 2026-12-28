@@ -15,6 +15,7 @@ tun = ["dep:smoltcp", "dep:tun-rs"]
 [dependencies]
 anyhow.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "query", "json", "multipart", "ws"] }
+base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true

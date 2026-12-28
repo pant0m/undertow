@@ -11,6 +11,7 @@ use crate::audit::AuditHealth;
 use crate::operators::OperatorRole;
 use crate::services::desired_cascades::DesiredCascadeView;
 use crate::services::desired_tunnels::DesiredTunnelView;
+use crate::services::ha_sync::HaStatusView;
 use crate::services::listeners::{ActiveDialView, ServerListenerView};
 use crate::services::proxy_acl::ProxyAclView;
 use crate::services::proxy_pool::ProxyPoolView;
@@ -167,6 +168,10 @@ pub struct SnapshotView {
     pub proxy_pools_load_error: Option<String>,
     pub proxy_pools: Vec<ProxyPoolView>,
     pub tun_interfaces: Vec<TunInterfaceView>,
+    pub proxy_accounts_count: usize,
+    pub proxy_accounts_require_auth: bool,
+    pub webhooks_count: usize,
+    pub ha_status: HaStatusView,
     pub proxy_acl: ProxyAclView,
     pub fleet: FleetSummary,
     pub audit_health: AuditHealth,

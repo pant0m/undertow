@@ -153,6 +153,24 @@ impl BackwardRegistry {
         }
         out
     }
+
+    pub fn totals(&self) -> (usize, u64, u64, u64) {
+        let g = self.services.lock().unwrap();
+        let mut count = 0usize;
+        let mut conns = 0u64;
+        let mut tx = 0u64;
+        let mut rx = 0u64;
+        for vec in g.values() {
+            for e in vec {
+                let s = e.metrics.snapshot();
+                count += 1;
+                conns = conns.saturating_add(s.active_conns as u64);
+                tx = tx.saturating_add(s.tx_bytes);
+                rx = rx.saturating_add(s.rx_bytes);
+            }
+        }
+        (count, conns, tx, rx)
+    }
 }
 
 /// `lport` is the local target on the controller machine, `rport` is the port opened on the node.
@@ -310,6 +328,7 @@ pub(crate) fn handle_backward_start(
                         initial_tx_to_node: bytes::Bytes::new(),
                         client_tx_closed: false,
                         user_traffic: None,
+                        account_lease: None,
                     },
                 )
                 .await;

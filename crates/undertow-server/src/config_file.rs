@@ -84,6 +84,17 @@ pub struct FleetSection {
     pub rotation_files: Option<Vec<PathBuf>>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HaSection {
+    pub role: Option<String>,
+    pub primary_url: Option<String>,
+    pub sync_token_file: Option<PathBuf>,
+    pub sync_interval_secs: Option<u64>,
+    pub tls_pin_sha256: Option<String>,
+    pub auto_promote_after_failures: Option<u32>,
+}
+
 /// Declarative TOML configuration (`version = 1`). Plaintext secrets are intentionally not
 /// accepted — only references to `0600`-protected secret/admin-token files.
 #[derive(Debug, Clone, Deserialize)]
@@ -95,6 +106,7 @@ pub struct ServerFileConfig {
     pub network: Option<NetworkSection>,
     pub audit: Option<AuditSection>,
     pub fleet: Option<FleetSection>,
+    pub ha: Option<HaSection>,
     pub profile: Option<undertow_transport::profile::WireProfile>,
     pub transfer: Option<TransferSection>,
 }
@@ -184,6 +196,9 @@ impl ServerFileConfig {
                     }
                 }
             }
+        }
+        if let Some(ha) = self.ha.as_mut() {
+            resolve_rel(base, &mut ha.sync_token_file);
         }
     }
 
@@ -432,6 +447,38 @@ impl ServerFileConfig {
             if let Some(rfs) = &fl.rotation_files {
                 if !has("rotation-file") {
                     args.rotation_file = rfs.clone();
+                }
+            }
+        }
+        if let Some(ha) = &self.ha {
+            if let Some(r) = &ha.role {
+                if !has("ha-role") {
+                    args.ha_role = r.clone();
+                }
+            }
+            if let Some(u) = &ha.primary_url {
+                if !has("ha-primary-url") {
+                    args.ha_primary_url = Some(u.clone());
+                }
+            }
+            if let Some(p) = &ha.sync_token_file {
+                if !has("ha-sync-token-file") {
+                    args.ha_sync_token_file = Some(p.clone());
+                }
+            }
+            if let Some(i) = ha.sync_interval_secs {
+                if !has("ha-sync-interval") {
+                    args.ha_sync_interval = i;
+                }
+            }
+            if let Some(pin) = &ha.tls_pin_sha256 {
+                if !has("ha-tls-pin-sha256") {
+                    args.ha_tls_pin_sha256 = Some(pin.clone());
+                }
+            }
+            if let Some(n) = ha.auto_promote_after_failures {
+                if !has("ha-auto-promote") {
+                    args.ha_auto_promote = n;
                 }
             }
         }

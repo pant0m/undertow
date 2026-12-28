@@ -8,6 +8,8 @@
 //! - Public DTOs (`DesiredTunnelView`) never expose passwords or ciphertext.
 //! - Revoked nodes are purged and never auto-restored.
 
+mod ha;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

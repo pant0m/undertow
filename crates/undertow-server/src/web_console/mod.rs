@@ -8,15 +8,18 @@
 //! - Static tokens are NEVER placed in cookies; login issues ephemeral 256-bit random SIDs + CSRF tokens.
 //! - Strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'`), zero inline scripts/styles.
 
+mod api_accounts;
 mod api_allowlist;
 mod api_cascade;
 mod api_files;
 mod api_fleet;
+mod api_ha;
 mod api_listeners;
 mod api_memo;
 mod api_pools;
 mod api_read;
 mod api_revocations;
+mod api_telemetry;
 mod api_terminal;
 mod api_tun;
 mod api_tunnels;

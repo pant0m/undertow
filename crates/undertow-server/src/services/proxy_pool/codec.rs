@@ -7,12 +7,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use undertow_protocol::socks5::{self, SocksAddr};
-use undertow_transport::constant_time_eq;
 
+use crate::app::ControllerInner;
 use crate::services::http_proxy::{
     find_double_crlf, parse_host_port_strict, parse_http_proxy_url, socks_addr_host_port,
-    verify_basic_proxy_auth,
 };
+use crate::services::proxy_accounts::{extract_basic_creds, ProxyAccountLease, ProxyAuthOutcome};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -51,10 +51,12 @@ impl ClientRequest {
 }
 
 pub(super) async fn read_socks5_request(
+    inner: &ControllerInner,
+    pool_id: &str,
     conn: &mut TcpStream,
     username: &str,
     password: &str,
-) -> Option<ClientRequest> {
+) -> Option<(ClientRequest, Option<ProxyAccountLease>)> {
     let mut h2 = [0u8; 2];
     timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut h2)).await.ok()?.ok()?;
     if h2[0] != 0x05 || h2[1] == 0 || h2[1] > 64 {
@@ -64,9 +66,13 @@ pub(super) async fn read_socks5_request(
     let mut methods = vec![0u8; h2[1] as usize];
     timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut methods)).await.ok()?.ok()?;
 
-    let has_creds = !username.is_empty() || !password.is_empty();
-    let chosen = if has_creds {
+    let has_static = !username.is_empty() || !password.is_empty();
+    let require_acct = inner.proxy_accounts.require_auth();
+    let has_accts = inner.proxy_accounts.has_active_accounts();
+    let chosen = if has_static || require_acct {
         if methods.contains(&0x02) { 0x02 } else { 0xFF }
+    } else if has_accts && methods.contains(&0x02) {
+        0x02
     } else if methods.contains(&0x00) {
         0x00
     } else {
@@ -77,6 +83,7 @@ pub(super) async fn read_socks5_request(
         return None;
     }
 
+    let mut account_lease = None;
     if chosen == 0x02 {
         let mut ah = [0u8; 2];
         timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut ah)).await.ok()?.ok()?;
@@ -90,11 +97,30 @@ pub(super) async fn read_socks5_request(
         timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut pl)).await.ok()?.ok()?;
         let mut p = vec![0u8; pl[0] as usize];
         timeout(HANDSHAKE_TIMEOUT, conn.read_exact(&mut p)).await.ok()?.ok()?;
-        if !(constant_time_eq(&u, username.as_bytes())
-            && constant_time_eq(&p, password.as_bytes()))
+        let u_str = std::str::from_utf8(&u).ok();
+        let p_str = std::str::from_utf8(&p).ok();
+        let provided = match (u_str, p_str) {
+            (Some(us), Some(ps)) => Some((us, ps)),
+            _ => None,
+        };
+        match inner
+            .proxy_accounts
+            .authenticate_connection(
+                inner,
+                username,
+                password,
+                provided,
+                None,
+                Some(pool_id),
+            )
+            .await
         {
-            let _ = conn.write_all(&[0x01, 0x01]).await;
-            return None;
+            ProxyAuthOutcome::StaticOrAnonymous => {}
+            ProxyAuthOutcome::Tenant(lease) => account_lease = Some(lease),
+            ProxyAuthOutcome::AuthRequired | ProxyAuthOutcome::Denied(_) => {
+                let _ = conn.write_all(&[0x01, 0x01]).await;
+                return None;
+            }
         }
         conn.write_all(&[0x01, 0x00]).await.ok()?;
     }
@@ -140,19 +166,24 @@ pub(super) async fn read_socks5_request(
 
     let (target, _) = SocksAddr::decode_from(&raw_addr).ok()?;
     let (host, port) = socks_addr_host_port(&target);
-    Some(ClientRequest::Socks5 {
-        cmd,
-        host,
-        port,
-        raw_addr,
-    })
+    Some((
+        ClientRequest::Socks5 {
+            cmd,
+            host,
+            port,
+            raw_addr,
+        },
+        account_lease,
+    ))
 }
 
 pub(super) async fn read_http_request(
+    inner: &ControllerInner,
+    pool_id: &str,
     conn: &mut TcpStream,
     username: &str,
     password: &str,
-) -> Option<ClientRequest> {
+) -> Option<(ClientRequest, Option<ProxyAccountLease>)> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let header_end = loop {
@@ -192,7 +223,6 @@ pub(super) async fn read_http_request(
         return None;
     }
 
-    let has_creds = !username.is_empty() || !password.is_empty();
     let mut proxy_auth_header: Option<&str> = None;
     let mut has_plain_body = false;
     let mut kept_headers: Vec<&str> = Vec::new();
@@ -223,24 +253,54 @@ pub(super) async fn read_http_request(
         kept_headers.push(line);
     }
 
-    if has_creds && !verify_basic_proxy_auth(proxy_auth_header, username, password) {
-        let _ = conn
-            .write_all(
-                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                  Proxy-Authenticate: Basic realm=\"Undertow\"\r\n\
-                  Content-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-        return None;
-    }
+    let parsed_creds = extract_basic_creds(proxy_auth_header);
+    let provided = parsed_creds
+        .as_ref()
+        .map(|(u, p)| (u.as_str(), p.as_str()));
+    let account_lease = match inner
+        .proxy_accounts
+        .authenticate_connection(
+            inner,
+            username,
+            password,
+            provided,
+            None,
+            Some(pool_id),
+        )
+        .await
+    {
+        ProxyAuthOutcome::StaticOrAnonymous => None,
+        ProxyAuthOutcome::Tenant(lease) => Some(lease),
+        ProxyAuthOutcome::AuthRequired => {
+            let _ = conn
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"Undertow\"\r\n\
+                      Content-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return None;
+        }
+        ProxyAuthOutcome::Denied(reason) => {
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reason}",
+                reason.len()
+            );
+            let _ = conn.write_all(resp.as_bytes()).await;
+            return None;
+        }
+    };
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_host_port_strict(target_raw, 443)?;
-        Some(ClientRequest::HttpConnect {
-            host,
-            port,
-            trailing,
-        })
+        Some((
+            ClientRequest::HttpConnect {
+                host,
+                port,
+                trailing,
+            },
+            account_lease,
+        ))
     } else {
         if has_plain_body || !trailing.is_empty() {
             let _ = conn
@@ -268,10 +328,13 @@ pub(super) async fn read_http_request(
             }
         }
         rebuilt.push_str("Connection: close\r\n\r\n");
-        Some(ClientRequest::HttpPlain {
-            host,
-            port,
-            rewritten_req: Bytes::from(rebuilt.into_bytes()),
-        })
+        Some((
+            ClientRequest::HttpPlain {
+                host,
+                port,
+                rewritten_req: Bytes::from(rebuilt.into_bytes()),
+            },
+            account_lease,
+        ))
     }
 }

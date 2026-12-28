@@ -15,10 +15,10 @@ pub use compress::{
 };
 pub use identity::{
     constant_time_eq, derive_psk, fill_random, hkdf_sha256, hmac_sha256, parse_ed25519_pubkey_hex,
-    random_bytes_32, random_hex_id_10, read_private_secret, validate_private_file,
-    verify_ed25519_signature, verify_hmac_sha256, write_private_file, EphemeralX25519,
-    IdentityKeyPair, Sha256Hasher, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, HMAC_TAG_LEN,
-    X25519_PUBLIC_KEY_LEN,
+    pbkdf2_hmac_sha256, random_bytes_32, random_hex_id_10, read_private_secret,
+    validate_private_file, verify_ed25519_signature, verify_hmac_sha256, verify_pbkdf2_hmac_sha256,
+    write_private_file, EphemeralX25519, IdentityKeyPair, Sha256Hasher, ED25519_PUBLIC_KEY_LEN,
+    ED25519_SIGNATURE_LEN, HMAC_TAG_LEN, X25519_PUBLIC_KEY_LEN,
 };
 
 #[derive(Debug, Error)]

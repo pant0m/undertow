@@ -312,6 +312,8 @@ impl ControllerInner {
             },
             None => (None, "disabled"),
         };
+        self.telemetry.record_audit(&event);
+        self.webhooks.dispatch_audit_event(&event);
         let ref_id = self.audit_hub.push(event, write_err);
         (ref_id, state)
     }

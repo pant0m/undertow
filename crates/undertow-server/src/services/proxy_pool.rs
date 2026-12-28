@@ -1,6 +1,7 @@
 //! Multi-node SOCKS5/HTTP proxy pool with smart domain/CIDR routing, failover/RTT load-balancing,
 //! concurrency & bandwidth limits, and AEAD-encrypted `0600` persistence.
 
+mod bridge;
 mod codec;
 mod handler;
 pub mod router;
@@ -326,6 +327,43 @@ impl ProxyPoolRegistry {
 
     pub fn load_error(&self) -> Option<String> {
         self.state.lock().unwrap().load_error.clone()
+    }
+
+    pub(crate) fn export_ha_json(&self) -> Result<String> {
+        let st = self.state.lock().unwrap();
+        let mut pools: Vec<StoredPool> = st
+            .pools
+            .values()
+            .filter(|m| m.stored.auto_restore)
+            .map(|m| m.stored.clone())
+            .collect();
+        pools.extend(st.pending_restore.iter().cloned());
+        pools.sort_by_key(|p| p.created_at_ms);
+        Ok(serde_json::to_string(&StoredPoolsFile {
+            version: POOLS_STATE_VERSION,
+            pools,
+        })?)
+    }
+
+    /// Stages HA-synced proxy pools on Standby without immediately binding conflicting ports.
+    pub(crate) fn stage_ha_json(&self, raw: &str) -> Result<usize> {
+        let doc: StoredPoolsFile = serde_json::from_str(raw)?;
+        if doc.version != POOLS_STATE_VERSION {
+            bail!("unsupported proxy pools HA payload version {}", doc.version);
+        }
+        let mut st = self.state.lock().unwrap();
+        let incoming: Vec<StoredPool> = doc
+            .pools
+            .into_iter()
+            .filter(|p| p.auto_restore)
+            .take(MAX_PROXY_POOLS)
+            .collect();
+        let count = incoming.len();
+        st.pending_restore = incoming;
+        st.failed_restore.clear();
+        st.load_error = None;
+        self.persist_locked(&st)?;
+        Ok(count)
     }
 
     fn persist_locked(&self, st: &RegistryState) -> Result<()> {
@@ -669,7 +707,7 @@ pub(crate) fn spawn_restore_persisted(inner: Arc<ControllerInner>) {
                     continue;
                 }
             };
-            let listener = match TcpListener::bind(&stored.listen_addr).await {
+            let listener = match bind_pool_with_retry(&inner, &stored.listen_addr).await {
                 Ok(l) => l,
                 Err(e) => {
                     warn!(pool = %stored.id, addr = %stored.listen_addr, error = %e, "failed to rebind persisted proxy pool");
@@ -685,4 +723,25 @@ pub(crate) fn spawn_restore_persisted(inner: Arc<ControllerInner>) {
         }
         inner.bump_epoch();
     });
+}
+
+async fn bind_pool_with_retry(inner: &ControllerInner, addr: &str) -> std::io::Result<TcpListener> {
+    let mut last_err = None;
+    for attempt in 0..10 {
+        match TcpListener::bind(addr).await {
+            Ok(l) => return Ok(l),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AddrInUse
+                    && attempt < 9
+                    && !inner.is_shutdown() =>
+            {
+                last_err = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrInUse, "address in use")
+    }))
 }

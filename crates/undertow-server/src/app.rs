@@ -21,16 +21,21 @@ use crate::services::desired_cascades::DesiredCascadeRegistry;
 use crate::services::desired_tunnels::DesiredTunnelRegistry;
 use crate::services::file::{self, ServerFileRegistry};
 use crate::services::forward::ForwardRegistry;
+use crate::services::ha_sync::{HaRole, HaSyncManager};
 use crate::services::listeners::ServerListenerRegistry;
 use crate::services::node_bins::BootstrapDownloadStore;
+use crate::services::proxy_accounts::ProxyAccountRegistry;
 use crate::services::proxy_acl::ProxyAclRegistry;
 use crate::services::proxy_pool::ProxyPoolRegistry;
 use crate::services::session::SessionRegistry;
 use crate::services::socks::SocksRegistry;
+use crate::services::telemetry::TelemetryRegistry;
 use crate::services::tun::TunRegistry;
+use crate::services::webhooks::WebhookRegistry;
 use crate::{heartbeat, link, services};
 
 pub mod fleet_api;
+pub mod p2_api;
 pub mod security;
 mod tunnel_api;
 
@@ -62,11 +67,15 @@ pub(crate) struct ControllerInner {
     pub(crate) desired_tunnels: DesiredTunnelRegistry,
     pub(crate) desired_cascades: DesiredCascadeRegistry,
     pub(crate) allowlist: Arc<ProxyAllowlistRegistry>,
+    pub(crate) proxy_accounts: Arc<ProxyAccountRegistry>,
     pub(crate) proxy_acl: ProxyAclRegistry,
     pub(crate) proxy_pools: ProxyPoolRegistry,
     pub(crate) tun: TunRegistry,
     pub(crate) listeners: ServerListenerRegistry,
     pub(crate) bootstrap_dl: Arc<BootstrapDownloadStore>,
+    pub(crate) telemetry: Arc<TelemetryRegistry>,
+    pub(crate) webhooks: Arc<WebhookRegistry>,
+    pub(crate) ha_sync: Arc<HaSyncManager>,
     pub(crate) rtt: heartbeat::RttTracker,
 
     pub(crate) socks_tcp_mux: Arc<StreamMux>,
@@ -326,6 +335,9 @@ pub struct Controller {
 impl Controller {
     pub async fn start(config: ControllerConfig) -> anyhow::Result<Self> {
         let mut config = config;
+        if config.ha.role == HaRole::Standby {
+            config.fleet_read_only = true;
+        }
         let security = NodeSecurityRegistry::new(config.identity_file.as_deref())?
             .with_revocation_file(config.revocation_file.clone())?;
         let want_fleet = config.fleet_enabled
@@ -436,6 +448,8 @@ impl Controller {
         let pools_state_path = sibling_state("pools_state.json");
         let listeners_state_path = sibling_state("listeners_state.json");
         let cascades_state_path = sibling_state("cascades_state.json");
+        let webhooks_state_path = sibling_state("webhooks_state.json");
+        let accounts_state_path = sibling_state("proxy_accounts.json");
         let desired_tunnels = DesiredTunnelRegistry::open(
             security.server_identity(),
             tunnels_state_path,
@@ -459,6 +473,13 @@ impl Controller {
             .map(std::path::Path::to_path_buf);
         let bootstrap_dl = Arc::new(BootstrapDownloadStore::new(state_dir));
         bootstrap_dl.start_expiry_reaper(std::time::Duration::from_secs(30));
+        let p2 = p2_api::P2Registries::open(
+            security.server_identity(),
+            webhooks_state_path,
+            accounts_state_path,
+            config.allow_private_webhooks_for_test,
+            config.ha.clone(),
+        );
         if let Some(addr) = bound_addr {
             listeners.register_primary(
                 addr,
@@ -496,11 +517,15 @@ impl Controller {
             desired_tunnels,
             desired_cascades,
             allowlist,
+            proxy_accounts: p2.proxy_accounts,
             proxy_acl,
             proxy_pools,
             tun: TunRegistry::default(),
             listeners,
             bootstrap_dl,
+            telemetry: p2.telemetry,
+            webhooks: p2.webhooks,
+            ha_sync: p2.ha_sync,
             rtt: heartbeat::RttTracker::default(),
             socks_tcp_mux: Arc::new(StreamMux::new()),
             forward_mux: Arc::new(StreamMux::new()),
@@ -513,8 +538,11 @@ impl Controller {
         });
         heartbeat::spawn_heartbeat_if_enabled(inner.clone());
         services::desired_tunnels::spawn_ttl_reaper(inner.clone());
-        services::listeners::spawn_restore_persisted(inner.clone());
-        services::proxy_pool::spawn_restore_persisted(inner.clone());
+        if inner.ha_sync.role() != HaRole::Standby {
+            services::listeners::spawn_restore_persisted(inner.clone());
+            services::proxy_pool::spawn_restore_persisted(inner.clone());
+        }
+        p2_api::spawn_p2_background_tasks(inner.clone());
 
         Ok(Self {
             inner,

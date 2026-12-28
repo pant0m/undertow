@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -68,7 +69,7 @@ pub struct FleetRegistry {
     inner: Mutex<FleetInner>,
     state_file: Option<PathBuf>,
     revocation: RevocationSource,
-    read_only: bool,
+    read_only: AtomicBool,
     enroll_enabled: bool,
 }
 
@@ -77,7 +78,7 @@ impl std::fmt::Debug for FleetRegistry {
         f.debug_struct("FleetRegistry")
             .field("root", &self.root.public_key_hex())
             .field("state_file", &self.state_file)
-            .field("read_only", &self.read_only)
+            .field("read_only", &self.read_only.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -197,7 +198,7 @@ impl FleetRegistry {
             inner: Mutex::new(inner),
             state_file,
             revocation,
-            read_only,
+            read_only: AtomicBool::new(read_only),
             enroll_enabled,
         };
         reg.persist_locked(&inner_snapshot(&reg.inner))?;
@@ -213,7 +214,11 @@ impl FleetRegistry {
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.read_only
+        self.read_only.load(Ordering::Relaxed)
+    }
+
+    pub fn set_read_only(&self, ro: bool) {
+        self.read_only.store(ro, Ordering::Relaxed);
     }
 
     pub fn revocation_source(&self) -> RevocationSource {
@@ -237,7 +242,7 @@ impl FleetRegistry {
     }
 
     fn ensure_writable(&self) -> Result<(), String> {
-        if self.read_only {
+        if self.read_only.load(Ordering::Relaxed) {
             return Err("fleet registry is in read-only cold-standby mode".into());
         }
         Ok(())
@@ -474,7 +479,7 @@ impl FleetRegistry {
             inner.revision,
             inner.nodes.len(),
             inner.used_enroll_serials.len(),
-            self.read_only,
+            self.read_only.load(Ordering::Relaxed),
             self.enroll_enabled,
             self.state_file.is_some(),
         )
