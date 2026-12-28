@@ -1,23 +1,24 @@
-//! Reliable full-duplex ICMP Echo tunnel transport (RFC 792 + Selective-Repeat ARQ).
+//! Reliable full-duplex ICMPv4 & ICMPv6 Echo tunnel transport (RFC 792 / RFC 4443 + SR-ARQ).
 //!
 //! Designed for extreme restricted intranets where all TCP/UDP egress ports are blocked and only
-//! `ping` (ICMP Echo Request/Reply) is permitted:
+//! `ping` (ICMPv4 / ICMPv6 Echo Request/Reply) is permitted:
 //! - Pure safe Rust (`#![forbid(unsafe_code)]`) using `socket2` -> `tokio::net::UdpSocket`.
 //! - Automatic kernel Echo-Reply reflection suppression (`UT4>` vs `UT4<` direction magics) so
-//!   ordinary `ping` keeps working and zero `sysctl` tweaks are required on any OS.
+//!   ordinary `ping`/`ping6` keep working and zero `sysctl` tweaks are required on any OS.
 //! - Stateful NAT / cloud firewall friendly: server replies reuse the client's recent `(icmp_id,
 //!   icmp_seq)` Echo Request tokens, and client sends adaptive keepalive/reply-replenishing polls.
-//! - 32-packet Selective-Repeat ARQ with 32-bit SACK bitmask, exponential RTO backoff, graceful
-//!   FIN flush (supports V3 online cert enrollment cleanly), and dead-peer timeout detection.
+//! - AIMD dynamic congestion window (4..=32) + RFC 6298 SRTT/RTTVAR adaptive RTO + 32-bit SACK
+//!   Fast Retransmit + graceful FIN flush + immediate session reclamation when a listener stops.
 
 mod arq;
+mod cc;
 #[cfg(test)]
 mod tests;
 pub mod wire;
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,9 +32,9 @@ use undertow_crypto::fill_random;
 pub use arq::IcmpStream;
 use arq::{spawn_session_driver, PacketSender, SessionDriverArgs, SessionRole};
 use wire::{
-    decode_icmp_packet, encode_icmp_packet, open_async_icmp_socket, parse_icmp_bind_ipv4,
-    resolve_icmp_target_ipv4, IcmpTunnelPacket, FLAG_ACK, FLAG_RST, FLAG_SYN,
-    ICMP_TYPE_ECHO_REPLY, ICMP_TYPE_ECHO_REQUEST, MAGIC_C2S, MAGIC_S2C, MAX_ICMP_PACKET_BUF,
+    decode_icmp_packet_for, echo_types_for_family, encode_icmp_packet_for,
+    open_async_icmp_socket_ip, parse_icmp_bind_ip, resolve_icmp_target_ip, IcmpTunnelPacket,
+    FLAG_ACK, FLAG_RST, FLAG_SYN, MAGIC_C2S, MAGIC_S2C, MAX_ICMP_PACKET_BUF,
 };
 
 use crate::{BoxStream, TransportError};
@@ -49,20 +50,20 @@ impl Drop for AbortOnDrop {
     }
 }
 
-type SessionTx = mpsc::Sender<(Ipv4Addr, IcmpTunnelPacket)>;
-type SessionTable = Arc<Mutex<HashMap<(Ipv4Addr, u64), SessionTx>>>;
+type SessionTx = mpsc::Sender<(IpAddr, IcmpTunnelPacket)>;
+type SessionTable = Arc<Mutex<HashMap<(IpAddr, u64), SessionTx>>>;
 
 struct OsIcmpSender(Arc<tokio::net::UdpSocket>);
 
 impl PacketSender for OsIcmpSender {
     fn send_packet(
         &self,
-        dst: Ipv4Addr,
+        dst: IpAddr,
         bytes: Vec<u8>,
     ) -> Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>> {
         let sock = self.0.clone();
         Box::pin(async move {
-            let sa = SocketAddr::V4(SocketAddrV4::new(dst, 0));
+            let sa = SocketAddr::new(dst, 0);
             sock.send_to(&bytes, sa).await.map(|_| ())
         })
     }
@@ -72,17 +73,20 @@ struct IcmpListenerInner {
     local_addr: SocketAddr,
     accept_rx: tokio::sync::Mutex<mpsc::Receiver<(IcmpStream, SocketAddr)>>,
     stop_tx: watch::Sender<bool>,
+    sessions: SessionTable,
     demux_abort: AbortHandle,
 }
 
 impl Drop for IcmpListenerInner {
     fn drop(&mut self) {
+        // Immediately notify every active child session to RST & exit, and clear session map.
         let _ = self.stop_tx.send(true);
         self.demux_abort.abort();
+        self.sessions.lock().unwrap().clear();
     }
 }
 
-/// Passive ICMPv4 Echo listener multiplexing arbitrary client sessions by `(peer_ip, conn_id)`.
+/// Passive dual-stack ICMPv4 / ICMPv6 Echo listener multiplexing sessions by `(peer_ip, conn_id)`.
 #[derive(Clone)]
 pub struct IcmpListener {
     inner: Arc<IcmpListenerInner>,
@@ -90,15 +94,18 @@ pub struct IcmpListener {
 
 impl IcmpListener {
     pub fn bind(spec: &str) -> Result<Self, TransportError> {
-        let bind_ip = parse_icmp_bind_ipv4(spec)?;
-        let sock = Arc::new(open_async_icmp_socket(bind_ip, false)?);
-        let local_addr = SocketAddr::V4(SocketAddrV4::new(bind_ip, 0));
+        let bind_ip = parse_icmp_bind_ip(spec)?;
+        let is_ipv6 = bind_ip.is_ipv6();
+        let (req_type, _) = echo_types_for_family(is_ipv6);
+        let sock = Arc::new(open_async_icmp_socket_ip(bind_ip, false)?);
+        let local_addr = SocketAddr::new(bind_ip, 0);
         let sender: Arc<dyn PacketSender> = Arc::new(OsIcmpSender(sock.clone()));
         let (accept_tx, accept_rx) = mpsc::channel::<(IcmpStream, SocketAddr)>(64);
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
         let sessions: SessionTable = Arc::new(Mutex::new(HashMap::new()));
         let sessions_for_loop = sessions.clone();
+        let stop_tx_for_sessions = stop_tx.clone();
 
         let handle = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_ICMP_PACKET_BUF];
@@ -122,11 +129,11 @@ impl IcmpListener {
                         continue;
                     }
                 };
-                let SocketAddr::V4(src_v4) = src_sa else {
+                let src_ip = src_sa.ip();
+                if src_ip.is_ipv6() != is_ipv6 {
                     continue;
-                };
-                let src_ip = *src_v4.ip();
-                let Some(pkt) = decode_icmp_packet(&buf[..n], ICMP_TYPE_ECHO_REQUEST, MAGIC_C2S)
+                }
+                let Some(pkt) = decode_icmp_packet_for(&buf[..n], req_type, MAGIC_C2S, is_ipv6)
                 else {
                     continue;
                 };
@@ -134,6 +141,7 @@ impl IcmpListener {
                     &sessions_for_loop,
                     &sender,
                     &accept_tx,
+                    Some(&stop_tx_for_sessions),
                     src_ip,
                     pkt,
                 )
@@ -146,6 +154,7 @@ impl IcmpListener {
                 local_addr,
                 accept_rx: tokio::sync::Mutex::new(accept_rx),
                 stop_tx,
+                sessions,
                 demux_abort: handle.abort_handle(),
             }),
         })
@@ -168,7 +177,8 @@ pub(crate) async fn dispatch_server_packet(
     sessions: &SessionTable,
     sender: &Arc<dyn PacketSender>,
     accept_tx: &mpsc::Sender<(IcmpStream, SocketAddr)>,
-    src_ip: Ipv4Addr,
+    listener_stop_tx: Option<&watch::Sender<bool>>,
+    src_ip: IpAddr,
     pkt: IcmpTunnelPacket,
 ) {
     let key = (src_ip, pkt.conn_id);
@@ -182,8 +192,11 @@ pub(crate) async fn dispatch_server_packet(
         return;
     }
 
+    let is_ipv6 = src_ip.is_ipv6();
+    let (_, reply_type) = echo_types_for_family(is_ipv6);
+
     // Create new session under global and per-IP session caps (mitigates SYN-flood DoS).
-    let (in_tx, in_rx) = mpsc::channel::<(Ipv4Addr, IcmpTunnelPacket)>(256);
+    let (in_tx, in_rx) = mpsc::channel::<(IpAddr, IcmpTunnelPacket)>(256);
     let tx_ident = in_tx.clone();
     {
         let mut map = sessions.lock().unwrap();
@@ -204,24 +217,28 @@ pub(crate) async fn dispatch_server_packet(
     }
 
     // Send SYN-ACK immediately echoing the client's `(icmp_id, icmp_seq)`.
-    let syn_ack = encode_icmp_packet(&IcmpTunnelPacket {
-        icmp_type: ICMP_TYPE_ECHO_REPLY,
-        icmp_id: pkt.icmp_id,
-        icmp_seq: pkt.icmp_seq,
-        magic: MAGIC_S2C,
-        conn_id: pkt.conn_id,
-        flags: FLAG_SYN | FLAG_ACK,
-        seq: 0,
-        ack: 1,
-        sack_bits: 0,
-        payload: Bytes::new(),
-    });
+    let syn_ack = encode_icmp_packet_for(
+        &IcmpTunnelPacket {
+            icmp_type: reply_type,
+            icmp_id: pkt.icmp_id,
+            icmp_seq: pkt.icmp_seq,
+            magic: MAGIC_S2C,
+            conn_id: pkt.conn_id,
+            flags: FLAG_SYN | FLAG_ACK,
+            seq: 0,
+            ack: 1,
+            sack_bits: 0,
+            payload: Bytes::new(),
+        },
+        is_ipv6,
+    );
     let _ = sender.send_packet(src_ip, syn_ack).await;
 
     let sessions_weak = Arc::downgrade(sessions);
     let stream = spawn_session_driver(SessionDriverArgs {
         role: SessionRole {
             is_client: false,
+            is_ipv6,
             conn_id: pkt.conn_id,
             client_icmp_id: pkt.icmp_id,
         },
@@ -229,6 +246,7 @@ pub(crate) async fn dispatch_server_packet(
         initial_token: (pkt.icmp_id, pkt.icmp_seq),
         sender: sender.clone(),
         inbound_rx: in_rx,
+        listener_stop: listener_stop_tx.map(watch::Sender::subscribe),
         on_close: Some(Box::new(move || {
             if let Some(sessions_strong) = sessions_weak.upgrade() {
                 let mut map = sessions_strong.lock().unwrap();
@@ -239,18 +257,25 @@ pub(crate) async fn dispatch_server_packet(
         })),
     });
 
-    let peer_sa = SocketAddr::V4(SocketAddrV4::new(src_ip, 0));
+    let peer_sa = SocketAddr::new(src_ip, 0);
     if accept_tx.try_send((stream, peer_sa)).is_err() {
         sessions.lock().unwrap().remove(&key);
     }
 }
 
-/// Establishes a client ICMP Echo tunnel session to `target_addr` (`ip` or `ip:0` or `hostname`).
+/// Establishes a client ICMPv4 or ICMPv6 Echo tunnel session to `target_addr`.
 pub async fn icmp_connect(target_addr: &str) -> Result<BoxStream, TransportError> {
-    let dst_ip = resolve_icmp_target_ipv4(target_addr).await?;
-    let sock = Arc::new(open_async_icmp_socket(Ipv4Addr::UNSPECIFIED, true)?);
+    let dst_ip = resolve_icmp_target_ip(target_addr).await?;
+    let is_ipv6 = dst_ip.is_ipv6();
+    let (_, reply_type) = echo_types_for_family(is_ipv6);
+    let bind_unspec = if is_ipv6 {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    };
+    let sock = Arc::new(open_async_icmp_socket_ip(bind_unspec, true)?);
     let sender: Arc<dyn PacketSender> = Arc::new(OsIcmpSender(sock.clone()));
-    let (in_tx, in_rx) = mpsc::channel::<(Ipv4Addr, IcmpTunnelPacket)>(256);
+    let (in_tx, in_rx) = mpsc::channel::<(IpAddr, IcmpTunnelPacket)>(256);
 
     let mut rnd = [0u8; 10];
     fill_random(&mut rnd).map_err(|_| TransportError::InvalidSecret)?;
@@ -281,19 +306,18 @@ pub async fn icmp_connect(target_addr: &str) -> Result<BoxStream, TransportError
                     continue;
                 }
             };
-            let SocketAddr::V4(src_v4) = src_sa else {
-                continue;
-            };
-            if *src_v4.ip() != dst_ip {
+            let src_ip = src_sa.ip();
+            if src_ip != dst_ip {
                 continue;
             }
-            let Some(pkt) = decode_icmp_packet(&buf[..n], ICMP_TYPE_ECHO_REPLY, MAGIC_S2C) else {
+            let Some(pkt) = decode_icmp_packet_for(&buf[..n], reply_type, MAGIC_S2C, is_ipv6)
+            else {
                 continue;
             };
             if pkt.conn_id != conn_id {
                 continue;
             }
-            if in_tx.send((*src_v4.ip(), pkt)).await.is_err() {
+            if in_tx.send((src_ip, pkt)).await.is_err() {
                 break;
             }
         }
@@ -313,21 +337,23 @@ pub async fn icmp_connect(target_addr: &str) -> Result<BoxStream, TransportError
 }
 
 pub(crate) async fn connect_over_channel(
-    dst_ip: Ipv4Addr,
+    dst_ip: IpAddr,
     conn_id: u64,
     client_icmp_id: u16,
     sender: Arc<dyn PacketSender>,
-    mut inbound_rx: mpsc::Receiver<(Ipv4Addr, IcmpTunnelPacket)>,
+    mut inbound_rx: mpsc::Receiver<(IpAddr, IcmpTunnelPacket)>,
     on_close: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<IcmpStream, TransportError> {
+    let is_ipv6 = dst_ip.is_ipv6();
+    let (req_type, _) = echo_types_for_family(is_ipv6);
     let mut seq_num: u16 = 1;
     let syn_result = timeout(CONNECT_TIMEOUT, async {
         let mut resend = interval(Duration::from_millis(200));
         loop {
             tokio::select! {
                 _ = resend.tick() => {
-                    let pkt = encode_icmp_packet(&IcmpTunnelPacket {
-                        icmp_type: ICMP_TYPE_ECHO_REQUEST,
+                    let pkt = encode_icmp_packet_for(&IcmpTunnelPacket {
+                        icmp_type: req_type,
                         icmp_id: client_icmp_id,
                         icmp_seq: seq_num,
                         magic: MAGIC_C2S,
@@ -337,7 +363,7 @@ pub(crate) async fn connect_over_channel(
                         ack: 0,
                         sack_bits: 0,
                         payload: Bytes::new(),
-                    });
+                    }, is_ipv6);
                     seq_num = seq_num.wrapping_add(1);
                     let _ = sender.send_packet(dst_ip, pkt).await;
                 }
@@ -376,6 +402,7 @@ pub(crate) async fn connect_over_channel(
     Ok(spawn_session_driver(SessionDriverArgs {
         role: SessionRole {
             is_client: true,
+            is_ipv6,
             conn_id,
             client_icmp_id,
         },
@@ -383,6 +410,7 @@ pub(crate) async fn connect_over_channel(
         initial_token: (client_icmp_id, seq_num),
         sender,
         inbound_rx,
+        listener_stop: None,
         on_close,
     }))
 }

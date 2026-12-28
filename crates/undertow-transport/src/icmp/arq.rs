@@ -1,8 +1,9 @@
-//! 32-packet Selective-Repeat ARQ engine and `AsyncRead + AsyncWrite` byte-stream adapter.
+//! Dual-stack Selective-Repeat ARQ engine with AIMD congestion control, Jacobson/Karels RTO,
+//! immediate listener-stop teardown, and `AsyncRead + AsyncWrite` byte-stream adapter.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -10,21 +11,18 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{interval, Instant};
 
+use super::cc::{CongestionControl, MAX_RTO};
 use super::wire::{
-    encode_icmp_packet, seq_le, seq_lt, IcmpTunnelPacket, FLAG_ACK, FLAG_DATA, FLAG_FIN,
-    FLAG_POLL, FLAG_RST, FLAG_SYN, ICMP_TYPE_ECHO_REPLY, ICMP_TYPE_ECHO_REQUEST, MAGIC_C2S,
-    MAGIC_S2C, MAX_CHUNK_LEN,
+    echo_types_for_family, encode_icmp_packet_for, seq_le, seq_lt, IcmpTunnelPacket, FLAG_ACK,
+    FLAG_DATA, FLAG_FIN, FLAG_POLL, FLAG_RST, FLAG_SYN, MAGIC_C2S, MAGIC_S2C, MAX_CHUNK_LEN,
 };
 
-const WINDOW_SIZE: usize = 32;
 const MAX_OOO_PACKETS: usize = 64;
 const TX_BUF_CAP: usize = 256 * 1024;
 const TICK_INTERVAL: Duration = Duration::from_millis(40);
-const BASE_RTO: Duration = Duration::from_millis(220);
-const MAX_RTO: Duration = Duration::from_millis(1600);
 const IDLE_POLL_ACTIVE: Duration = Duration::from_millis(100);
 const IDLE_POLL_QUIET: Duration = Duration::from_millis(350);
 const DEAD_PEER_TIMEOUT: Duration = Duration::from_secs(25);
@@ -33,7 +31,7 @@ const FAST_RETX_MIN_GAP: Duration = Duration::from_millis(20);
 pub(crate) trait PacketSender: Send + Sync + 'static {
     fn send_packet(
         &self,
-        dst: Ipv4Addr,
+        dst: IpAddr,
         bytes: Vec<u8>,
     ) -> Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>>;
 }
@@ -139,6 +137,7 @@ impl AsyncWrite for IcmpStream {
 struct InFlightPkt {
     flags: u8,
     payload: Bytes,
+    first_sent_at: Instant,
     sent_at: Instant,
     retries: u32,
     sacked: bool,
@@ -147,16 +146,18 @@ struct InFlightPkt {
 #[derive(Clone, Copy)]
 pub(super) struct SessionRole {
     pub is_client: bool,
+    pub is_ipv6: bool,
     pub conn_id: u64,
     pub client_icmp_id: u16,
 }
 
 pub(super) struct SessionDriverArgs {
     pub role: SessionRole,
-    pub peer_ip: Ipv4Addr,
+    pub peer_ip: IpAddr,
     pub initial_token: (u16, u16),
     pub sender: Arc<dyn PacketSender>,
-    pub inbound_rx: mpsc::Receiver<(Ipv4Addr, IcmpTunnelPacket)>,
+    pub inbound_rx: mpsc::Receiver<(IpAddr, IcmpTunnelPacket)>,
+    pub listener_stop: Option<watch::Receiver<bool>>,
     pub on_close: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -175,14 +176,7 @@ pub(super) fn spawn_session_driver(args: SessionDriverArgs) -> IcmpStream {
     let shared_for_task = tx_shared.clone();
     let notify_for_task = tx_notify.clone();
     tokio::spawn(async move {
-        run_arq_session(
-            args,
-            plain_tx,
-            shared_for_task,
-            notify_for_task,
-            drop_rx,
-        )
-        .await;
+        run_arq_session(args, plain_tx, shared_for_task, notify_for_task, drop_rx).await;
     });
 
     IcmpStream {
@@ -229,6 +223,23 @@ fn flush_rx_to_plain(
     true
 }
 
+async fn wait_listener_stop(stop_rx: &mut Option<watch::Receiver<bool>>) {
+    match stop_rx {
+        Some(rx) => {
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
+            }
+            // Sender dropped -> listener closed.
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn run_arq_session(
     args: SessionDriverArgs,
     plain_tx: mpsc::Sender<Bytes>,
@@ -243,9 +254,12 @@ async fn run_arq_session(
         initial_token,
         sender,
         mut inbound_rx,
+        mut listener_stop,
         on_close,
     } = args;
 
+    let (req_type, reply_type) = echo_types_for_family(role.is_ipv6);
+    let mut cc = CongestionControl::new();
     let mut next_tx_seq: u32 = 1;
     let mut next_rx_seq: u32 = 1;
     let mut rx_ooo: BTreeMap<u32, Bytes> = BTreeMap::new();
@@ -269,7 +283,7 @@ async fn run_arq_session(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let send_pkt = |sender: &Arc<dyn PacketSender>,
-                    peer: Ipv4Addr,
+                    peer: IpAddr,
                     flags: u8,
                     seq: u32,
                     ack: u32,
@@ -281,23 +295,26 @@ async fn run_arq_session(
         let (icmp_type, magic, icmp_id, icmp_seq) = if role.is_client {
             let s = *client_icmp_seq;
             *client_icmp_seq = client_icmp_seq.wrapping_add(1);
-            (ICMP_TYPE_ECHO_REQUEST, MAGIC_C2S, role.client_icmp_id, s)
+            (req_type, MAGIC_C2S, role.client_icmp_id, s)
         } else {
             let (id, s) = reply_tokens.pop_back().unwrap_or(last_token);
-            (ICMP_TYPE_ECHO_REPLY, MAGIC_S2C, id, s)
+            (reply_type, MAGIC_S2C, id, s)
         };
-        let encoded = encode_icmp_packet(&IcmpTunnelPacket {
-            icmp_type,
-            icmp_id,
-            icmp_seq,
-            magic,
-            conn_id: role.conn_id,
-            flags,
-            seq,
-            ack,
-            sack_bits: sack,
-            payload,
-        });
+        let encoded = encode_icmp_packet_for(
+            &IcmpTunnelPacket {
+                icmp_type,
+                icmp_id,
+                icmp_seq,
+                magic,
+                conn_id: role.conn_id,
+                flags,
+                seq,
+                ack,
+                sack_bits: sack,
+                payload,
+            },
+            role.is_ipv6,
+        );
         let s_clone = sender.clone();
         async move {
             let _ = s_clone.send_packet(peer, encoded).await;
@@ -305,6 +322,10 @@ async fn run_arq_session(
     };
 
     loop {
+        if listener_stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+
         // 0. Drain any previously backpressured in-order RX packets into local reader.
         if !flush_rx_to_plain(&plain_tx, &mut next_rx_seq, &mut rx_ooo) {
             break;
@@ -319,12 +340,13 @@ async fn run_arq_session(
             }
         }
 
-        // 1. Pump outbound application bytes into the sliding window (strictly bounded by WINDOW_SIZE).
+        // 1. Pump outbound bytes into the AIMD dynamic congestion window (`cc.cwnd()`).
+        let cwnd = cc.cwnd();
         let mut to_send: Vec<(u32, u8, Bytes)> = Vec::new();
         {
             let mut g = tx_shared.lock().unwrap();
             let mut woke_writer = false;
-            while tx_window.len() + to_send.len() < WINDOW_SIZE && !g.buf.is_empty() {
+            while tx_window.len() + to_send.len() < cwnd && !g.buf.is_empty() {
                 let take = g.buf.len().min(MAX_CHUNK_LEN);
                 let chunk = g.buf.split_to(take).freeze();
                 let seq = next_tx_seq;
@@ -334,7 +356,7 @@ async fn run_arq_session(
             }
             if g.shutdown_requested
                 && g.buf.is_empty()
-                && tx_window.len() + to_send.len() < WINDOW_SIZE
+                && tx_window.len() + to_send.len() < cwnd
                 && local_fin_seq.is_none()
             {
                 let seq = next_tx_seq;
@@ -356,6 +378,7 @@ async fn run_arq_session(
                 InFlightPkt {
                     flags,
                     payload: payload.clone(),
+                    first_sent_at: now,
                     sent_at: now,
                     retries: 0,
                     sacked: false,
@@ -398,8 +421,25 @@ async fn run_arq_session(
 
         tokio::select! {
             biased;
+            _ = wait_listener_stop(&mut listener_stop) => {
+                // Dynamic ICMP listener deleted/stopped: immediately reclaim session without
+                // waiting 25s for DEAD_PEER_TIMEOUT.
+                let sack = compute_sack_bits(next_rx_seq, &rx_ooo);
+                send_pkt(
+                    &sender,
+                    peer_ip,
+                    FLAG_RST | FLAG_ACK,
+                    0,
+                    next_rx_seq,
+                    sack,
+                    Bytes::new(),
+                    &mut client_icmp_seq,
+                    &mut reply_tokens,
+                    last_token,
+                ).await;
+                break;
+            }
             _ = &mut drop_rx => {
-                // Stream dropped by local caller: send best-effort RST if not gracefully shut down.
                 if local_fin_seq.is_none() {
                     let sack = compute_sack_bits(next_rx_seq, &rx_ooo);
                     send_pkt(
@@ -422,9 +462,6 @@ async fn run_arq_session(
                 if now.duration_since(last_peer_rx) >= DEAD_PEER_TIMEOUT {
                     break;
                 }
-                // LAST_ACK bound: if peer already sent FIN (rx_closed), we queued our FIN,
-                // peer has gone silent for >=3s, and every remaining unacked packet was retried >=4 times,
-                // the final ACK was lost after peer exited cleanly.
                 if rx_closed
                     && local_fin_seq.is_some()
                     && now.duration_since(last_peer_rx) >= Duration::from_secs(3)
@@ -434,7 +471,8 @@ async fn run_arq_session(
                     break;
                 }
 
-                // Retransmit unacked, non-SACKed packets whose RTO elapsed.
+                // Retransmit unacked, non-SACKed packets whose adaptive RTO elapsed.
+                let base_rto = cc.rto();
                 let sack = compute_sack_bits(next_rx_seq, &rx_ooo);
                 let mut retransmit_list: Vec<(u32, u8, Bytes)> = Vec::new();
                 for (&seq, entry) in &mut tx_window {
@@ -442,27 +480,30 @@ async fn run_arq_session(
                         continue;
                     }
                     let mult = 1u32 << entry.retries.min(4);
-                    let rto = BASE_RTO.saturating_mul(mult).min(MAX_RTO);
+                    let rto = base_rto.saturating_mul(mult).min(MAX_RTO);
                     if now.duration_since(entry.sent_at) >= rto {
                         entry.sent_at = now;
                         entry.retries = entry.retries.saturating_add(1);
                         retransmit_list.push((seq, entry.flags, entry.payload.clone()));
                     }
                 }
-                for (seq, flags, payload) in retransmit_list {
-                    send_pkt(
-                        &sender,
-                        peer_ip,
-                        flags,
-                        seq,
-                        next_rx_seq,
-                        sack,
-                        payload,
-                        &mut client_icmp_seq,
-                        &mut reply_tokens,
-                        last_token,
-                    ).await;
-                    last_tx_at = now;
+                if !retransmit_list.is_empty() {
+                    cc.on_loss_event(now, true);
+                    for (seq, flags, payload) in retransmit_list {
+                        send_pkt(
+                            &sender,
+                            peer_ip,
+                            flags,
+                            seq,
+                            next_rx_seq,
+                            sack,
+                            payload,
+                            &mut client_icmp_seq,
+                            &mut reply_tokens,
+                            last_token,
+                        ).await;
+                        last_tx_at = now;
+                    }
                 }
 
                 // Client sends adaptive keepalive/NAT-token POLL so server can push unsolicited frames.
@@ -499,7 +540,8 @@ async fn run_arq_session(
                 if !role.is_client {
                     peer_ip = src_ip;
                 }
-                last_peer_rx = Instant::now();
+                let now_ack = Instant::now();
+                last_peer_rx = now_ack;
                 if !role.is_client {
                     let tok = (pkt.icmp_id, pkt.icmp_seq);
                     last_token = tok;
@@ -509,7 +551,6 @@ async fn run_arq_session(
                     reply_tokens.push_back(tok);
                 }
 
-                // Re-ACK duplicate SYN cleanly so lost SYN-ACK never stalls handshake.
                 if (pkt.flags & FLAG_SYN) != 0 && !role.is_client {
                     let sack = compute_sack_bits(next_rx_seq, &rx_ooo);
                     send_pkt(
@@ -531,22 +572,39 @@ async fn run_arq_session(
                     break;
                 }
 
-                // Process cumulative ACK + 32-bit selective ACK bitmask + SACK Fast Retransmit.
+                // Cumulative ACK + 32-bit SACK + Karn-safe RTT sampling + AIMD growth + Fast Retx.
                 if (pkt.flags & FLAG_ACK) != 0 {
                     let ack_seq = pkt.ack;
+                    let mut newly_acked: usize = 0;
+                    let mut rtt_sample: Option<Duration> = None;
                     tx_window.retain(|&seq, entry| {
                         if seq_lt(seq, ack_seq) {
+                            newly_acked += 1;
+                            if entry.retries == 0 {
+                                rtt_sample = Some(now_ack.duration_since(entry.first_sent_at));
+                            }
                             return false;
                         }
                         let diff = seq.wrapping_sub(ack_seq);
                         if (1..=32).contains(&diff) && (pkt.sack_bits & (1u32 << (diff - 1))) != 0 {
+                            if !entry.sacked {
+                                newly_acked += 1;
+                                if entry.retries == 0 {
+                                    rtt_sample = Some(now_ack.duration_since(entry.first_sent_at));
+                                }
+                            }
                             entry.sacked = true;
                         }
                         true
                     });
+                    if let Some(sample) = rtt_sample {
+                        cc.on_rtt_sample(sample);
+                    }
+                    if newly_acked > 0 {
+                        cc.on_clean_acks(newly_acked);
+                    }
 
-                    // SACK Fast Retransmit: re-send hole packets that already have >=2 higher SACKed packets.
-                    let now_ack = Instant::now();
+                    // SACK Fast Retransmit: re-send hole packets with >=2 higher SACKed packets.
                     let sacked_seqs: Vec<u32> = tx_window
                         .iter()
                         .filter(|(_, e)| e.sacked)
@@ -566,31 +624,34 @@ async fn run_arq_session(
                                 fast_retx.push((seq, entry.flags, entry.payload.clone()));
                             }
                         }
-                        for (seq, flags, payload) in fast_retx {
-                            send_pkt(
-                                &sender,
-                                peer_ip,
-                                flags,
-                                seq,
-                                next_rx_seq,
-                                sack,
-                                payload,
-                                &mut client_icmp_seq,
-                                &mut reply_tokens,
-                                last_token,
-                            )
-                            .await;
-                            last_tx_at = now_ack;
+                        if !fast_retx.is_empty() {
+                            cc.on_loss_event(now_ack, false);
+                            for (seq, flags, payload) in fast_retx {
+                                send_pkt(
+                                    &sender,
+                                    peer_ip,
+                                    flags,
+                                    seq,
+                                    next_rx_seq,
+                                    sack,
+                                    payload,
+                                    &mut client_icmp_seq,
+                                    &mut reply_tokens,
+                                    last_token,
+                                )
+                                .await;
+                                last_tx_at = now_ack;
+                            }
                         }
                     }
                 }
 
                 let mut need_ack = !role.is_client
                     && (pkt.flags & FLAG_POLL) != 0
-                    && Instant::now().duration_since(last_tx_at) >= Duration::from_secs(2);
+                    && now_ack.duration_since(last_tx_at) >= Duration::from_secs(2);
                 if (pkt.flags & FLAG_DATA) != 0 && !pkt.payload.is_empty() {
                     need_ack = true;
-                    last_data_activity = Instant::now();
+                    last_data_activity = now_ack;
                     if seq_le(next_rx_seq, pkt.seq) {
                         let dist = pkt.seq.wrapping_sub(next_rx_seq) as usize;
                         if dist <= MAX_OOO_PACKETS {
@@ -613,15 +674,12 @@ async fn run_arq_session(
                             next_rx_seq = next_rx_seq.wrapping_add(1);
                         }
                         rx_closed = true;
-                        // Close local AsyncRead half immediately (supports TCP-style half-close).
                         plain_tx = None;
                     }
                 }
 
-                // Immediately ACK received DATA/FIN unless loop step 1 can actually send a new packet
-                // right now (piggyback only when tx_window has room, avoiding full-window ACK stall!).
                 let will_piggyback =
-                    !tx_shared.lock().unwrap().buf.is_empty() && tx_window.len() < WINDOW_SIZE;
+                    !tx_shared.lock().unwrap().buf.is_empty() && tx_window.len() < cc.cwnd();
                 if need_ack && !will_piggyback {
                     let ack_flags = if role.is_client { FLAG_ACK | FLAG_POLL } else { FLAG_ACK };
                     let sack = compute_sack_bits(next_rx_seq, &rx_ooo);
@@ -641,7 +699,6 @@ async fn run_arq_session(
                 }
 
                 if rx_closed && local_fin_seq.is_some_and(|fs| !tx_window.contains_key(&fs)) {
-                    // Send one redundant final ACK to protect against last-ACK packet loss.
                     let ack_flags = if role.is_client { FLAG_ACK | FLAG_POLL } else { FLAG_ACK };
                     let sack = compute_sack_bits(next_rx_seq, &rx_ooo);
                     send_pkt(

@@ -212,7 +212,7 @@ pub(super) fn validate_dial_target_for_mode(raw: &str, wire_mode: WireMode) -> R
     if wire_mode == WireMode::Icmp {
         let s = raw.trim();
         if s.is_empty() || s.len() > 255 || s.chars().any(char::is_whitespace) {
-            bail!("invalid ICMP target_addr {raw:?}: expected IPv4 or host[:0]");
+            bail!("invalid ICMP target_addr {raw:?}: expected IPv4, [IPv6], or host[:0]");
         }
         return Ok(s.to_string());
     }
