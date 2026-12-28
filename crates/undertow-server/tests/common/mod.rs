@@ -973,13 +973,29 @@ pub fn workspace_root() -> PathBuf {
 }
 
 fn profile_bin_path(bin_name: &str) -> PathBuf {
-    let exe = std::env::current_exe().expect("current test executable path");
-    let profile_dir = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("target/<profile> directory");
     let ext = std::env::consts::EXE_SUFFIX;
-    profile_dir.join(format!("{bin_name}{ext}"))
+    let file_name = format!("{bin_name}{ext}");
+    let exe = std::env::current_exe().expect("current test executable path");
+    // Cargo <= 1.100 places test executables under `target/<profile>/deps/`;
+    // Cargo 1.101+ places them under `target/<profile>/build/<pkg>/<hash>/out/`.
+    // Walk up ancestor directories to locate the built `<profile>/<bin>` regardless of layout.
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join(&file_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root().join("target"));
+    let debug_candidate = target_dir.join("debug").join(&file_name);
+    if debug_candidate.is_file() {
+        return debug_candidate;
+    }
+    exe.parent()
+        .and_then(|p| p.parent())
+        .expect("target/<profile> directory")
+        .join(file_name)
 }
 
 pub fn ensure_server_bin_built() -> PathBuf {
