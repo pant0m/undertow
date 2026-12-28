@@ -252,9 +252,14 @@ impl ProxyAccountRegistry {
 
     pub fn set_require_auth(&self, require_auth: bool) -> Result<()> {
         let mut g = self.state.lock().unwrap();
+        if let Some(err) = &g.load_error {
+            bail!("proxy accounts state file is corrupt/unreadable; refusing to overwrite: {err}");
+        }
+        let mut candidate = snapshot_persisted(&g);
+        candidate.require_auth = require_auth;
+        self.persist_snapshot(&candidate)?;
         g.require_auth = require_auth;
-        g.load_error = None;
-        self.persist_locked(&g)
+        Ok(())
     }
 
     pub fn list_views(&self) -> Vec<ProxyAccountView> {
@@ -274,26 +279,52 @@ impl ProxyAccountRegistry {
         snapshot_persisted(&g)
     }
 
+    pub(crate) fn validate_import_persisted(&self, persisted: &PersistedProxyAccounts) -> Result<()> {
+        if persisted.version != ACCOUNTS_STATE_VERSION {
+            bail!("unsupported proxy accounts HA payload version {}", persisted.version);
+        }
+        let mut usernames = HashSet::new();
+        for s in persisted.items.iter().take(MAX_PROXY_ACCOUNTS) {
+            let u = validate_username(&s.username)?;
+            if !usernames.insert(u) {
+                bail!("duplicate proxy account username {:?} in HA bundle", s.username);
+            }
+            let _ = AccountRuntime::from_stored(s)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn import_persisted(&self, persisted: PersistedProxyAccounts) -> Result<()> {
+        self.validate_import_persisted(&persisted)?;
         let mut g = self.state.lock().unwrap();
         let mut by_id = HashMap::new();
         let mut by_username = HashMap::new();
+        let mut items_out = Vec::new();
         for mut s in persisted.items.into_iter().take(MAX_PROXY_ACCOUNTS) {
-            // Preserve live higher local usage counters if same account ID already exists.
             if let Some(existing) = g.by_id.get(&s.id) {
                 s.used_tx_bytes = s.used_tx_bytes.max(existing.runtime.used_tx.load(Ordering::Relaxed));
                 s.used_rx_bytes = s.used_rx_bytes.max(existing.runtime.used_rx.load(Ordering::Relaxed));
             }
             let rt = AccountRuntime::from_stored(&s)?;
+            items_out.push(s.clone());
             by_username.insert(s.username.clone(), s.id.clone());
             by_id.insert(s.id.clone(), AccountEntry { stored: s, runtime: rt });
+        }
+        let candidate = PersistedProxyAccounts {
+            version: ACCOUNTS_STATE_VERSION,
+            require_auth: persisted.require_auth,
+            items: items_out,
+        };
+        self.persist_snapshot(&candidate)?;
+        for old in g.by_id.values() {
+            old.runtime.revoked.store(true, Ordering::Release);
         }
         g.require_auth = persisted.require_auth;
         g.by_id = by_id;
         g.by_username = by_username;
         g.auth_cache.clear();
         g.load_error = None;
-        self.persist_locked(&g)
+        Ok(())
     }
 
     pub fn create(&self, spec: CreateProxyAccountSpec) -> Result<(ProxyAccountView, Option<String>)> {
@@ -320,6 +351,9 @@ impl ProxyAccountRegistry {
         let id = format!("acct_{}", hex::encode(id_raw));
 
         let mut g = self.state.lock().unwrap();
+        if let Some(err) = &g.load_error {
+            bail!("proxy accounts state file is corrupt/unreadable; refusing to overwrite: {err}");
+        }
         if g.by_id.len() >= MAX_PROXY_ACCOUNTS {
             bail!("maximum proxy accounts ({MAX_PROXY_ACCOUNTS}) reached");
         }
@@ -346,21 +380,25 @@ impl ProxyAccountRegistry {
         };
         let runtime = AccountRuntime::from_stored(&stored)?;
         let view = to_view(&stored, &runtime, now_unix_ms());
+        let mut candidate = snapshot_persisted(&g);
+        candidate.items.push(stored.clone());
+        self.persist_snapshot(&candidate)?;
         g.by_username.insert(username, id.clone());
         g.by_id.insert(id, AccountEntry { stored, runtime });
-        g.load_error = None;
-        self.persist_locked(&g)?;
         Ok((view, generated_once))
     }
 
     pub fn update(&self, id: &str, patch: PatchProxyAccountSpec) -> Result<Option<ProxyAccountView>> {
         let mut g = self.state.lock().unwrap();
-        let Some(entry) = g.by_id.get_mut(id) else {
+        if let Some(err) = &g.load_error {
+            bail!("proxy accounts state file is corrupt/unreadable; refusing to overwrite: {err}");
+        }
+        let Some(existing) = g.by_id.get(id) else {
             return Ok(None);
         };
-        let mut next = entry.stored.clone();
-        next.used_tx_bytes = entry.runtime.used_tx.load(Ordering::Relaxed);
-        next.used_rx_bytes = entry.runtime.used_rx.load(Ordering::Relaxed);
+        let mut next = existing.stored.clone();
+        next.used_tx_bytes = existing.runtime.used_tx.load(Ordering::Relaxed);
+        next.used_rx_bytes = existing.runtime.used_rx.load(Ordering::Relaxed);
         if let Some(en) = patch.enabled {
             next.enabled = en;
         }
@@ -399,36 +437,61 @@ impl ProxyAccountRegistry {
         }
         let runtime = AccountRuntime::from_stored(&next)?;
         let view = to_view(&next, &runtime, now_unix_ms());
-        entry.stored = next;
-        entry.runtime = runtime;
+        let mut candidate = snapshot_persisted(&g);
+        if let Some(slot) = candidate.items.iter_mut().find(|s| s.id == id) {
+            *slot = next.clone();
+        }
+        self.persist_snapshot(&candidate)?;
+        if let Some(entry) = g.by_id.get_mut(id) {
+            // Revoke old runtime so active streams immediately reflect disable/quota/scope changes (P1-2).
+            entry.runtime.revoked.store(true, Ordering::Release);
+            entry.stored = next;
+            entry.runtime = runtime;
+        }
         g.auth_cache.clear();
-        self.persist_locked(&g)?;
         Ok(Some(view))
     }
 
     pub fn reset_usage(&self, id: &str) -> Result<Option<ProxyAccountView>> {
         let mut g = self.state.lock().unwrap();
-        let Some(entry) = g.by_id.get_mut(id) else {
+        if let Some(err) = &g.load_error {
+            bail!("proxy accounts state file is corrupt/unreadable; refusing to overwrite: {err}");
+        }
+        if !g.by_id.contains_key(id) {
             return Ok(None);
-        };
+        }
+        let mut candidate = snapshot_persisted(&g);
+        if let Some(slot) = candidate.items.iter_mut().find(|s| s.id == id) {
+            slot.used_tx_bytes = 0;
+            slot.used_rx_bytes = 0;
+        }
+        self.persist_snapshot(&candidate)?;
+        let entry = g.by_id.get_mut(id).unwrap();
         entry.runtime.used_tx.store(0, Ordering::Relaxed);
         entry.runtime.used_rx.store(0, Ordering::Relaxed);
         entry.runtime.quota_alerted.store(false, Ordering::Relaxed);
         entry.stored.used_tx_bytes = 0;
         entry.stored.used_rx_bytes = 0;
         let view = to_view(&entry.stored, &entry.runtime, now_unix_ms());
-        self.persist_locked(&g)?;
         Ok(Some(view))
     }
 
     pub fn delete(&self, id: &str) -> Result<bool> {
         let mut g = self.state.lock().unwrap();
-        let Some(removed) = g.by_id.remove(id) else {
+        if let Some(err) = &g.load_error {
+            bail!("proxy accounts state file is corrupt/unreadable; refusing to overwrite: {err}");
+        }
+        if !g.by_id.contains_key(id) {
             return Ok(false);
-        };
-        g.by_username.remove(&removed.stored.username);
+        }
+        let mut candidate = snapshot_persisted(&g);
+        candidate.items.retain(|s| s.id != id);
+        self.persist_snapshot(&candidate)?;
+        if let Some(removed) = g.by_id.remove(id) {
+            removed.runtime.revoked.store(true, Ordering::Release);
+            g.by_username.remove(&removed.stored.username);
+        }
         g.auth_cache.clear();
-        self.persist_locked(&g)?;
         Ok(true)
     }
 
@@ -437,15 +500,20 @@ impl ProxyAccountRegistry {
             return;
         }
         let g = self.state.lock().unwrap();
-        let _ = self.persist_locked(&g);
+        if g.load_error.is_some() {
+            return;
+        }
+        let snap = snapshot_persisted(&g);
+        if self.persist_snapshot(&snap).is_err() {
+            self.usage_dirty.store(true, Ordering::Relaxed);
+        }
     }
 
-    fn persist_locked(&self, g: &AccountsState) -> Result<()> {
+    fn persist_snapshot(&self, persisted: &PersistedProxyAccounts) -> Result<()> {
         let Some(path) = &self.state_path else {
             return Ok(());
         };
-        let persisted = snapshot_persisted(g);
-        let plain = serde_json::to_vec(&persisted)?;
+        let plain = serde_json::to_vec(persisted)?;
         let ct = chacha_seal_random_nonce(&plain, b"undertow-proxy-accounts-v1", Some(&*self.aead_key))
             .map_err(|e| anyhow::anyhow!("encrypt proxy accounts failed: {e}"))?;
         let env = EncryptedAccountsFile {

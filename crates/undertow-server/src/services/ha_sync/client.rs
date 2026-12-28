@@ -24,6 +24,9 @@ pub(super) async fn fetch_remote_bundle(
     tls_pin_sha256: Option<&str>,
 ) -> Result<HaSyncBundle> {
     let base = primary_base_url.trim().trim_end_matches('/');
+    if base.contains('?') || base.contains('#') {
+        bail!("HA primary URL must not contain query string or fragment");
+    }
     let full_url = format!("{base}/api/v1/ha/bundle");
     let parsed = parse_url_parts(&full_url)?;
 
@@ -52,7 +55,6 @@ pub(super) async fn fetch_remote_bundle(
             parsed.host
         );
     }
-    let pinned_addr = addrs[0];
 
     let host_hdr = if parsed.host.contains(':') {
         format!("[{}]:{}", parsed.host, parsed.port)
@@ -67,7 +69,28 @@ pub(super) async fn fetch_remote_bundle(
     );
 
     let raw_resp = timeout(HA_HTTP_TIMEOUT, async {
-        let tcp = TcpStream::connect(pinned_addr).await?;
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect(addr).await {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let tcp = match connected {
+            Some(s) => s,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "failed to connect to HA primary: {}",
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "no reachable address".to_string())
+                ));
+            }
+        };
         let mut resp = Vec::with_capacity(8192);
         if parsed.is_https {
             let mut stream = if let Some(pin) = tls_pin_sha256.filter(|p| !p.trim().is_empty()) {
@@ -157,11 +180,14 @@ fn decode_chunked(mut raw: &[u8]) -> Result<Vec<u8>> {
         if len == 0 {
             break;
         }
-        if raw.len() < len + 2 || &raw[len..len + 2] != b"\r\n" {
+        let Some(chunk_end) = len.checked_add(2) else {
+            bail!("chunk size overflow in HA response");
+        };
+        if raw.len() < chunk_end || &raw[len..chunk_end] != b"\r\n" {
             bail!("malformed chunked HA body");
         }
         out.extend_from_slice(&raw[..len]);
-        raw = &raw[len + 2..];
+        raw = &raw[chunk_end..];
     }
     Ok(out)
 }

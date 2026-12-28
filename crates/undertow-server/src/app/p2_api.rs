@@ -38,6 +38,17 @@ impl P2Registries {
         allow_private_webhooks_for_test: bool,
         ha_cfg: HaConfig,
     ) -> Self {
+        let ha_state_path = webhooks_state_path.as_ref().map(|p| {
+            let name = p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "server.webhooks_state.json".to_string());
+            let next_name = name
+                .strip_suffix("webhooks_state.json")
+                .map(|prefix| format!("{prefix}ha_state.json"))
+                .unwrap_or_else(|| "ha_state.json".to_string());
+            p.with_file_name(next_name)
+        });
         let telemetry = Arc::new(TelemetryRegistry::default());
         let webhooks = Arc::new(WebhookRegistry::open(
             identity,
@@ -50,7 +61,7 @@ impl P2Registries {
             accounts_state_path,
             telemetry.clone(),
         ));
-        let ha_sync = Arc::new(HaSyncManager::new(identity, ha_cfg));
+        let ha_sync = Arc::new(HaSyncManager::new(identity, ha_cfg, ha_state_path));
         Self {
             telemetry,
             webhooks,
@@ -179,6 +190,10 @@ impl Controller {
 
     pub fn set_proxy_accounts_require_auth(&self, require_auth: bool) -> anyhow::Result<()> {
         self.inner.proxy_accounts.set_require_auth(require_auth)
+    }
+
+    pub fn ha_role(&self) -> HaRole {
+        self.inner.ha_sync.role()
     }
 
     pub fn ha_status(&self) -> HaStatusView {

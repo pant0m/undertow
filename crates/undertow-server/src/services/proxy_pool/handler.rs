@@ -154,7 +154,16 @@ pub(crate) async fn handle_pool_connection(
     };
 
     let (req, account_lease) = if looks_like_http(first_byte) {
-        match read_http_request(&inner, &rt.pool_id, &mut conn, &rt.username, &rt.password).await {
+        match read_http_request(
+            &inner,
+            &rt.pool_id,
+            &rt.members,
+            &mut conn,
+            &rt.username,
+            &rt.password,
+        )
+        .await
+        {
             Some(r) => r,
             None => {
                 finish_early(&rt, &user_traffic);
@@ -162,7 +171,15 @@ pub(crate) async fn handle_pool_connection(
             }
         }
     } else if first_byte == 0x05 {
-        match read_socks5_request(&inner, &rt.pool_id, &mut conn, &rt.username, &rt.password).await
+        match read_socks5_request(
+            &inner,
+            &rt.pool_id,
+            &rt.members,
+            &mut conn,
+            &rt.username,
+            &rt.password,
+        )
+        .await
         {
             Some(r) => r,
             None => {
@@ -191,6 +208,7 @@ pub(crate) async fn handle_pool_connection(
     }
 
     // Destination SSRF / ACL + per-account CIDR scope check BEFORE routing!
+    let mut pinned_ip = None;
     if !is_udp_assoc {
         if let Err(reason) = inner.proxy_acl.check_target(host, port) {
             rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
@@ -204,19 +222,22 @@ pub(crate) async fn handle_pool_connection(
             return;
         }
         if let Some(ref lease) = account_lease {
-            if let Err(reason) = lease.check_target_scope(host, port, None).await {
-                rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
-                inner.audit_event(
-                    AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
-                        .with_subject(format!("{host}:{port}"))
-                        .with_detail(&format!(
-                            "proxy_account_scope:{}:{reason}",
-                            lease.username()
-                        )),
-                );
-                send_client_denied(&mut conn, req.is_socks()).await;
-                finish_early(&rt, &user_traffic);
-                return;
+            match lease.check_target_scope(host, port, None).await {
+                Ok(ip) => pinned_ip = ip,
+                Err(reason) => {
+                    rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
+                    inner.audit_event(
+                        AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
+                            .with_subject(format!("{host}:{port}"))
+                            .with_detail(&format!(
+                                "proxy_account_scope:{}:{reason}",
+                                lease.username()
+                            )),
+                    );
+                    send_client_denied(&mut conn, req.is_socks()).await;
+                    finish_early(&rt, &user_traffic);
+                    return;
+                }
             }
         }
     }
@@ -244,7 +265,8 @@ pub(crate) async fn handle_pool_connection(
         }
         RouteAction::Node { node_uuid } => {
             if let Some(ref lease) = account_lease {
-                if !lease.check_node_scope(&node_uuid, Some(&rt.pool_id)) {
+                let is_member = rt.members.iter().any(|m| m == &node_uuid);
+                if !lease.check_egress_node(&node_uuid, &rt.pool_id, is_member) {
                     rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
                     send_client_denied(&mut conn, req.is_socks()).await;
                     finish_early(&rt, &user_traffic);
@@ -257,6 +279,7 @@ pub(crate) async fn handle_pool_connection(
                 conn,
                 req,
                 vec![node_uuid],
+                pinned_ip,
                 peer_ip,
                 user_traffic,
                 account_lease,
@@ -264,7 +287,7 @@ pub(crate) async fn handle_pool_connection(
             .await;
         }
         RouteAction::Pool => {
-            let candidates =
+            let mut candidates =
                 select_candidates(rt.strategy, &rt.members, &rt.rr_counter, |uuid| {
                     if inner.route_and_sender(uuid).is_some() {
                         Some(inner.rtt.snapshot(uuid).0)
@@ -272,6 +295,17 @@ pub(crate) async fn handle_pool_connection(
                         None
                     }
                 });
+            if let Some(ref lease) = account_lease {
+                let before = candidates.len();
+                candidates.retain(|u| lease.permits_egress_node(u, &rt.pool_id, true));
+                if before > 0 && candidates.is_empty() {
+                    lease.record_scope_denied();
+                    rt.rejected_hits.fetch_add(1, Ordering::Relaxed);
+                    send_client_denied(&mut conn, req.is_socks()).await;
+                    finish_early(&rt, &user_traffic);
+                    return;
+                }
+            }
             if candidates.is_empty() {
                 send_client_unavailable(&mut conn, req.is_socks()).await;
                 finish_early(&rt, &user_traffic);
@@ -283,6 +317,7 @@ pub(crate) async fn handle_pool_connection(
                 conn,
                 req,
                 candidates,
+                pinned_ip,
                 peer_ip,
                 user_traffic,
                 account_lease,
@@ -503,26 +538,49 @@ async fn handle_node_route(
     mut conn: TcpStream,
     req: ClientRequest,
     candidates: Vec<String>,
+    pinned_ip: Option<std::net::IpAddr>,
     peer_ip: Option<std::net::IpAddr>,
     user_traffic: Option<(Arc<ProxyAllowlistRegistry>, String)>,
     account_lease: Option<ProxyAccountLease>,
 ) {
     let local_ip = local_ip_of(&conn);
     let (cmd, addr_bytes) = match &req {
-        ClientRequest::Socks5 { cmd, raw_addr, .. } => (*cmd, raw_addr.clone()),
+        ClientRequest::Socks5 {
+            cmd,
+            port,
+            raw_addr,
+            ..
+        } => {
+            let bytes = if *cmd == 0x01 {
+                if let Some(ip) = pinned_ip {
+                    encode_socks_addr(&ip.to_string(), *port)
+                        .unwrap_or_else(|_| raw_addr.clone())
+                } else {
+                    raw_addr.clone()
+                }
+            } else {
+                raw_addr.clone()
+            };
+            (*cmd, bytes)
+        }
         ClientRequest::HttpConnect { host, port, .. }
-        | ClientRequest::HttpPlain { host, port, .. } => match encode_socks_addr(host, *port) {
-            Ok(b) => (0x01u8, b),
-            Err(_) => {
-                let _ = conn
-                    .write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                finish_early(rt, &user_traffic);
-                return;
+        | ClientRequest::HttpPlain { host, port, .. } => {
+            let dial_host = pinned_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| host.clone());
+            match encode_socks_addr(&dial_host, *port) {
+                Ok(b) => (0x01u8, b),
+                Err(_) => {
+                    let _ = conn
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    finish_early(rt, &user_traffic);
+                    return;
+                }
             }
-        },
+        }
     };
 
     let mut established = None;

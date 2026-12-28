@@ -276,16 +276,42 @@ impl WebhookRegistry {
         self.state.lock().unwrap().items.clone()
     }
 
+    pub(crate) fn validate_import_stored(&self, items: &[StoredWebhook]) -> Result<()> {
+        for w in items.iter().take(MAX_WEBHOOKS) {
+            validate_spec(
+                w.channel,
+                &w.url,
+                &w.chat_id,
+                &w.events,
+                self.allow_private_for_test,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn import_stored(&self, items: Vec<StoredWebhook>) -> Result<()> {
         let mut bounded = items;
         bounded.truncate(MAX_WEBHOOKS);
-        for w in &bounded {
-            parse_and_validate_url(&w.url, self.allow_private_for_test)?;
+        for w in &mut bounded {
+            w.url = w.url.trim().to_string();
+            w.chat_id = w.chat_id.trim().to_string();
+            w.cooldown_secs = w.cooldown_secs.min(MAX_COOLDOWN_SECS);
+            validate_spec(
+                w.channel,
+                &w.url,
+                &w.chat_id,
+                &w.events,
+                self.allow_private_for_test,
+            )?;
         }
         let mut g = self.state.lock().unwrap();
+        self.persist_locked(&bounded)?;
+        let keep_ids: HashSet<String> = bounded.iter().map(|w| w.id.clone()).collect();
+        g.stats.retain(|id, _| keep_ids.contains(id));
+        g.cooldowns.retain(|(id, _), _| keep_ids.contains(id));
         g.items = bounded;
         g.load_error = None;
-        self.persist_locked(&g.items)
+        Ok(())
     }
 
     pub fn create(&self, spec: CreateWebhookSpec) -> Result<WebhookView> {
@@ -297,6 +323,9 @@ impl WebhookRegistry {
             self.allow_private_for_test,
         )?;
         let mut g = self.state.lock().unwrap();
+        if let Some(err) = &g.load_error {
+            bail!("webhooks state file is corrupt/unreadable; refusing to overwrite: {err}");
+        }
         if g.items.len() >= MAX_WEBHOOKS {
             bail!("maximum webhooks ({MAX_WEBHOOKS}) reached");
         }
@@ -320,14 +349,19 @@ impl WebhookRegistry {
             cooldown_secs: spec.cooldown_secs.min(MAX_COOLDOWN_SECS),
             enabled: spec.enabled,
         };
-        g.items.push(stored.clone());
-        g.load_error = None;
-        self.persist_locked(&g.items)?;
-        Ok(to_view(&stored, None))
+        let view = to_view(&stored, None);
+        let mut next_items = g.items.clone();
+        next_items.push(stored);
+        self.persist_locked(&next_items)?;
+        g.items = next_items;
+        Ok(view)
     }
 
     pub fn update(&self, id: &str, patch: PatchWebhookSpec) -> Result<Option<WebhookView>> {
         let mut g = self.state.lock().unwrap();
+        if let Some(err) = &g.load_error {
+            bail!("webhooks state file is corrupt/unreadable; refusing to overwrite: {err}");
+        }
         let Some(pos) = g.items.iter().position(|w| w.id == id) else {
             return Ok(None);
         };
@@ -363,22 +397,30 @@ impl WebhookRegistry {
             &next.events,
             self.allow_private_for_test,
         )?;
-        g.items[pos] = next.clone();
-        self.persist_locked(&g.items)?;
         let stats = g.stats.get(&next.id).cloned();
-        Ok(Some(to_view(&next, stats.as_ref())))
+        let view = to_view(&next, stats.as_ref());
+        let mut next_items = g.items.clone();
+        next_items[pos] = next;
+        self.persist_locked(&next_items)?;
+        g.items = next_items;
+        Ok(Some(view))
     }
 
     pub fn delete(&self, id: &str) -> Result<bool> {
         let mut g = self.state.lock().unwrap();
-        let before = g.items.len();
-        g.items.retain(|w| w.id != id);
-        if g.items.len() == before {
+        if let Some(err) = &g.load_error {
+            bail!("webhooks state file is corrupt/unreadable; refusing to overwrite: {err}");
+        }
+        let mut next_items = g.items.clone();
+        let before = next_items.len();
+        next_items.retain(|w| w.id != id);
+        if next_items.len() == before {
             return Ok(false);
         }
+        self.persist_locked(&next_items)?;
+        g.items = next_items;
         g.stats.remove(id);
         g.cooldowns.retain(|(wid, _), _| wid != id);
-        self.persist_locked(&g.items)?;
         Ok(true)
     }
 

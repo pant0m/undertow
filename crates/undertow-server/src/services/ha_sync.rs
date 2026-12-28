@@ -10,6 +10,7 @@
 
 mod client;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,21 +22,34 @@ use tracing::{info, warn};
 use undertow_protocol::fleet::FleetStateSnapshot;
 use undertow_transport::{
     chacha_open_random_nonce, chacha_seal_random_nonce, hkdf_sha256, parse_ed25519_pubkey_hex,
-    verify_ed25519_signature, IdentityKeyPair, Sha256Hasher, ED25519_SIGNATURE_LEN,
+    validate_private_file, verify_ed25519_signature, write_private_file, IdentityKeyPair,
+    Sha256Hasher, ED25519_SIGNATURE_LEN,
 };
 use zeroize::Zeroizing;
 
 use crate::app::ControllerInner;
 use crate::audit::{AuditAction, AuditEvent, AuditOutcome};
+use crate::services::desired_cascades::DesiredCascadeRegistry;
+use crate::services::desired_tunnels::DesiredTunnelRegistry;
+use crate::services::listeners::ServerListenerRegistry;
 use crate::services::proxy_accounts::PersistedProxyAccounts;
-use crate::services::proxy_acl::ProxyAclPolicy;
+use crate::services::proxy_acl::{ProxyAclPolicy, ProxyAclRegistry};
+use crate::services::proxy_pool::ProxyPoolRegistry;
 use crate::services::webhooks::{redact_webhook_url, StoredWebhook};
 
 use client::fetch_remote_bundle;
 
 const HA_BUNDLE_SCHEMA_VERSION: u32 = 1;
+const HA_STATE_FILE_VERSION: u32 = 1;
 const MAX_PAST_SKEW_SECS: u64 = 300;
 const MAX_FUTURE_SKEW_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedHaRevisions {
+    version: u32,
+    applied_revision: u64,
+    exported_revision: u64,
+}
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -183,31 +197,58 @@ struct HaState {
 /// Cohesive owner of HA controller role, signed bundle replication, and promotion lifecycle.
 pub struct HaSyncManager {
     config: HaConfig,
+    state_path: Option<PathBuf>,
     aead_key: Zeroizing<[u8; 32]>,
     export_rev: AtomicU64,
     sync_lock: tokio::sync::Mutex<()>,
+    apply_op_lock: Mutex<()>,
     state: Mutex<HaState>,
 }
 
 impl HaSyncManager {
-    pub fn new(server_identity: &IdentityKeyPair, config: HaConfig) -> Self {
+    pub fn new(
+        server_identity: &IdentityKeyPair,
+        config: HaConfig,
+        state_path: Option<PathBuf>,
+    ) -> Self {
         let aead_key = derive_ha_aead_key(server_identity);
-        let init_rev = now_unix_secs().max(1);
+        let (persisted_applied, persisted_exported) = state_path
+            .as_deref()
+            .and_then(|p| load_ha_revisions(p).ok())
+            .unwrap_or((0, 0));
+        let init_rev = now_unix_secs().max(persisted_exported).max(persisted_applied).max(1);
         let role = config.role;
         Self {
             config,
+            state_path,
             aead_key,
             export_rev: AtomicU64::new(init_rev),
             sync_lock: tokio::sync::Mutex::new(()),
+            apply_op_lock: Mutex::new(()),
             state: Mutex::new(HaState {
                 role,
-                applied_revision: 0,
+                applied_revision: persisted_applied,
                 last_sync_ok_ms: None,
                 consecutive_failures: 0,
                 last_error: None,
                 promoted_at_ms: None,
             }),
         }
+    }
+
+    fn persist_revisions(&self, applied_revision: u64, exported_revision: u64) -> Result<()> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        let doc = PersistedHaRevisions {
+            version: HA_STATE_FILE_VERSION,
+            applied_revision,
+            exported_revision,
+        };
+        let mut bytes = serde_json::to_vec_pretty(&doc)?;
+        bytes.push(b'\n');
+        write_private_file(path, &bytes).map_err(|e| anyhow::anyhow!(e))?;
+        Ok(())
     }
 
     pub fn role(&self) -> HaRole {
@@ -269,6 +310,8 @@ impl HaSyncManager {
             webhooks: inner.webhooks.export_stored(),
         };
         let bundle_revision = self.export_rev.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        let applied_rev = self.state.lock().unwrap().applied_revision;
+        let _ = self.persist_revisions(applied_rev, bundle_revision);
         let root_id = inner.security.server_identity();
         let root_pub_hex = root_id.public_key_hex();
         let aad = bundle_aad(
@@ -309,6 +352,7 @@ impl HaSyncManager {
         inner: &ControllerInner,
         bundle: &HaSyncBundle,
     ) -> Result<HaSyncApplySummary> {
+        let _op = self.apply_op_lock.lock().unwrap();
         if self.role() != HaRole::Standby {
             bail!("only a Standby controller may apply incoming HA sync bundles");
         }
@@ -388,15 +432,35 @@ impl HaSyncManager {
             .map_err(|e| anyhow::anyhow!("decrypt HA config payload failed: {e}"))?;
         let payload: HaConfigPayload = serde_json::from_slice(&plain)?;
 
-        let mut fleet_merged = false;
-        if let (Some(fleet), Some(snap_hex)) =
+        // Pre-validate ALL 8 subsystems before mutating any state (P0-6 atomicity).
+        let parsed_fleet_snap = if let (Some(fleet), Some(snap_hex)) =
             (&inner.config.fleet_registry, &bundle.fleet_snapshot_hex)
         {
             let snap = FleetStateSnapshot::from_hex(snap_hex)
                 .map_err(|e| anyhow::anyhow!("parse HA fleet snapshot failed: {e}"))?;
-            fleet
-                .import_snapshot(&snap)
+            let (_, _, _, _, conflicts, _) = fleet
+                .preview_snapshot(&snap)
                 .map_err(anyhow::Error::msg)?;
+            if conflicts > 0 {
+                bail!("refusing HA fleet snapshot with {conflicts} identity binding conflicts");
+            }
+            Some(snap)
+        } else {
+            None
+        };
+        DesiredTunnelRegistry::validate_ha_json(&payload.desired_tunnels_json)?;
+        DesiredCascadeRegistry::validate_ha_json(&payload.desired_cascades_json)?;
+        ServerListenerRegistry::validate_ha_json(&payload.listeners_json)?;
+        ProxyPoolRegistry::validate_ha_json(&payload.proxy_pools_json)?;
+        ProxyAclRegistry::validate_policy(&payload.proxy_acl).map_err(anyhow::Error::msg)?;
+        inner
+            .proxy_accounts
+            .validate_import_persisted(&payload.proxy_accounts)?;
+        inner.webhooks.validate_import_stored(&payload.webhooks)?;
+
+        let mut fleet_merged = false;
+        if let (Some(fleet), Some(snap)) = (&inner.config.fleet_registry, parsed_fleet_snap) {
+            fleet.import_snapshot(&snap).map_err(anyhow::Error::msg)?;
             fleet_merged = true;
         }
 
@@ -416,6 +480,10 @@ impl HaSyncManager {
         let webhooks_count = payload.webhooks.len();
         inner.webhooks.import_stored(payload.webhooks)?;
 
+        self.export_rev
+            .fetch_max(bundle.bundle_revision, Ordering::AcqRel);
+        let next_exp = self.export_rev.load(Ordering::Acquire);
+        self.persist_revisions(bundle.bundle_revision, next_exp)?;
         {
             let mut g = self.state.lock().unwrap();
             g.applied_revision = bundle.bundle_revision;
@@ -423,8 +491,6 @@ impl HaSyncManager {
             g.consecutive_failures = 0;
             g.last_error = None;
         }
-        self.export_rev
-            .fetch_max(bundle.bundle_revision, Ordering::AcqRel);
         inner
             .telemetry
             .record_ha_sync_ok(bundle.bundle_revision, now_secs);
@@ -512,6 +578,7 @@ impl HaSyncManager {
         inner: &Arc<ControllerInner>,
         trigger: &str,
     ) -> Result<HaStatusView> {
+        let _op = self.apply_op_lock.lock().unwrap();
         {
             let mut g = self.state.lock().unwrap();
             if g.role != HaRole::Standby {
@@ -568,6 +635,19 @@ pub(crate) fn spawn_ha_sync_worker(inner: Arc<ControllerInner>) {
             }
         }
     });
+}
+
+fn load_ha_revisions(path: &std::path::Path) -> Result<(u64, u64)> {
+    if !path.exists() {
+        return Ok((0, 0));
+    }
+    validate_private_file(path).map_err(anyhow::Error::new)?;
+    let raw = std::fs::read_to_string(path)?;
+    let doc: PersistedHaRevisions = serde_json::from_str(&raw)?;
+    if doc.version != HA_STATE_FILE_VERSION {
+        bail!("unsupported ha_state.json version {}", doc.version);
+    }
+    Ok((doc.applied_revision, doc.exported_revision))
 }
 
 fn derive_ha_aead_key(id: &IdentityKeyPair) -> Zeroizing<[u8; 32]> {

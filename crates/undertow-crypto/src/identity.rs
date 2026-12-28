@@ -134,9 +134,9 @@ pub fn verify_hmac_sha256(key: &[u8], data: &[u8], expected_tag: &[u8]) -> bool 
     hmac::verify(&k, data, expected_tag).is_ok()
 }
 
-/// Derives a 32-byte PBKDF2-HMAC-SHA256 password hash (iterations clamped to >= 10_000).
+/// Derives a 32-byte PBKDF2-HMAC-SHA256 password hash (iterations clamped to 10_000..=1_000_000).
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let iters = std::num::NonZeroU32::new(iterations.max(10_000)).unwrap();
+    let iters = std::num::NonZeroU32::new(iterations.clamp(10_000, 1_000_000)).unwrap();
     let mut out = [0u8; 32];
     pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iters, salt, password, &mut out);
     out
@@ -149,7 +149,7 @@ pub fn verify_pbkdf2_hmac_sha256(
     iterations: u32,
     expected: &[u8; 32],
 ) -> bool {
-    let Some(iters) = std::num::NonZeroU32::new(iterations.max(10_000)) else {
+    let Some(iters) = std::num::NonZeroU32::new(iterations.clamp(10_000, 1_000_000)) else {
         return false;
     };
     pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, iters, salt, password, expected).is_ok()

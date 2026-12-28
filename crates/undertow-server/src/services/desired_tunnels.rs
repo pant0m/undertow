@@ -670,7 +670,9 @@ pub(crate) fn spawn_ttl_reaper(inner: Arc<ControllerInner>) {
 /// Spawns automatic replay of persisted `auto_restore = true` rules for `node_uuid`
 /// after the node has passed E2E/identity verification and reported `MyInfo`.
 pub(crate) fn maybe_restore_for_node(inner: Arc<ControllerInner>, node_uuid: String) {
-    if !inner.desired_tunnels.is_auto_restore_enabled() {
+    if !inner.desired_tunnels.is_auto_restore_enabled()
+        || inner.ha_sync.role() == crate::services::ha_sync::HaRole::Standby
+    {
         return;
     }
     if inner.security.is_revoked(Some(&node_uuid), None) {

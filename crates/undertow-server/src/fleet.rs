@@ -214,11 +214,11 @@ impl FleetRegistry {
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.read_only.load(Ordering::Relaxed)
+        self.read_only.load(Ordering::Acquire)
     }
 
     pub fn set_read_only(&self, ro: bool) {
-        self.read_only.store(ro, Ordering::Relaxed);
+        self.read_only.store(ro, Ordering::Release);
     }
 
     pub fn revocation_source(&self) -> RevocationSource {
@@ -242,7 +242,7 @@ impl FleetRegistry {
     }
 
     fn ensure_writable(&self) -> Result<(), String> {
-        if self.read_only.load(Ordering::Relaxed) {
+        if self.read_only.load(Ordering::Acquire) {
             return Err("fleet registry is in read-only cold-standby mode".into());
         }
         Ok(())
@@ -462,6 +462,7 @@ impl FleetRegistry {
         serial: Option<u64>,
         pubkey: Option<[u8; 32]>,
     ) -> Result<bool, String> {
+        self.ensure_writable()?;
         self.revocation.add_entries(Some(uuid), pubkey, serial);
         let mut inner = self.inner.lock().unwrap();
         inner.revision = inner.revision.saturating_add(1);
@@ -479,7 +480,7 @@ impl FleetRegistry {
             inner.revision,
             inner.nodes.len(),
             inner.used_enroll_serials.len(),
-            self.read_only.load(Ordering::Relaxed),
+            self.read_only.load(Ordering::Acquire),
             self.enroll_enabled,
             self.state_file.is_some(),
         )

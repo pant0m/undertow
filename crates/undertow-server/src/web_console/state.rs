@@ -228,10 +228,30 @@ impl WebState {
 
     /// Authenticates a state-changing request (`POST`/`PUT`/`PATCH`/`DELETE`), enforcing mode gate,
     /// Origin/Fetch-Metadata, session CSRF token (for Cookie auth), and locked RBAC role.
+    /// Rejects non-HA write mutations while controller is in `HaRole::Standby` (P0-4).
     pub fn authenticate_mutation(
         &self,
         headers: &HeaderMap,
         min_role: OperatorRole,
+    ) -> Result<Principal, ApiError> {
+        self.authenticate_mutation_inner(headers, min_role, false)
+    }
+
+    /// Same as `authenticate_mutation`, but allowed on `HaRole::Standby` for HA control-plane actions
+    /// (`sync-now`, `apply-bundle`, `promote`).
+    pub fn authenticate_ha_mutation(
+        &self,
+        headers: &HeaderMap,
+        min_role: OperatorRole,
+    ) -> Result<Principal, ApiError> {
+        self.authenticate_mutation_inner(headers, min_role, true)
+    }
+
+    fn authenticate_mutation_inner(
+        &self,
+        headers: &HeaderMap,
+        min_role: OperatorRole,
+        allow_standby: bool,
     ) -> Result<Principal, ApiError> {
         if !self.mode.allows_manage() {
             return Err(ApiError::read_only());
@@ -262,6 +282,12 @@ impl WebState {
             }
         }
         principal.require_manage(self.mode, min_role)?;
+        if !allow_standby && self.controller.ha_role() == crate::services::ha_sync::HaRole::Standby {
+            return Err(ApiError::conflict(
+                "ha_standby_readonly",
+                "当前控制端处于 HA 热备只读模式，禁止直接修改配置；请先在主控修改或将本机提升为主控。",
+            ));
+        }
         Ok(principal)
     }
 

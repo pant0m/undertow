@@ -40,6 +40,7 @@ pub(crate) fn extract_basic_creds(header_val: Option<&str>) -> Option<(String, S
 impl ProxyAccountRegistry {
     /// Evaluates proxy authentication against static listener/pool credentials AND the
     /// multi-tenant `ProxyAccountRegistry`, enforcing enabled/expiry/scope/quota/concurrency.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn authenticate_connection(
         self: &Arc<Self>,
         inner: &ControllerInner,
@@ -48,6 +49,7 @@ impl ProxyAccountRegistry {
         provided: Option<(&str, &str)>,
         node_uuid: Option<&str>,
         pool_id: Option<&str>,
+        pool_members: &[String],
     ) -> ProxyAuthOutcome {
         let has_static = !static_user.is_empty() || !static_pass.is_empty();
         let require_acct = self.require_auth();
@@ -84,8 +86,7 @@ impl ProxyAccountRegistry {
             );
             let cached_ok = g.auth_cache.contains(&cache_tag);
             (
-                entry.stored.enabled,
-                entry.stored.expires_at_ms,
+                entry.stored.id.clone(),
                 entry.stored.salt_hex.clone(),
                 entry.stored.hash_hex.clone(),
                 entry.stored.iterations,
@@ -95,15 +96,14 @@ impl ProxyAccountRegistry {
             )
         };
 
-        let (enabled, expires_at_ms, salt_hex, hash_hex, iterations, rt, cache_tag, cached_ok) =
-            snapshot;
+        let (acct_id, salt_hex, hash_hex, iterations, snap_rt, cache_tag, cached_ok) = snapshot;
 
         // Verify password (cache hit or bounded off-thread PBKDF2-HMAC-SHA256 outside the lock!).
         let pw_ok = if cached_ok {
             true
         } else {
             let Ok(_pbkdf2_permit) = self.pbkdf2_sem.clone().try_acquire_owned() else {
-                rt.denied_conns.fetch_add(1, Ordering::Relaxed);
+                snap_rt.denied_conns.fetch_add(1, Ordering::Relaxed);
                 self.telemetry.record_account_deny(AccountDenyReason::Auth);
                 return ProxyAuthOutcome::Denied("proxy authentication concurrency limit reached");
             };
@@ -117,28 +117,44 @@ impl ProxyAccountRegistry {
                 return ProxyAuthOutcome::AuthRequired;
             };
             let pass_bytes = p.as_bytes().to_vec();
-            let ok = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 verify_pbkdf2_hmac_sha256(&pass_bytes, &salt, iterations, &expected)
             })
             .await
-            .unwrap_or(false);
-            if ok {
-                let mut g = self.state.lock().unwrap();
+            .unwrap_or(false)
+        };
+
+        if !pw_ok {
+            snap_rt.denied_conns.fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_account_deny(AccountDenyReason::Auth);
+            return ProxyAuthOutcome::AuthRequired;
+        }
+
+        // Re-check live account state under lock after off-thread PBKDF2 to close TOCTOU window (P1-2).
+        let (enabled, expires_at_ms, rt) = {
+            let mut g = self.state.lock().unwrap();
+            let Some(entry) = g.by_id.get(&acct_id) else {
+                self.telemetry.record_account_deny(AccountDenyReason::Auth);
+                return ProxyAuthOutcome::AuthRequired;
+            };
+            if entry.stored.salt_hex != salt_hex {
+                // Password rotated mid-flight: force re-authentication against new hash.
+                self.telemetry.record_account_deny(AccountDenyReason::Auth);
+                return ProxyAuthOutcome::AuthRequired;
+            }
+            let enabled = entry.stored.enabled;
+            let exp = entry.stored.expires_at_ms;
+            let rt = entry.runtime.clone();
+            if !cached_ok && enabled {
                 if g.auth_cache.len() >= AUTH_CACHE_MAX {
                     g.auth_cache.clear();
                 }
                 g.auth_cache.insert(cache_tag);
             }
-            ok
+            (enabled, exp, rt)
         };
 
-        if !pw_ok {
-            rt.denied_conns.fetch_add(1, Ordering::Relaxed);
-            self.telemetry.record_account_deny(AccountDenyReason::Auth);
-            return ProxyAuthOutcome::AuthRequired;
-        }
-
-        if !enabled {
+        if !enabled || rt.revoked.load(Ordering::Acquire) {
             rt.denied_conns.fetch_add(1, Ordering::Relaxed);
             self.telemetry.record_account_deny(AccountDenyReason::Auth);
             return ProxyAuthOutcome::Denied("proxy account is disabled");
@@ -154,7 +170,7 @@ impl ProxyAccountRegistry {
             }
         }
 
-        if !rt.permits_node_or_pool(node_uuid, pool_id) {
+        if !rt.permits_entry(node_uuid, pool_id, pool_members) {
             rt.denied_conns.fetch_add(1, Ordering::Relaxed);
             self.telemetry.record_account_deny(AccountDenyReason::Scope);
             return ProxyAuthOutcome::Denied("proxy account not permitted on this node or pool");

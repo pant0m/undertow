@@ -349,18 +349,20 @@ pub(crate) async fn start_socks(
                     }
                 };
 
+                let inspect_socks =
+                    inner.proxy_acl.is_enabled() || inner.proxy_accounts.has_active_accounts();
                 let negotiated = if super::http_proxy::looks_like_http(first_byte) {
                     super::http_proxy::negotiate_http_proxy(
                         &inner, conn, &tx, rx, &node_uuid, &route, seq, &username, &password,
                     )
                     .await
-                } else if first_byte == 0x05
-                    && (inner.proxy_acl.is_enabled() || inner.proxy_accounts.has_active_accounts())
-                {
+                } else if first_byte == 0x05 && inspect_socks {
                     super::http_proxy::negotiate_acl_socks5(
                         &inner, conn, &tx, rx, &node_uuid, &route, seq, &username, &password,
                     )
                     .await
+                } else if inspect_socks {
+                    None
                 } else {
                     Some((conn, rx, Bytes::new(), Bytes::new(), false, None))
                 };

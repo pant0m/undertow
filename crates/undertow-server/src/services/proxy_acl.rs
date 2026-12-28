@@ -267,6 +267,11 @@ impl ProxyAclRegistry {
         }
     }
 
+    pub fn validate_policy(policy: &ProxyAclPolicy) -> Result<(), String> {
+        let _ = CompiledPolicy::compile(policy.clone(), 1, None)?;
+        Ok(())
+    }
+
     pub fn is_enabled(&self) -> bool {
         let g = self.policy.read().unwrap();
         g.raw.enabled || g.load_error.is_some()

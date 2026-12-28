@@ -149,19 +149,19 @@ window.UTViews.security = function (st, h) {
       proxy_account_deleted: '删除代理租户账号',
       webhook_updated: '更新告警 Webhook',
       webhook_deleted: '删除告警 Webhook',
-      webhook_tested: '测试发送告警 Webhook',
-      ha_bundle_applied: '应用 HA 同步状态包'
+      webhook_tested: '测试发送告警 Webhook'
     };
     if (map[d]) return map[d];
     if (d.startsWith('proxy_account_created:')) return '新建代理租户账号';
     if (d.startsWith('proxy_account_updated:')) return '更新代理租户账号';
     if (d.startsWith('proxy_account_usage_reset:')) return '清零代理租户流量';
+    if (d.startsWith('proxy_account_quota_exceeded:')) return '代理租户流量配额耗尽';
     if (d.startsWith('webhook_created:')) return '添加告警 Webhook';
     if (d.startsWith('ha_promoted_to_primary:')) return '热备提升为主控 (' + d.slice(23) + ')';
     if (d.startsWith('ha_manual_sync_ok:')) return 'HA 手动同步完成 (' + d.slice(18) + ')';
+    if (d.startsWith('ha_bundle_applied:')) return '应用 HA 同步状态包 (' + d.slice(18) + ')';
     if (d.startsWith('ha_sync_failed:')) return 'HA 同步失败';
     if (d.startsWith('pool_failover')) return '代理池成员故障转移';
-    if (d.startsWith('quota_exceeded')) return '代理租户流量配额耗尽';
     if (d.startsWith('web_listener_added:')) return '新增动态监听 (' + d.split(':')[1].toUpperCase() + ')';
     if (d.startsWith('server_listener_started:')) return '启动监听 (' + d.split(':')[1].toUpperCase() + ')';
     if (d.startsWith('web_active_dial_added:')) return '新增主动连入 (' + d.split(':')[1].toUpperCase() + ')';

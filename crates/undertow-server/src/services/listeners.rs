@@ -246,6 +246,14 @@ impl ServerListenerRegistry {
         })?)
     }
 
+    pub(crate) fn validate_ha_json(raw: &str) -> Result<()> {
+        let doc: ListenersStateFile = serde_json::from_str(raw)?;
+        if doc.version != LISTENERS_STATE_VERSION {
+            anyhow::bail!("unsupported listeners HA payload version {}", doc.version);
+        }
+        Ok(())
+    }
+
     /// Stages HA-synced dynamic listeners & dials on Standby until promotion.
     pub(crate) fn stage_ha_json(&self, raw: &str) -> Result<usize> {
         let doc: ListenersStateFile = serde_json::from_str(raw)?;

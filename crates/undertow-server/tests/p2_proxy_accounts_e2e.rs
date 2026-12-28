@@ -335,6 +335,21 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
         Err(0x02) // RFC 1928 REP=0x02 Connection not allowed by ruleset
     );
 
+    // 5b. P0-3 regression: allowed_nodes=[pool_id, "other_node"] MUST NOT allow egress via n1!
+    let create_scoped = serde_json::json!({
+        "username": "pool_node_scoped",
+        "password": "scopedpassword123",
+        "allowed_nodes": [pool.id, "deadbeef00"],
+    })
+    .to_string();
+    let (c_sc, _) = api_req(web.local_addr, "POST", "/api/v1/proxy-accounts", adm_tok, Some(&create_scoped)).await;
+    assert_eq!(c_sc, 201);
+    assert_eq!(
+        http_connect_echo(pool_addr, echo_addr, Some(("pool_node_scoped", "scopedpassword123")), b"hi").await,
+        Err(403),
+        "explicit node allowlist must restrict pool egress even when pool_id is listed"
+    );
+
     // 6. Persistence across restart: flush, stop controller, restart with same server.id -> accounts & policy survive!
     n1.shutdown();
     ctrl.shutdown();
@@ -345,7 +360,7 @@ async fn p2_proxy_accounts_quota_expiry_scope_conns_persistence_and_rbac_e2e() {
     let ctrl2 = Controller::start(cfg2).await.unwrap();
     assert!(ctrl2.proxy_accounts_require_auth());
     let loaded = ctrl2.list_proxy_accounts();
-    assert_eq!(loaded.len(), 3);
+    assert_eq!(loaded.len(), 4);
     assert!(loaded.iter().any(|a| a.username == "alice"));
     ctrl2.shutdown();
 }

@@ -345,6 +345,17 @@ impl ProxyPoolRegistry {
         })?)
     }
 
+    pub(crate) fn validate_ha_json(raw: &str) -> Result<()> {
+        let doc: StoredPoolsFile = serde_json::from_str(raw)?;
+        if doc.version != POOLS_STATE_VERSION {
+            bail!("unsupported proxy pools HA payload version {}", doc.version);
+        }
+        for p in doc.pools.iter().take(MAX_PROXY_POOLS) {
+            let _ = PoolRouter::compile(&p.rules).map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+
     /// Stages HA-synced proxy pools on Standby without immediately binding conflicting ports.
     pub(crate) fn stage_ha_json(&self, raw: &str) -> Result<usize> {
         let doc: StoredPoolsFile = serde_json::from_str(raw)?;

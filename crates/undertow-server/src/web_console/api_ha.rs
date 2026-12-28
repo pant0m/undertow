@@ -43,7 +43,7 @@ pub async fn post_ha_sync_now(
     State(st): State<SharedWebState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
+    let p = st.authenticate_ha_mutation(&headers, OperatorRole::Admin)?;
     let summary = st
         .controller
         .ha_sync_once()
@@ -65,7 +65,7 @@ pub async fn post_ha_apply_bundle(
     headers: HeaderMap,
     Json(bundle): Json<HaSyncBundle>,
 ) -> Result<Json<Value>, ApiError> {
-    let p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
+    let p = st.authenticate_ha_mutation(&headers, OperatorRole::Admin)?;
     let summary = st
         .controller
         .apply_ha_bundle(&bundle)
@@ -85,7 +85,7 @@ pub async fn post_ha_promote(
     State(st): State<SharedWebState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let p = st.authenticate_mutation(&headers, OperatorRole::Admin)?;
+    let p = st.authenticate_ha_mutation(&headers, OperatorRole::Admin)?;
     let status = st
         .controller
         .promote_ha_to_primary(&format!("manual:{}", p.actor))

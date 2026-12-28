@@ -186,6 +186,14 @@ impl DesiredCascadeRegistry {
         })?)
     }
 
+    pub(crate) fn validate_ha_json(raw: &str) -> Result<()> {
+        let doc: StoredCascadeFile = serde_json::from_str(raw)?;
+        if doc.version != CASCADES_STATE_VERSION {
+            anyhow::bail!("unsupported cascades HA payload version {}", doc.version);
+        }
+        Ok(())
+    }
+
     pub(crate) fn import_ha_json(&self, raw: &str) -> Result<usize> {
         let doc: StoredCascadeFile = serde_json::from_str(raw)?;
         if doc.version != CASCADES_STATE_VERSION {
@@ -455,7 +463,9 @@ pub(crate) async fn send_connect_to_node(
 /// online (`MyInfo`). Stale `connect` rules whose target child has already failed over to another
 /// healthy parent are automatically marked `Superseded` and skipped.
 pub(crate) fn maybe_restore_for_node(inner: Arc<ControllerInner>, node_uuid: String) {
-    if !inner.desired_cascades.is_auto_restore_enabled() {
+    if !inner.desired_cascades.is_auto_restore_enabled()
+        || inner.ha_sync.role() == crate::services::ha_sync::HaRole::Standby
+    {
         return;
     }
     if inner.security.is_revoked(Some(&node_uuid), None) {

@@ -150,7 +150,12 @@ async fn p2_observability_prometheus_series_ssrf_and_webhooks_e2e() {
             "https://127.0.0.1/hook",
             "https://169.254.169.254/latest/meta-data/",
             "https://[::ffff:127.0.0.1]/hook",
+            "https://[64:ff9b::169.254.169.254]/hook",
+            "https://[2002:7f00:1::1]/hook",
+            "https://[2001:0::1]/hook",
             "https://localhost/hook",
+            "https://localhost./hook",
+            "https://example.com/a你好世界你好",
         ] {
             let payload = serde_json::json!({
                 "name": "bad",
@@ -315,8 +320,8 @@ async fn p2_observability_prometheus_series_ssrf_and_webhooks_e2e() {
     for (ch, url, chat_id, expect_key) in [
         ("feishu", format!("http://{mock_addr}/feishu"), "", "\"msg_type\":\"text\""),
         ("dingtalk", format!("http://{mock_addr}/dingtalk?access_token=dt"), "", "\"msgtype\":\"text\""),
-        ("telegram", format!("http://{mock_addr}/bot123:ABC/sendMessage"), "-100999", "\"chat_id\":\"-100999\""),
-        ("slack", format!("http://{mock_addr}/slack"), "", "\"text\":"),
+        ("telegram", format!("http://{mock_addr}/BOT123:ABC/sendMessage"), "-100999", "\"chat_id\":\"-100999\""),
+        ("slack", format!("http://{mock_addr}/slackToken123"), "", "\"text\":"),
     ] {
         let p = serde_json::json!({
             "name": format!("ch-{ch}"),
@@ -331,6 +336,9 @@ async fn p2_observability_prometheus_series_ssrf_and_webhooks_e2e() {
         assert_eq!(cc, 201, "create {ch} failed: {bc}");
         if ch == "telegram" {
             assert!(!bc.contains("123:ABC"), "telegram bot token must be redacted!");
+        }
+        if ch == "slack" {
+            assert!(!bc.contains("slackToken123"), "single-segment webhook path secret must be redacted!");
         }
         let wid = serde_json::from_str::<serde_json::Value>(&bc).unwrap()["id"]
             .as_str()

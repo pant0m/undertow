@@ -67,12 +67,40 @@ pub struct TelemetrySeriesView {
 }
 
 #[derive(Default)]
+struct MonotonicTracker {
+    last_live: u64,
+    total: u64,
+}
+
+impl MonotonicTracker {
+    fn observe(&mut self, live: u64) -> u64 {
+        // Live sum may decrease when a tunnel/pool/node closes: saturating_sub preserves monotonicity.
+        let delta = live.saturating_sub(self.last_live);
+        self.last_live = live;
+        self.total = self.total.saturating_add(delta);
+        self.total
+    }
+}
+
+#[derive(Default)]
+struct MonotonicMetrics {
+    reconnects: MonotonicTracker,
+    traffic_tx: [MonotonicTracker; 5],
+    traffic_rx: [MonotonicTracker; 5],
+    pool_decisions: [MonotonicTracker; 4],
+    rtt_buckets: [u64; 9],
+    rtt_sum: u64,
+    rtt_count: u64,
+}
+
+#[derive(Default)]
 struct SeriesState {
     points: VecDeque<TelemetrySample>,
     last_ts_ms: u64,
     last_tx_bytes: u64,
     last_rx_bytes: u64,
     last_denials: u64,
+    mono: MonotonicMetrics,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -365,6 +393,7 @@ impl TelemetryRegistry {
         g.last_tx_bytes = live.total_tx;
         g.last_rx_bytes = live.total_rx;
         g.last_denials = denials;
+        Self::fold_monotonic_locked(&mut g.mono, &live, true);
 
         if g.points.len() >= MAX_SERIES_POINTS {
             g.points.pop_front();
@@ -379,6 +408,31 @@ impl TelemetryRegistry {
             rtt_p95_ms: percentile(&live.rtts_ms, 95),
             policy_denials: denials_delta,
         });
+    }
+
+    fn fold_monotonic_locked(m: &mut MonotonicMetrics, live: &LiveSnapshot, observe_rtt: bool) {
+        let _ = m.reconnects.observe(live.total_reconnects);
+        let txs = [live.socks_tx, live.fwd_tx, live.bwd_tx, live.pool_tx, live.tun_tx];
+        let rxs = [live.socks_rx, live.fwd_rx, live.bwd_rx, live.pool_rx, live.tun_rx];
+        for i in 0..5 {
+            let _ = m.traffic_tx[i].observe(txs[i]);
+            let _ = m.traffic_rx[i].observe(rxs[i]);
+        }
+        let pd = [live.pool_member_hits, live.pool_direct, live.pool_reject, live.pool_limit];
+        for (slot, val) in m.pool_decisions.iter_mut().zip(pd) {
+            let _ = slot.observe(val);
+        }
+        if observe_rtt {
+            for &ms in &live.rtts_ms {
+                for (bi, &b) in RTT_BUCKETS_MS.iter().enumerate() {
+                    if ms <= b {
+                        m.rtt_buckets[bi] = m.rtt_buckets[bi].saturating_add(1);
+                    }
+                }
+                m.rtt_sum = m.rtt_sum.saturating_add(ms);
+                m.rtt_count = m.rtt_count.saturating_add(1);
+            }
+        }
     }
 
     pub fn series_view(&self, inner: &ControllerInner) -> TelemetrySeriesView {
@@ -411,6 +465,20 @@ impl TelemetryRegistry {
     /// Renders bounded-cardinality Prometheus exposition format (`version=0.0.4`).
     pub fn render_prometheus(&self, inner: &ControllerInner) -> String {
         let live = self.collect_live(inner);
+        let (reconnects_total, tx_totals, rx_totals, pool_dec, rtt_buckets, rtt_sum, rtt_count) = {
+            let mut g = self.series.lock().unwrap();
+            Self::fold_monotonic_locked(&mut g.mono, &live, false);
+            let m = &g.mono;
+            (
+                m.reconnects.total,
+                std::array::from_fn::<u64, 5, _>(|i| m.traffic_tx[i].total),
+                std::array::from_fn::<u64, 5, _>(|i| m.traffic_rx[i].total),
+                std::array::from_fn::<u64, 4, _>(|i| m.pool_decisions[i].total),
+                m.rtt_buckets,
+                m.rtt_sum,
+                m.rtt_count,
+            )
+        };
         let mut out = String::with_capacity(4096);
 
         let _ = writeln!(out, "# HELP undertow_up Whether the Undertow controller process is up.");
@@ -427,19 +495,17 @@ impl TelemetryRegistry {
 
         let _ = writeln!(out, "# HELP undertow_nodes_reconnects_total Cumulative observed node reconnects.");
         let _ = writeln!(out, "# TYPE undertow_nodes_reconnects_total counter");
-        let _ = writeln!(out, "undertow_nodes_reconnects_total {}", live.total_reconnects);
+        let _ = writeln!(out, "undertow_nodes_reconnects_total {reconnects_total}");
 
-        // Node RTT latency histogram with fixed buckets (bounded cardinality).
-        let _ = writeln!(out, "# HELP undertow_node_rtt_ms Measured RTT distribution across online nodes.");
+        // Cumulative node RTT latency histogram with fixed buckets (strictly monotonic).
+        let _ = writeln!(out, "# HELP undertow_node_rtt_ms Cumulative sampled RTT distribution across online nodes.");
         let _ = writeln!(out, "# TYPE undertow_node_rtt_ms histogram");
-        for b in RTT_BUCKETS_MS {
-            let count = live.rtts_ms.iter().filter(|&&v| v <= b).count();
-            let _ = writeln!(out, "undertow_node_rtt_ms_bucket{{le=\"{b}\"}} {count}");
+        for (i, b) in RTT_BUCKETS_MS.iter().enumerate() {
+            let _ = writeln!(out, "undertow_node_rtt_ms_bucket{{le=\"{b}\"}} {}", rtt_buckets[i]);
         }
-        let rtt_sum: u64 = live.rtts_ms.iter().copied().sum();
-        let _ = writeln!(out, "undertow_node_rtt_ms_bucket{{le=\"+Inf\"}} {}", live.rtts_ms.len());
+        let _ = writeln!(out, "undertow_node_rtt_ms_bucket{{le=\"+Inf\"}} {rtt_count}");
         let _ = writeln!(out, "undertow_node_rtt_ms_sum {rtt_sum}");
-        let _ = writeln!(out, "undertow_node_rtt_ms_count {}", live.rtts_ms.len());
+        let _ = writeln!(out, "undertow_node_rtt_ms_count {rtt_count}");
 
         let _ = writeln!(out, "# HELP undertow_tunnels_active Active tunnel services by kind.");
         let _ = writeln!(out, "# TYPE undertow_tunnels_active gauge");
@@ -459,23 +525,17 @@ impl TelemetryRegistry {
 
         let _ = writeln!(out, "# HELP undertow_traffic_bytes_total Cumulative traffic bytes by direction and kind.");
         let _ = writeln!(out, "# TYPE undertow_traffic_bytes_total counter");
-        for (kind, tx, rx) in [
-            ("socks", live.socks_tx, live.socks_rx),
-            ("forward", live.fwd_tx, live.fwd_rx),
-            ("backward", live.bwd_tx, live.bwd_rx),
-            ("pool", live.pool_tx, live.pool_rx),
-            ("tun", live.tun_tx, live.tun_rx),
-        ] {
-            let _ = writeln!(out, "undertow_traffic_bytes_total{{direction=\"tx\",kind=\"{kind}\"}} {tx}");
-            let _ = writeln!(out, "undertow_traffic_bytes_total{{direction=\"rx\",kind=\"{kind}\"}} {rx}");
+        for (i, kind) in ["socks", "forward", "backward", "pool", "tun"].iter().enumerate() {
+            let _ = writeln!(out, "undertow_traffic_bytes_total{{direction=\"tx\",kind=\"{kind}\"}} {}", tx_totals[i]);
+            let _ = writeln!(out, "undertow_traffic_bytes_total{{direction=\"rx\",kind=\"{kind}\"}} {}", rx_totals[i]);
         }
 
         let _ = writeln!(out, "# HELP undertow_proxy_pool_decisions_total Proxy pool routing and admission outcomes.");
         let _ = writeln!(out, "# TYPE undertow_proxy_pool_decisions_total counter");
-        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"pool\"}} {}", live.pool_member_hits);
-        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"direct\"}} {}", live.pool_direct);
-        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"reject\"}} {}", live.pool_reject);
-        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"limit\"}} {}", live.pool_limit);
+        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"pool\"}} {}", pool_dec[0]);
+        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"direct\"}} {}", pool_dec[1]);
+        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"reject\"}} {}", pool_dec[2]);
+        let _ = writeln!(out, "undertow_proxy_pool_decisions_total{{outcome=\"limit\"}} {}", pool_dec[3]);
 
         let _ = writeln!(out, "# HELP undertow_proxy_account_denials_total Multi-tenant proxy account denials by reason.");
         let _ = writeln!(out, "# TYPE undertow_proxy_account_denials_total counter");

@@ -232,7 +232,36 @@ async fn p2_ha_primary_standby_live_sync_antidowngrade_and_failover_promotion_e2
         .await
         .unwrap();
 
-    // 4. Live pull sync Standby <- Primary!
+    // 4. Live pull sync Standby <- Primary + Standby read-only API guard (P0-4) + revision persistence (P0-5)!
+    let standby_web = spawn_web_console_v4(
+        standby.clone(),
+        WebConsoleOptions {
+            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            mode: WebConsoleMode::Manage,
+            operators: Some(ops.clone()),
+            ..WebConsoleOptions::monitor(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), None)
+        },
+    )
+    .await
+    .unwrap();
+    {
+        // Non-HA write mutation on Standby MUST return 409 Conflict (`ha_standby_readonly`)
+        let mut s = TcpStream::connect(standby_web.local_addr).await.unwrap();
+        let body = r#"{"username":"bad_standby","password":"password123"}"#;
+        let req = format!(
+            "POST /api/v1/proxy-accounts HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {ha_admin_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            standby_web.local_addr.port(),
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 409 "),
+            "Standby must reject non-HA writes with 409, got: {resp}"
+        );
+    }
+
     let summary = standby.ha_sync_once().await.unwrap();
     assert!(!summary.already_current);
     assert!(summary.fleet_merged);
@@ -242,6 +271,12 @@ async fn p2_ha_primary_standby_live_sync_antidowngrade_and_failover_promotion_e2
     assert_eq!(standby.fleet_summary().known_nodes, 1);
     // Standby must NOT have bound the pool port yet!
     assert_eq!(standby.list_proxy_pools().len(), 0);
+    // P0-5: Persisted HA revision file must exist beside server.id
+    assert!(
+        standby_dir.join("server.ha_state.json").exists(),
+        "Standby must persist applied_revision in server.ha_state.json"
+    );
+    drop(standby_web);
 
     // 5. Security check: forged signature & revision downgrade MUST be rejected!
     let mut forged: HaSyncBundle = primary.export_ha_bundle().unwrap();

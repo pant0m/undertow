@@ -118,13 +118,18 @@ impl Principal {
         } else {
             self.require_manage(mode, OperatorRole::Admin)
         };
+        let revoke_write = if fleet_read_only {
+            Err(ApiError::forbidden("fleet_read_only", "当前处于冷备/热备只读模式。"))
+        } else {
+            self.require_manage(mode, OperatorRole::Admin)
+        };
         vec![
             cap("memo_write", self.require_manage(mode, OperatorRole::Operator)),
             cap("tunnels_write", self.require_manage(mode, OperatorRole::Operator)),
             cap("cascade_write", self.require_manage(mode, OperatorRole::Operator)),
             cap("files_transfer", self.require_manage(mode, OperatorRole::Operator)),
             cap("node_shutdown", self.require_manage(mode, OperatorRole::Admin)),
-            cap("node_revoke", self.require_manage(mode, OperatorRole::Admin)),
+            cap("node_revoke", revoke_write),
             cap("listeners_admin", self.require_manage(mode, OperatorRole::Admin)),
             cap("proxy_acl_admin", self.require_manage(mode, OperatorRole::Admin)),
             cap("enroll_admin", enroll_write),

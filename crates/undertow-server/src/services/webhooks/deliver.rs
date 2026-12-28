@@ -31,23 +31,24 @@ pub fn redact_webhook_url(raw: &str) -> String {
         return "<invalid-url>".to_string();
     };
     let path_only = parsed.path_and_query.split('?').next().unwrap_or("/");
-    let redacted_path = if let Some(idx) = path_only.find("/bot") {
+    let path_lower = path_only.to_ascii_lowercase();
+    let redacted_path = if let Some(idx) = path_lower.find("/bot") {
         let rest = &path_only[idx + 4..];
         if let Some(slash) = rest.find('/') {
             format!("{}/bot***{}", &path_only[..idx], &rest[slash..])
         } else {
             format!("{}/bot***", &path_only[..idx])
         }
-    } else if let Some(idx) = path_only.find("/services/") {
+    } else if let Some(idx) = path_lower.find("/services/") {
         format!("{}/services/***", &path_only[..idx])
     } else {
         let segs: Vec<&str> = path_only.split('/').filter(|s| !s.is_empty()).collect();
         if segs.len() >= 2 {
             format!("/{}/***", segs[..segs.len() - 1].join("/"))
-        } else if path_only.len() > 16 {
-            format!("{}***", &path_only[..16])
+        } else if segs.len() == 1 {
+            "/***".to_string()
         } else {
-            path_only.to_string()
+            "/".to_string()
         }
     };
     let has_q = parsed.path_and_query.contains('?');
@@ -71,7 +72,7 @@ pub(crate) fn parse_url_parts(raw: &str) -> Result<ParsedUrl> {
         || s.len() > 2048
         || s.contains('#')
         || s.bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
     {
         bail!("invalid URL characters, fragment, or length");
     }
@@ -130,7 +131,7 @@ pub(super) fn parse_and_validate_url(raw: &str, allow_private_for_test: bool) ->
         bail!("webhook URL must use https:// (plaintext http:// is forbidden)");
     }
     if !allow_private_for_test {
-        let lower = parsed.host.to_ascii_lowercase();
+        let lower = parsed.host.trim_end_matches('.').to_ascii_lowercase();
         if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".internal") {
             bail!("webhook URL host {lower:?} is blocked by SSRF policy");
         }
@@ -156,7 +157,7 @@ pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
 }
 
 fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
-    let [a, b, _, _] = v4.octets();
+    let [a, b, c, _] = v4.octets();
     v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
@@ -166,6 +167,8 @@ fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
         || v4.is_documentation()
         || a == 0
         || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99)
         || (a == 198 && (b == 18 || b == 19))
         || a >= 240
 }
@@ -179,6 +182,12 @@ fn is_forbidden_v6(v6: Ipv6Addr) -> bool {
         || (seg[0] & 0xffc0) == 0xfe80
         || (seg[0] & 0xffc0) == 0xfec0
         || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] <= 1) // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
+        || (seg[0..6] == [0, 0, 0, 0, 0, 0]) // IPv4-compatible ::/96
+        || (seg[0..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0) // IPv4-translated ::ffff:0:0:0/96
+        || seg[0] == 0x2002 // 6to4
+        || (seg[0] == 0x2001 && seg[1] == 0x0000) // Teredo
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // Discard 100::/64
 }
 
 fn build_channel_request(
@@ -360,29 +369,18 @@ pub(super) async fn deliver_once(
 
     let send_res: Result<u16> = timeout(DELIVERY_TIMEOUT, async {
         let tcp = TcpStream::connect(pinned_addr).await?;
-        let mut resp_buf = vec![0u8; MAX_RESPONSE_BYTES];
-        let n = if parsed.is_https {
+        let code = if parsed.is_https {
             let tls_cfg = build_client_tls_config_webpki(&[b"http/1.1"])?;
             let mut tls = wrap_tls_client_strict(tcp, tls_cfg, &parsed.host).await?;
             tls.write_all(&req_bytes).await?;
             tls.flush().await?;
-            tls.read(&mut resp_buf).await?
+            read_http_status_code(&mut tls).await?
         } else {
             let mut tcp = tcp;
             tcp.write_all(&req_bytes).await?;
             tcp.flush().await?;
-            tcp.read(&mut resp_buf).await?
+            read_http_status_code(&mut tcp).await?
         };
-        let status_line = std::str::from_utf8(&resp_buf[..n])
-            .unwrap_or("")
-            .lines()
-            .next()
-            .unwrap_or("");
-        let code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| anyhow::anyhow!("malformed webhook HTTP response"))?;
         Ok(code)
     })
     .await
@@ -419,4 +417,31 @@ pub(super) async fn deliver_once(
             }
         }
     }
+}
+
+async fn read_http_status_code<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Result<u16> {
+    let mut buf = Vec::with_capacity(256);
+    let mut tmp = [0u8; 512];
+    while buf.len() < MAX_RESPONSE_BYTES {
+        let cap = (MAX_RESPONSE_BYTES - buf.len()).min(tmp.len());
+        let n = stream.read(&mut tmp[..cap]).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.contains(&b'\n') {
+            break;
+        }
+    }
+    let line_end = buf
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(buf.len());
+    let status_line = std::str::from_utf8(&buf[..line_end])
+        .map_err(|_| anyhow::anyhow!("non-UTF8 webhook HTTP status line"))?;
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| anyhow::anyhow!("malformed webhook HTTP response"))
 }

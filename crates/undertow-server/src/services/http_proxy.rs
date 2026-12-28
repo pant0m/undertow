@@ -226,10 +226,21 @@ pub(crate) async fn negotiate_http_proxy(
     let head_str = std::str::from_utf8(head_bytes).ok()?;
     let mut lines = head_str.split("\r\n");
     let req_line = lines.next()?.trim();
+    if req_line.contains('\n') || req_line.contains('\r') || req_line.contains('\0') {
+        return None;
+    }
     let mut parts = req_line.split_whitespace();
     let method = parts.next()?;
     let target_raw = parts.next()?;
     let version = parts.next().unwrap_or("HTTP/1.1");
+    if parts.next().is_some()
+        || !method
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b == b'-')
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
+        return None;
+    }
 
     let mut proxy_auth_header: Option<&str> = None;
     let mut has_plain_body = false;
@@ -238,21 +249,32 @@ pub(crate) async fn negotiate_http_proxy(
         if line.is_empty() {
             continue;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            if kl == "proxy-authorization" {
-                proxy_auth_header = Some(v.trim());
-                continue;
-            }
-            if matches!(kl.as_str(), "proxy-connection" | "connection" | "keep-alive") {
-                continue;
-            }
-            if kl == "transfer-encoding" {
-                has_plain_body = true;
-            }
-            if kl == "content-length" && v.trim().parse::<u64>().unwrap_or(1) > 0 {
-                has_plain_body = true;
-            }
+        // Reject bare CR/LF/NUL, obs-fold, and malformed header lines to defeat HTTP smuggling (P1-4).
+        if line.contains('\n')
+            || line.contains('\r')
+            || line.contains('\0')
+            || line.starts_with(' ')
+            || line.starts_with('\t')
+        {
+            return None;
+        }
+        let (k, v) = line.split_once(':')?;
+        let kl = k.trim().to_ascii_lowercase();
+        if kl.is_empty() || kl.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        if kl == "proxy-authorization" {
+            proxy_auth_header = Some(v.trim());
+            continue;
+        }
+        if matches!(kl.as_str(), "proxy-connection" | "connection" | "keep-alive") {
+            continue;
+        }
+        if kl == "transfer-encoding" {
+            has_plain_body = true;
+        }
+        if kl == "content-length" && v.trim().parse::<u64>().unwrap_or(1) > 0 {
+            has_plain_body = true;
         }
         kept_headers.push(line);
     }
@@ -270,6 +292,7 @@ pub(crate) async fn negotiate_http_proxy(
             provided,
             Some(node_uuid),
             None,
+            &[],
         )
         .await
     {
@@ -345,23 +368,30 @@ pub(crate) async fn negotiate_http_proxy(
             .await;
         return None;
     }
+    let mut pinned_ip = None;
     if let Some(ref lease) = account_lease {
-        if let Err(reason) = lease.check_target_scope(&host, port, None).await {
-            inner.audit_event(
-                AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
-                    .with_subject(format!("{host}:{port}"))
-                    .with_detail(&format!("proxy_account_scope:{}:{reason}", lease.username())),
-            );
-            let _ = conn
-                .write_all(
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 27\r\nConnection: close\r\n\r\nBlocked by Undertow Scope\r\n",
-                )
-                .await;
-            return None;
+        match lease.check_target_scope(&host, port, None).await {
+            Ok(ip) => pinned_ip = ip,
+            Err(reason) => {
+                inner.audit_event(
+                    AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
+                        .with_subject(format!("{host}:{port}"))
+                        .with_detail(&format!("proxy_account_scope:{}:{reason}", lease.username())),
+                );
+                let _ = conn
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 27\r\nConnection: close\r\n\r\nBlocked by Undertow Scope\r\n",
+                    )
+                    .await;
+                return None;
+            }
         }
     }
 
-    let addr_bytes = match encode_socks_addr(&host, port) {
+    let dial_host = pinned_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| host.clone());
+    let addr_bytes = match encode_socks_addr(&dial_host, port) {
         Ok(b) => b,
         Err(_) => {
             let _ = conn
@@ -484,6 +514,7 @@ pub(crate) async fn negotiate_acl_socks5(
                 provided,
                 Some(node_uuid),
                 None,
+                &[],
             )
             .await
         {
@@ -527,6 +558,13 @@ pub(crate) async fn negotiate_acl_socks5(
     }
 
     let (target, _) = SocksAddr::decode_from(&raw_addr).ok()?;
+    if cmd != 0x01 && cmd != 0x03 {
+        // RFC 1928 REP = 0x07: Command not supported.
+        let _ = conn
+            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return None;
+    }
     if cmd == 0x03
         && account_lease
             .as_ref()
@@ -537,6 +575,7 @@ pub(crate) async fn negotiate_acl_socks5(
             .await;
         return None;
     }
+    let mut forward_addr = raw_addr;
     if cmd == 0x01 {
         let (host, port) = socks_addr_host_port(&target);
         if let Err(reason) = inner.proxy_acl.check_target(&host, port) {
@@ -552,16 +591,24 @@ pub(crate) async fn negotiate_acl_socks5(
             return None;
         }
         if let Some(ref lease) = account_lease {
-            if let Err(reason) = lease.check_target_scope(&host, port, None).await {
-                inner.audit_event(
-                    AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
-                        .with_subject(format!("{host}:{port}"))
-                        .with_detail(&format!("proxy_account_scope:{}:{reason}", lease.username())),
-                );
-                let _ = conn
-                    .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                    .await;
-                return None;
+            match lease.check_target_scope(&host, port, None).await {
+                Ok(Some(pinned_ip)) => {
+                    if let Ok(pinned_bytes) = encode_socks_addr(&pinned_ip.to_string(), port) {
+                        forward_addr = pinned_bytes;
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    inner.audit_event(
+                        AuditEvent::new(AuditAction::PolicyDenied, AuditOutcome::Denied)
+                            .with_subject(format!("{host}:{port}"))
+                            .with_detail(&format!("proxy_account_scope:{}:{reason}", lease.username())),
+                    );
+                    let _ = conn
+                        .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return None;
+                }
             }
         }
     }
@@ -575,7 +622,7 @@ pub(crate) async fn negotiate_acl_socks5(
         username,
         password,
         cmd,
-        &raw_addr,
+        &forward_addr,
         &inner.fin_tracker,
     )
     .await

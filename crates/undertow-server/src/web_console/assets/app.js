@@ -1593,7 +1593,7 @@
       body = `<div class="notice">创建的租户账号可用于所有单节点 SOCKS5/HTTP 代理与多节点代理池认证。密码使用 PBKDF2-HMAC-SHA256 哈希保存，永不回显明文。</div>
         <div class="field"><label for="ac-user">用户名（仅限字母、数字与 <code>._-@</code>，1–64 字符）</label><input id="ac-user" class="input mono" value="${esc(m.userDraft || '')}" placeholder="例如：ops-alice"></div>
         <label class="row"><input id="ac-gen" type="checkbox" ${genPw ? 'checked' : ''}><span>自动生成高强度随机密码（仅展示一次）</span></label>
-        ${!genPw ? `<div class="field"><label for="ac-pass">自定义密码（至少 8 位）</label><input id="ac-pass" class="input" type="password" value="${esc(m.passDraft || '')}" placeholder="至少 8 位字符"></div>` : ''}
+        ${!genPw ? `<div class="field"><label for="ac-pass">自定义密码（6–128 位字符）</label><input id="ac-pass" class="input" type="password" value="${esc(m.passDraft || '')}" placeholder="至少 6 位字符"></div>` : ''}
         <div class="row wrap gap-sm">
           <div class="field flex-1"><label for="ac-exp">账号有效期</label>
             <select id="ac-exp" class="select">
@@ -1610,7 +1610,7 @@
           <div class="field flex-1"><label for="ac-quota">总流量配额（MiB，0 不限）</label><input id="ac-quota" class="input mono" type="number" min="0" value="${esc(m.quotaMbDraft || 0)}"></div>
         </div>
         <div class="field"><label for="ac-note">备注（可选）</label><input id="ac-note" class="input" value="${esc(m.noteDraft || '')}" placeholder="例如：华东业务测试团队"></div>
-        <details class="details-box">
+        <details class="details-box" ${(m.nodesDraft || m.cidrsDraft) ? 'open' : ''}>
           <summary>高级选项：限定可访问节点 / 代理池与目标 CIDR</summary>
           <div class="details-body stack">
             <div class="field"><label for="ac-nodes">允许的节点 UUID 或代理池 ID（每行一个，留空表示全部允许）</label><textarea id="ac-nodes" class="textarea mono" placeholder="留空允许所有节点与代理池">${esc(m.nodesDraft || '')}</textarea></div>
@@ -2602,10 +2602,10 @@
     }
   });
 
-  // Dynamic reactive form controls (change events) — preserves all drafts & checkboxes (#05, #07).
+  // Dynamic reactive form controls (change events) — preserves all drafts & checkboxes (#05, #07, P2-8).
   document.addEventListener('change', (e) => {
     const el = e.target;
-    if (!el || !el.id) return;
+    if (!el) return;
     if (el.id === 'ft-node') {
       st.fileTargetNode = el.value;
       fileUploadFormVer += 1;
@@ -4303,7 +4303,7 @@
         const passEl = $('#ac-pass');
         const password = genPw ? '' : ((passEl && passEl.value) || '');
         if (!username) { shakeEl(userEl); toast('请填写租户用户名'); return; }
-        if (!genPw && password.length < 8) { shakeEl(passEl); toast('自定义密码至少需要 8 位字符'); return; }
+        if (!genPw && password.trim().length < 6) { shakeEl(passEl); toast('自定义密码至少需要 6 位有效字符'); return; }
         const splitLines = (s) => (s || '').split(/[\r\n,]+/).map((x) => x.trim()).filter(Boolean);
         const expSecs = Number(($('#ac-exp') && $('#ac-exp').value) || 0);
         const expires_at_ms = expSecs > 0 ? (Date.now() + expSecs * 1000) : null;
@@ -4475,6 +4475,19 @@
       syncSegThumbs(document, null);
     });
   });
+
+  // Periodically refresh live telemetry trend chart while viewing Security tab (P2-9).
+  setInterval(async () => {
+    if (st.booted && st.tab === 'security' && !isUserInteracting() && !document.hidden && !refreshInFlight) {
+      try {
+        const nextTel = await apiFetch('/api/v1/telemetry/series');
+        if (nextTel && st.tab === 'security' && !isUserInteracting()) {
+          st.telemetry = nextTel;
+          renderMain({});
+        }
+      } catch (_) {}
+    }
+  }, 5000);
 
   initThemeAndDrawer();
   ensureShell();

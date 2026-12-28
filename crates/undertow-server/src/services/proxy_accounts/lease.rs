@@ -110,6 +110,7 @@ pub(crate) struct AccountRuntime {
     pub(super) denied_conns: AtomicU64,
     pub(super) last_used_ms: AtomicU64,
     pub(super) quota_alerted: AtomicBool,
+    pub(super) revoked: AtomicBool,
 }
 
 impl AccountRuntime {
@@ -136,7 +137,50 @@ impl AccountRuntime {
                 s.quota_bytes > 0
                     && s.used_tx_bytes.saturating_add(s.used_rx_bytes) >= s.quota_bytes,
             ),
+            revoked: AtomicBool::new(false),
         }))
+    }
+
+    pub(super) fn has_explicit_node_rules(&self) -> bool {
+        self.allowed_nodes.iter().any(|id| !id.starts_with("pool_"))
+    }
+
+    pub(super) fn permits_entry(
+        &self,
+        node_uuid: Option<&str>,
+        pool_id: Option<&str>,
+        pool_members: &[String],
+    ) -> bool {
+        if self.allowed_nodes.is_empty() {
+            return true;
+        }
+        if let Some(u) = node_uuid {
+            return self.allowed_nodes.contains(u);
+        }
+        if let Some(pid) = pool_id {
+            if self.has_explicit_node_rules() {
+                return pool_members.iter().any(|m| self.allowed_nodes.contains(m));
+            }
+            return self.allowed_nodes.contains(pid);
+        }
+        false
+    }
+
+    pub(super) fn permits_egress_node(
+        &self,
+        node_uuid: &str,
+        pool_id: &str,
+        is_pool_member: bool,
+    ) -> bool {
+        if self.allowed_nodes.is_empty() {
+            return true;
+        }
+        if self.has_explicit_node_rules() {
+            // Explicit node allowlist ALWAYS restricts egress to listed nodes (never wildcarded by pool ID).
+            return self.allowed_nodes.contains(node_uuid);
+        }
+        // Pool-only allowlist permits only actual members of an allowed pool (blocks non-member escapes).
+        is_pool_member && self.allowed_nodes.contains(pool_id)
     }
 
     pub(super) fn total_used(&self) -> u64 {
@@ -147,18 +191,6 @@ impl AccountRuntime {
 
     pub(super) fn is_quota_exhausted(&self) -> bool {
         self.quota_bytes > 0 && self.total_used() >= self.quota_bytes
-    }
-
-    pub(super) fn permits_node_or_pool(
-        &self,
-        node_uuid: Option<&str>,
-        pool_id: Option<&str>,
-    ) -> bool {
-        if self.allowed_nodes.is_empty() {
-            return true;
-        }
-        node_uuid.is_some_and(|u| self.allowed_nodes.contains(u))
-            || pool_id.is_some_and(|p| self.allowed_nodes.contains(p))
     }
 
     pub(super) fn permits_ip(&self, ip: IpAddr) -> bool {
@@ -189,47 +221,62 @@ impl ProxyAccountLease {
         self.runtime.throttle.is_some() || self.runtime.quota_bytes > 0
     }
 
-    pub(crate) fn check_node_scope(&self, node_uuid: &str, pool_id: Option<&str>) -> bool {
-        if self.runtime.permits_node_or_pool(Some(node_uuid), pool_id) {
+    pub(crate) fn permits_egress_node(
+        &self,
+        node_uuid: &str,
+        pool_id: &str,
+        is_pool_member: bool,
+    ) -> bool {
+        self.runtime
+            .permits_egress_node(node_uuid, pool_id, is_pool_member)
+    }
+
+    pub(crate) fn record_scope_denied(&self) {
+        self.runtime.denied_conns.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .telemetry
+            .record_account_deny(AccountDenyReason::Scope);
+    }
+
+    pub(crate) fn check_egress_node(
+        &self,
+        node_uuid: &str,
+        pool_id: &str,
+        is_pool_member: bool,
+    ) -> bool {
+        if self.permits_egress_node(node_uuid, pool_id, is_pool_member) {
             true
         } else {
-            self.runtime.denied_conns.fetch_add(1, Ordering::Relaxed);
-            self.registry
-                .telemetry
-                .record_account_deny(AccountDenyReason::Scope);
+            self.record_scope_denied();
             false
         }
     }
 
     /// Validates target host (and optional already-resolved IP) against per-account CIDR allowlist.
+    /// Returns `Ok(Some(pinned_ip))` when a domain was resolved under CIDR restrictions so callers
+    /// pin the verified IP and prevent DNS rebinding or split-horizon bypass on the exit node.
     pub(crate) async fn check_target_scope(
         &self,
         host: &str,
         port: u16,
         resolved_ip: Option<IpAddr>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<IpAddr>, &'static str> {
         if self.runtime.allowed_cidrs.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(ip) = resolved_ip {
             if self.runtime.permits_ip(ip) {
-                return Ok(());
+                return Ok(Some(ip));
             }
-            self.runtime.denied_conns.fetch_add(1, Ordering::Relaxed);
-            self.registry
-                .telemetry
-                .record_account_deny(AccountDenyReason::Scope);
+            self.record_scope_denied();
             return Err("target IP outside proxy account allowed_cidrs");
         }
         let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = clean.parse::<IpAddr>() {
             if self.runtime.permits_ip(ip) {
-                return Ok(());
+                return Ok(Some(ip));
             }
-            self.runtime.denied_conns.fetch_add(1, Ordering::Relaxed);
-            self.registry
-                .telemetry
-                .record_account_deny(AccountDenyReason::Scope);
+            self.record_scope_denied();
             return Err("target IP outside proxy account allowed_cidrs");
         }
         let addrs: Vec<std::net::SocketAddr> = match tokio::time::timeout(
@@ -240,25 +287,23 @@ impl ProxyAccountLease {
         {
             Ok(Ok(it)) => it.take(8).collect(),
             _ => {
-                self.runtime.denied_conns.fetch_add(1, Ordering::Relaxed);
-                self.registry
-                    .telemetry
-                    .record_account_deny(AccountDenyReason::Scope);
+                self.record_scope_denied();
                 return Err("domain failed to resolve under proxy account allowed_cidrs");
             }
         };
         if addrs.is_empty() || addrs.iter().any(|a| !self.runtime.permits_ip(a.ip())) {
-            self.runtime.denied_conns.fetch_add(1, Ordering::Relaxed);
-            self.registry
-                .telemetry
-                .record_account_deny(AccountDenyReason::Scope);
+            self.record_scope_denied();
             return Err("resolved domain IP outside proxy account allowed_cidrs");
         }
-        Ok(())
+        Ok(Some(addrs[0].ip()))
     }
 
-    /// Records bytes transferred and returns `false` if the account's total byte quota is exceeded.
+    /// Records bytes transferred and returns `false` if the account was revoked/updated or
+    /// its total byte quota is exceeded.
     pub(crate) fn consume_bytes(&self, inner: &ControllerInner, tx: u64, rx: u64) -> bool {
+        if self.runtime.revoked.load(Ordering::Acquire) {
+            return false;
+        }
         let new_tx = self
             .runtime
             .used_tx

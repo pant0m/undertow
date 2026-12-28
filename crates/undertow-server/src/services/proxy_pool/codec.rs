@@ -53,6 +53,7 @@ impl ClientRequest {
 pub(super) async fn read_socks5_request(
     inner: &ControllerInner,
     pool_id: &str,
+    pool_members: &[String],
     conn: &mut TcpStream,
     username: &str,
     password: &str,
@@ -112,6 +113,7 @@ pub(super) async fn read_socks5_request(
                 provided,
                 None,
                 Some(pool_id),
+                pool_members,
             )
             .await
         {
@@ -180,6 +182,7 @@ pub(super) async fn read_socks5_request(
 pub(super) async fn read_http_request(
     inner: &ControllerInner,
     pool_id: &str,
+    pool_members: &[String],
     conn: &mut TcpStream,
     username: &str,
     password: &str,
@@ -230,25 +233,32 @@ pub(super) async fn read_http_request(
         if line.is_empty() {
             continue;
         }
-        // Reject bare CR/LF/NUL to defeat HTTP header/request smuggling on LF-tolerant upstreams.
-        if line.contains('\n') || line.contains('\r') || line.contains('\0') {
+        // Reject bare CR/LF/NUL, obs-fold, and malformed header lines to defeat HTTP smuggling (P1-4).
+        if line.contains('\n')
+            || line.contains('\r')
+            || line.contains('\0')
+            || line.starts_with(' ')
+            || line.starts_with('\t')
+        {
             return None;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            if kl == "proxy-authorization" {
-                proxy_auth_header = Some(v.trim());
-                continue;
-            }
-            if matches!(kl.as_str(), "proxy-connection" | "connection" | "keep-alive") {
-                continue;
-            }
-            if kl == "transfer-encoding" {
-                has_plain_body = true;
-            }
-            if kl == "content-length" && v.trim().parse::<u64>().unwrap_or(1) > 0 {
-                has_plain_body = true;
-            }
+        let (k, v) = line.split_once(':')?;
+        let kl = k.trim().to_ascii_lowercase();
+        if kl.is_empty() || kl.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        if kl == "proxy-authorization" {
+            proxy_auth_header = Some(v.trim());
+            continue;
+        }
+        if matches!(kl.as_str(), "proxy-connection" | "connection" | "keep-alive") {
+            continue;
+        }
+        if kl == "transfer-encoding" {
+            has_plain_body = true;
+        }
+        if kl == "content-length" && v.trim().parse::<u64>().unwrap_or(1) > 0 {
+            has_plain_body = true;
         }
         kept_headers.push(line);
     }
@@ -266,6 +276,7 @@ pub(super) async fn read_http_request(
             provided,
             None,
             Some(pool_id),
+            pool_members,
         )
         .await
     {
