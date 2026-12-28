@@ -111,15 +111,18 @@ jobs:
     name: Static Musl Single-App Client Package
     runs-on: ubuntu-latest
     container: rust:1.94-alpine
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static -C relocation-model=static"
     steps:
       - uses: actions/checkout@v4
       - name: Install python for packaging verification
-        run: apk add --no-cache python3 bash
+        run: apk add --no-cache musl-dev gcc python3 bash
       - name: Build static musl client only
         run: cargo build --release --locked -p undertow-node --target x86_64-unknown-linux-musl
       - name: Package & verify static ELF with no PT_INTERP and exactly 1 archive entry
         run: |
           python3 scripts/package_client.py \
+            --binary target/x86_64-unknown-linux-musl/release/undertow-node \
             --target x86_64-unknown-linux-musl \
             --expect-static \
             --out-dir dist/client

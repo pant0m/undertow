@@ -58,11 +58,11 @@ pub const fn echo_types_for_family(is_ipv6: bool) -> (u8, u8) {
 /// Computes standard RFC 1071 16-bit one's complement Internet checksum.
 pub fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    let (chunks, rem) = data.as_chunks::<2>();
+    for &c in chunks {
+        sum += u32::from(u16::from_be_bytes(c));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = rem.first() {
         sum += u32::from(last) << 8;
     }
     while (sum >> 16) != 0 {
